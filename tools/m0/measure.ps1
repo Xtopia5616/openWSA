@@ -26,7 +26,12 @@
     从日志提取的正则，默认抓 `key=value` 形式的整数计数。
 
 .PARAMETER SampleSeconds
-    空闲采样窗口，默认 20 秒。
+    空闲采样窗口，默认 20 秒。M0 的稳定空闲值应在启动后的收尾负载过去以后再采，
+    配合 -IdleDelaySeconds 使用（建议 120–180 秒）。
+
+.PARAMETER IdleDelaySeconds
+    看到 -IdleMarker 之后先等这么久再开始采样，默认 0。启动后的首次整理会让 CPU
+    偏高，M0 记录的是稳定空闲值，不是这个峰值。
 
 .PARAMETER TimeoutSeconds
     最长观察时间，默认 300 秒。
@@ -49,6 +54,7 @@ param(
     ),
     [string]$CounterPattern = '(?<key>[A-Za-z0-9_.-]+)=(?<value>\d+)',
     [int]$SampleSeconds = 20,
+    [int]$IdleDelaySeconds = 0,
     [int]$TimeoutSeconds = 300,
     [string]$IdleMarker = 'sys.boot_completed=1',
     [string]$ProcessName = 'crosvm',
@@ -65,6 +71,7 @@ foreach ($marker in $Markers) { $markerHits[$marker] = $null }
 $counters = @{}
 $lastSize = -1
 $lastSample = $null
+$idleStart = $null
 $sampleStart = $null
 $sampleCpu = 0.0
 $idleCpu = $null
@@ -98,20 +105,20 @@ while ((Get-Date) -lt $deadline) {
     $sample = Get-VmmCpu $ProcessName
     if ($sample) {
         if ($sample.WorkingSet -gt $peakWorkingSet) { $peakWorkingSet = $sample.WorkingSet }
-        if ($null -ne $lastSample) {
-            $delta = $sample.Cpu - $lastSample.Cpu
-            if ($delta -gt 0 -and $null -eq $idleCpu) {
-                # Once boot appears done, start the idle window.
-                $booted = $text -and $text.Contains($IdleMarker)
-                if ($booted) {
-                    if ($null -eq $sampleStart) {
-                        $sampleStart = Get-Date
-                        $sampleCpu = $sample.Cpu
-                    } elseif (((Get-Date) - $sampleStart).TotalSeconds -ge $SampleSeconds) {
-                        $window = ((Get-Date) - $sampleStart).TotalSeconds
-                        $idleCpu = (($sample.Cpu - $sampleCpu) / $window) * 100.0
-                        break
-                    }
+        if ($null -ne $markerHits[$IdleMarker] -and $null -eq $idleStart) {
+            $idleStart = Get-Date
+        }
+        if ($null -ne $idleStart) {
+            $sinceBoot = ((Get-Date) - $idleStart).TotalSeconds
+            if ($null -eq $sampleStart -and $sinceBoot -ge $IdleDelaySeconds) {
+                # Wait out the post-boot settling, then open the sampling window.
+                $sampleStart = Get-Date
+                $sampleCpu = $sample.Cpu
+            } elseif ($null -ne $sampleStart) {
+                $window = ((Get-Date) - $sampleStart).TotalSeconds
+                if ($window -ge $SampleSeconds) {
+                    $idleCpu = (($sample.Cpu - $sampleCpu) / $window) * 100.0
+                    break
                 }
             }
         }
@@ -130,11 +137,14 @@ if (Test-Path $LogPath) {
 }
 
 $cores = [Environment]::ProcessorCount
+$idleWindow = if ($null -ne $sampleStart -and $null -ne $idleCpu) { $SampleSeconds } else { $null }
 $result = [ordered]@{
     label = $Label
     started_at = $start.ToString('o')
     log = (Resolve-Path $LogPath).Path
     markers_seconds = $markerHits
+    idle_delay_seconds = $IdleDelaySeconds
+    idle_window_seconds = $idleWindow
     idle_cpu_percent_one_core = if ($null -ne $idleCpu) { [math]::Round($idleCpu, 2) } else { $null }
     idle_cpu_percent_machine = if ($null -ne $idleCpu) { [math]::Round($idleCpu / $cores, 2) } else { $null }
     logic_cores = $cores
