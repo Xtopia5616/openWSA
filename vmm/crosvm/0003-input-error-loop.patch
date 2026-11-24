@@ -1,0 +1,24 @@
+diff --git a/devices/src/virtio/input/mod.rs b/devices/src/virtio/input/mod.rs
+index 8e805e38a..ebd2016f0 100644
+--- a/devices/src/virtio/input/mod.rs
++++ b/devices/src/virtio/input/mod.rs
+@@ -509,6 +509,19 @@ impl<T: EventSource> Worker<T> {
+                         }
+                     }
+                     Token::InputEventsAvailable => match self.event_source.receive_events() {
++                        // A source that stays readable but cannot be read (for example a
++                        // pipe whose other end was closed) would spin here forever and
++                        // flood the log; stop polling it instead. Windows reports that
++                        // case as ERROR_NO_DATA ("the pipe is being closed"), which Rust
++                        // maps to WouldBlock, so every error except EINTR counts.
++                        Err(InputError::EventsReadError(ref err))
++                            if err.kind() != std::io::ErrorKind::Interrupted =>
++                        {
++                            error!("error receiving events: {}", err);
++                            if let Err(e) = wait_ctx.delete(&self.event_source) {
++                                error!("failed removing input event source: {}", e);
++                            }
++                        }
+                         Err(e) => error!("error receiving events: {}", e),
+                         Ok(_cnt) => eventq_needs_interrupt |= self.send_events(),
+                     },

@@ -16,11 +16,18 @@
     virtio 1 上的 uboot_env。这里改为直连内核 + composite disk，用的仍是同一
     构建的镜像。
 
+    控制台放在 virtio-console（/dev/hvc0）上，不用 ttyS0：
+    crosvm 在 Windows 上的 8250 串口（hardware=serial,type=namedpipe）只实现
+    输出，宿主写进去的字节到不了客机；virtio-console 有完整的命名管道输入
+    线程，能用 tools/m0/console.py 驱动。Android 的 console shell 绑在
+    androidboot.console 指定的设备上，所以要用 tools/m0/initrd-bootconfig.py
+    把 initrd 里 bootconfig 段的 androidboot.console 从 ttyS0 改成 hvc0。
+
 .PARAMETER Kernel
     prepared 目录里的 kernel（从 boot.img 解出）。
 
 .PARAMETER Initrd
-    prepared 目录里的 initrd.img。
+    prepared 目录里的 initrd.img，或经 initrd-bootconfig.py 改写过 console 的副本。
 
 .PARAMETER CmdlineFile
     prepared 目录里的 cmdline.txt。
@@ -34,14 +41,19 @@
 .PARAMETER ExtraBlock
     额外挂载的块设备镜像，可重复。
 
+.PARAMETER ConsoleScript
+    交给 tools/m0/console.py 的指令文件；给了就在 hvc0 上驱动 console shell。
+
 .PARAMETER Seconds
-    观察到 sys.boot_completed=1 之后最多再等多少秒；0 表示一直运行。
+    观察 sys.boot_completed=1 的时限；0 表示一直运行。
 
 .EXAMPLE
-    ./run-direct.ps1 -Kernel ..\..\.m0\prepared\kernel `
-        -Initrd ..\..\.m0\prepared\initrd.img `
-        -CmdlineFile ..\..\.m0\prepared\cmdline.txt `
-        -Disk ..\..\.m0\gd.cdisk
+    python tools/m0/initrd-bootconfig.py --in .m0/prepared/initrd.img `
+        --out .m0/prepared/initrd-hvc.img `
+        --set androidboot.console=hvc0 --set androidboot.serialno=OPENWSA0001
+    ./run-direct.ps1 -Kernel .m0/prepared/kernel -Initrd .m0/prepared/initrd-hvc.img `
+        -CmdlineFile .m0/prepared/cmdline.txt -Disk .m0/gd.cdisk `
+        -ConsoleScript tools/m0/scripts/boot-check.cmd
 #>
 [CmdletBinding()]
 param(
@@ -51,84 +63,66 @@ param(
     [Parameter(Mandatory)][string]$Disk,
     [string]$Crosvm = './crosvm.exe',
     [string]$LogDir = (Join-Path (Get-Location) 'crosvm-logs'),
-    [string]$SensorsHost = (Join-Path $PSScriptRoot '../../tools/m0/sensors-host.py'),
+    [string]$SensorsHost,
     [string[]]$ExtraBlock = @(),
     [int]$Cpus = 2,
     [int]$MemoryMiB = 4096,
     [int]$Seconds = 600,
-    [string]$SerialConsolePipe = '\\.\pipe\cf-console',
+    [string]$ConsoleScript,
+    [string]$ControlSocket,
+    [ValidateSet('TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR')][string]$LogLevel = 'INFO',
     [switch]$KeepRunning,
     [switch]$ExitStats
 )
 $ErrorActionPreference = 'Stop'
 
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+if (-not $SensorsHost) { $SensorsHost = Join-Path $repo 'tools/m0/sensors-host.py' }
+$consoleTool = Join-Path $repo 'tools/m0/console.py'
 New-Item -ItemType Directory -Force $LogDir | Out-Null
+$logDirFull = (Resolve-Path $LogDir).Path
+
 $sensorsControl = '\\.\pipe\cf-sensors-control'
 $sensorsData = '\\.\pipe\cf-sensors-data'
+$consolePipe = '\\.\pipe\cf-console'
 
-$host_stub = Start-Process -FilePath 'python' `
+Get-Process crosvm -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='python3.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -match 'sensors-host\.py|console\.py' } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Start-Sleep -Seconds 1
+
+$hostStub = Start-Process -FilePath 'python' `
     -ArgumentList @($SensorsHost, $sensorsControl, $sensorsData) `
-    -RedirectStandardOutput (Join-Path $LogDir 'sensors-host.out.log') `
-    -RedirectStandardError (Join-Path $LogDir 'sensors-host.err.log') `
+    -RedirectStandardOutput (Join-Path $logDirFull 'sensors-host.out.log') `
+    -RedirectStandardError (Join-Path $logDirFull 'sensors-host.err.log') `
     -PassThru -WindowStyle Hidden
-Write-Host "sensors-host pid $($host_stub.Id)"
+Write-Host "sensors-host pid $($hostStub.Id)"
 
-$cmdline = (Get-Content $CmdlineFile -Raw).Trim() -replace '\s*\bbootconfig\b', ''
-$androidboot = [ordered]@{
-    'androidboot.hardware'                                        = 'cutf_cvm'
-    'androidboot.slot_suffix'                                     = '_a'
-    'androidboot.force_normal_boot'                               = '1'
-    'androidboot.fstab_suffix'                                    = 'cf.f2fs.hctr2'
-    'androidboot.serialno'                                        = 'OPENWSA0001'
-    'androidboot.setupwizard_mode'                                = 'DISABLED'
-    'androidboot.enable_bootanimation'                            = '0'
-    'androidboot.hw_timeout_multiplier'                           = '3'
-    'androidboot.hardware.hwcomposer'                             = 'ranchu'
-    'androidboot.hardware.hwcomposer.display_finder_mode'         = 'drm'
-    'androidboot.hardware.hwcomposer.display_framebuffer_format'  = 'rgba'
-    'androidboot.hardware.gralloc'                                = 'minigbm'
-    'androidboot.hardware.egl'                                    = 'angle'
-    'androidboot.hardware.vulkan'                                 = 'pastel'
-    'androidboot.vendor.apex.com.android.hardware.keymint'        = 'com.android.hardware.keymint.rust_nonsecure'
-    'androidboot.vendor.apex.com.android.hardware.gatekeeper'     = 'com.android.hardware.gatekeeper.nonsecure'
-    'androidboot.vendor.apex.com.android.hardware.graphics.composer' = 'com.android.hardware.graphics.composer.ranchu'
-    'androidboot.vbmeta.device'                                   = 'PARTUUID=6305e1b6-def1-5f6f-b3cf-7def62f3504c'
-    'androidboot.vbmeta.avb_version'                              = '1.2'
-    'androidboot.vbmeta.device_state'                             = 'unlocked'
-    'androidboot.vbmeta.hash_alg'                                 = 'sha256'
-    'androidboot.veritymode'                                      = 'enforcing'
-    'androidboot.verifiedbootstate'                               = 'orange'
-    'androidboot.boot_devices'                                    = 'pci0000:00/0000:00:01.0'
-    'androidboot.ddr_size'                                        = "$($MemoryMiB)MB"
-    'androidboot.lcd_density'                                     = '280'
-    'androidboot.console'                                         = 'ttyS0'
-    'androidboot.serialconsole'                                   = '1'
-    'androidboot.hypervisor.vm.supported'                         = '0'
-    'androidboot.hypervisor.protected_vm.supported'               = '0'
-}
-$params = $cmdline + ' ' + (($androidboot.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')
+# bootconfig 里已经带齐了 androidboot.*，命令行只补 kernel 需要的部分；
+# x86 的 boot_params 命令行上限是 2047 字节，别在这里重复 androidboot.*。
+$cmdline = (Get-Content $CmdlineFile -Raw).Trim()
+$params = (($cmdline -split '\s+') | Where-Object { $_ -and $_ -ne 'console=ttyS0' }) -join ' '
+$params = "$params console=hvc0"
 
 $arguments = @(
-    '--log-level', 'INFO', 'run-mp', '--logs-directory', $LogDir,
+    '--log-level', $LogLevel, 'run-mp', '--logs-directory', $logDirFull,
     '--cpus', "$Cpus", '--mem', "$MemoryMiB", '--disable-sandbox',
     '--vsock', 'cid=3', '--host-guid', 'openwsa',
     '--gpu', 'backend=2d,displays=[[mode=windowed[720,1280],dpi=[280,280],refresh-rate=60]]'
 )
 if ($ExitStats) { $arguments += '--exit-stats' }
-$arguments += @(
-    $Kernel, '-i', $Initrd, '-p', $params,
-    '--block', "path=$Disk"
-)
+if ($ControlSocket) { $arguments += @('-s', $ControlSocket) }
+$arguments += @($Kernel, '-i', $Initrd, '-p', $params, '--block', "path=$Disk")
 foreach ($disk in $ExtraBlock) { $arguments += @('--block', "path=$disk") }
 
-# ttyS0 = Android 的 console shell（命名管道，便于注入命令）。
-$arguments += @('--serial', "hardware=serial,num=1,type=namedpipe,path=$SerialConsolePipe,console=true")
+# ttyS0 保留编号但不用：宿主输入到不了客机。
+$arguments += @('--serial', 'hardware=serial,num=1,type=sink')
 
 # /dev/hvc0..hvc19：顺序必须与 Cuttlefish 的 vm_manager 一致。
 for ($i = 1; $i -le 20; $i++) {
     switch ($i) {
-        1  { $arguments += @('--serial', "hardware=virtio-console,num=$i,type=file,path=$LogDir\hvc0.log,console=true") }
-        3  { $arguments += @('--serial', "hardware=virtio-console,num=$i,type=file,path=$LogDir\logcat.log") }
+        1 { $arguments += @('--serial', "hardware=virtio-console,num=$i,type=namedpipe,path=$consolePipe,console=true") }
         19 { $arguments += @('--serial', "hardware=virtio-console,num=$i,type=namedpipe,path=$sensorsControl") }
         20 { $arguments += @('--serial', "hardware=virtio-console,num=$i,type=namedpipe,path=$sensorsData") }
         default { $arguments += @('--serial', "hardware=virtio-console,num=$i,type=sink") }
@@ -136,14 +130,31 @@ for ($i = 1; $i -le 20; $i++) {
 }
 
 $started = Get-Date
-$process = Start-Process -FilePath $Crosvm -ArgumentList $arguments -PassThru -WindowStyle Hidden
+# -p 的参数里有空格，Start-Process 的数组参数会被直接拼成字符串，这里自己加引号。
+$argLine = ($arguments | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
+$process = Start-Process -FilePath $Crosvm -ArgumentList $argLine `
+    -RedirectStandardOutput (Join-Path $logDirFull 'crosvm.out.log') `
+    -RedirectStandardError (Join-Path $logDirFull 'crosvm.err.log') `
+    -PassThru -NoNewWindow
 Write-Host "crosvm pid $($process.Id)"
 
+$consoleDriver = $null
+if ($ConsoleScript) {
+    $consoleDriver = Start-Process -FilePath 'python' `
+        -ArgumentList @($consoleTool, $consolePipe, (Resolve-Path $ConsoleScript).Path,
+            '--log', (Join-Path $logDirFull 'console-input.log')) `
+        -RedirectStandardOutput (Join-Path $logDirFull 'console.out.log') `
+        -RedirectStandardError (Join-Path $logDirFull 'console.err.log') `
+        -PassThru -WindowStyle Hidden
+    Write-Host "console driver pid $($consoleDriver.Id)"
+}
+
+$bootLog = Join-Path $logDirFull 'console-input.log'
 $deadline = (Get-Date).AddSeconds($Seconds)
-while ((Get-Date) -lt $deadline) {
-    Start-Sleep -Seconds 5
-    if ((Test-Path (Join-Path $LogDir 'hvc0.log')) -and
-        (Select-String -Path (Join-Path $LogDir 'hvc0.log') -Pattern 'sys.boot_completed=1' -Quiet -ErrorAction SilentlyContinue)) {
+while ($Seconds -gt 0 -and (Get-Date) -lt $deadline) {
+    Start-Sleep -Seconds 3
+    if ((Test-Path $bootLog) -and
+        (Select-String -Path $bootLog -Pattern 'sys.boot_completed=1' -Quiet -ErrorAction SilentlyContinue)) {
         Write-Host ("sys.boot_completed=1（进程启动后 {0:N1}s）" -f ((Get-Date) - $started).TotalSeconds)
         break
     }
@@ -153,7 +164,12 @@ while ((Get-Date) -lt $deadline) {
     }
 }
 
+if ($consoleDriver -and (Get-Process -Id $consoleDriver.Id -ErrorAction SilentlyContinue)) {
+    Write-Host '--- 等待控制台脚本结束 ---'
+    $consoleDriver.WaitForExit(1800000) | Out-Null
+}
+
 if (-not $KeepRunning) {
     Get-Process -Id $process.Id -ErrorAction SilentlyContinue | Stop-Process -Force
-    Get-Process -Id $host_stub.Id -ErrorAction SilentlyContinue | Stop-Process -Force
+    Get-Process -Id $hostStub.Id -ErrorAction SilentlyContinue | Stop-Process -Force
 }

@@ -13,7 +13,7 @@
 
 | 编号 | 目标 | 完成标准 | 状态 |
 |---|---|---|---|
-| M0 | 启动基线与对照 | crosvm 与 gameDroid 的 VMM 各自在 WHP 上启动预编译的 Cuttlefish x86_64_only 镜像，多核时钟稳定；记录启动时间、Geekbench、VM exit 次数、空闲 CPU 占用 | 进行中（两个 VMM 都完成启动；Geekbench、VM exit、冷启动到可操作未采集） |
+| M0 | 启动基线与对照 | crosvm 与 gameDroid 的 VMM 各自在 WHP 上启动预编译的 Cuttlefish x86_64_only 镜像，多核时钟稳定；记录启动时间、Geekbench、VM exit 次数、空闲 CPU 占用 | 进行中（两个 VMM 都完成启动：crosvm 28.5 s / gameDroid 25.5 s；稳定空闲 CPU：crosvm 7.16% 单核 / gameDroid 7.58% 单核；Geekbench 因客机无网络、VM exit 因 crosvm 统计打印卡住未采到） |
 | M1 | 真实 GPU 与底座决策 | gfxstream 在 NVIDIA、AMD、Intel 三类显卡上跑通 Vulkan 与 GLES；与 AVD、Google Play Games PC 对比跑分；按四项标准选定底座；评估多窗口方案与渲染器隔离 | 未开始 |
 | M2 | 自建镜像流水线 | 自动构建 AOSP 17：自编内核（Hyper-V 支持、无滴答、气球）、Digitalis、microG 补丁、系统裁剪、桌面窗口模式 | 未开始 |
 | M3 | 应用日常可用 | 单窗口下 Windows 输入法、音频与麦克风、网络、剪贴板、文件共享、APK 安装、应用模式动态内存；多窗口方案定案 | 未开始 |
@@ -32,8 +32,8 @@ M0 的判断标准是同一份基线数据，不是功能数量。两个 VMM 用
 - [x] 获取 Google 预编译的 Cuttlefish `aosp_cf_x86_64_only_phone` 镜像，固定构建 16968706 与校验和（见 [status/2026-11-25-m0-baseline.md](status/2026-11-25-m0-baseline.md)）
 - [x] 构建 crosvm 的 Windows 版本（WHP 后端，BSD-3-Clause 分支，构建脚本与补丁见 `tools/m0/` 与 `vmm/crosvm/`）
 - [x] 在 WHP 上启动该镜像，确认多核与时钟稳定：gameDroid 的 bvmm 已完成；crosvm 补齐 sensors 的两条宿主通道（`/dev/hvc18` control、`/dev/hvc19` data）后也到 `sys.boot_completed=1`（2026-11-25，见 [status/2026-11-25-m0-baseline.md](status/2026-11-25-m0-baseline.md)）
-- [x] 用 gameDroid 的 VMM 启动同一构建的镜像，2 vCPU / 4 GiB 下 `sys.boot_completed=1` 用时 31.5 s
-- [ ] 采集基线：冷启动到可操作、Geekbench 单核与多核、VM exit 次数、空闲 CPU 占用（启动时间与 crosvm 稳定空闲 CPU 已有初值；Geekbench、VM exit、冷启动到可操作未完成，gameDroid 的稳定空闲值要重采）
+- [x] 用 gameDroid 的 VMM 启动同一构建的镜像，2 vCPU / 4 GiB 下 `sys.boot_completed=1` 用时 31.5 s（同一方法重测为 25.5 s，见 [status/2026-11-25-m0-baseline.md](status/2026-11-25-m0-baseline.md)）
+- [ ] 采集基线：冷启动到可操作、Geekbench 单核与多核、VM exit 次数、空闲 CPU 占用（启动时间已采到：crosvm 28.5 s、gameDroid 25.5 s；稳定空闲 CPU：crosvm 7.16%、gameDroid 7.58% 单核，crosvm 侧要先应用 `vmm/crosvm/0003-input-error-loop.patch`；Geekbench 因客机无网络未采到，VM exit 因统计打印卡住未采到）
 - [ ] 整理两份数据，作为 M1 底座决策的输入
 
 采集基线时记录机器配置、Windows Build、驱动版本与镜像版本；数据不附环境的，不进入比较。

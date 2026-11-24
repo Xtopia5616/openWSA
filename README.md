@@ -51,7 +51,7 @@ OpenWSA 让安卓应用在 Windows 11 上以接近原生的性能运行：每个
 | 技术路线（第三版） | 已定稿，见 [docs/design/technical-route-v3.md](docs/design/technical-route-v3.md) |
 | 架构决策记录 | 8 项，见 [docs/adr/README.md](docs/adr/README.md) |
 | 启动器脚手架与 `openwsa doctor` | 已完成，2026-11-25 |
-| M0：crosvm 与 gameDroid VMM 的 WHP 基线 | 进行中：两个 VMM 都完成启动，crosvm 需要 sensors 的两条宿主通道；Geekbench、VM exit 次数、冷启动到可操作未采集，见 [status/2026-11-25-m0-baseline.md](docs/status/2026-11-25-m0-baseline.md) |
+| M0：crosvm 与 gameDroid VMM 的 WHP 基线 | 进行中：两个 VMM 都完成启动（crosvm 28.5 s / gameDroid 25.5 s），稳定空闲 CPU 7.16% / 7.58% 单核（crosvm 需要 `vmm/crosvm/0003-input-error-loop.patch` 修掉 Windows 的 virtio-input 错误循环）；Geekbench 因客机无网络、VM exit 因 crosvm 统计打印卡住未采到，见 [status/2026-11-25-m0-baseline.md](docs/status/2026-11-25-m0-baseline.md) |
 | M1：gfxstream 与 VMM 底座定案 | 未开始 |
 
 参考机器（Intel Arc 核显、WHP 已启用）的探测结果记录在 [docs/status/2026-11-25-environment.md](docs/status/2026-11-25-environment.md)。
