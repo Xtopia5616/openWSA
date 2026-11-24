@@ -1,0 +1,47 @@
+name: 缺陷报告
+description: 报告构建、启动器或 doctor 的问题
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        M0 阶段的问题大多与环境有关，请附上 `openwsa doctor` 的输出。
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境
+      description: Windows 版本、CPU、显卡与驱动版本、Rust 版本
+      placeholder: |
+        Windows 11 Build 22631
+        Intel Core ...，显卡驱动 ...
+        Rust 1.96.0
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: doctor 输出
+      description: 运行 `cargo run -p openwsa-launcher -- doctor` 的结果
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      render: text
+    validations:
+      required: true

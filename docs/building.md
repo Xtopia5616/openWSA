@@ -1,0 +1,59 @@
+# 构建指南
+
+## 启动器
+
+### 环境
+
+- Windows 11 x86_64，Build 22000 或更高
+- Rust 1.96 或更高，默认 `x86_64-pc-windows-msvc` 工具链
+- 已安装 Visual Studio 生成工具（C++ 桌面开发工作负载）
+
+启动器只使用 Win32 文档化接口，没有第三方依赖，离线环境也能构建。
+
+### 命令
+
+```powershell
+cargo build --workspace
+cargo test --workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run -p openwsa-launcher -- doctor
+```
+
+`doctor` 只读取系统状态，不创建虚拟机、不改注册表。默认退出码为 0，`--strict` 在任一检查失败时返回 1。持续集成使用默认模式做冒烟运行：托管 runner 通常没有启用 WHP，严格模式会让它失败。
+
+### 持续集成
+
+`.github/workflows/ci.yml` 在 `windows-latest` 上执行格式化检查、Clippy、测试、构建与 `doctor` 冒烟运行。Rust 稳定版由 runner 预装。
+
+## 系统镜像（M2 起）
+
+镜像构建不在本仓库的当前范围内，`image/` 只保留说明与将来的设备树、内核配置。
+
+构建机要求（经验值）：
+
+- Linux x86_64，64 GB 内存，400 GB 以上可用磁盘
+- AOSP 17 源码与 Cuttlefish 设备树
+- Digitalis 的 android17 分支
+
+M0 与 M1 使用 Google 预编译的 Cuttlefish 镜像，不需要先搭建构建机。
+
+## VMM（M0 起）
+
+crosvm 分支以独立仓库维护，许可证 BSD-3-Clause，与上游保持一致以便回馈。Windows 构建步骤以上游文档为准（见技术路线参考资料）。本仓库的 `vmm/` 只放集成说明与脚本。
+
+如果 M1 改用 gameDroid 的 VMM，VMM 部分的许可证随它的上游。
+
+## 故障排查
+
+### WHP 不可用
+
+在“启用或关闭 Windows 功能”中勾选“Windows 虚拟机监控程序平台”，重启。该操作需要管理员权限。`doctor` 会区分四种情况：缺少 `WinHvPlatform.dll`、缺少 `WHvGetCapability` 导出、接口调用失败、接口正常但虚拟机监控程序未运行。
+
+### Vulkan 未枚举到设备
+
+安装或更新显卡驱动，运行 `vulkaninfo --summary` 对照。`doctor` 直接调用 Vulkan 加载器枚举物理设备，不依赖 `HKLM\SOFTWARE\Khronos\Vulkan\Drivers` 注册表项：新版加载器还会从设备的 PnP 注册信息发现 ICD。
+
+### 输出中文乱码
+
+`doctor` 在标准输出连接控制台时把代码页切到 65001。输出被重定向到文件或管道时按 UTF-8 解释。

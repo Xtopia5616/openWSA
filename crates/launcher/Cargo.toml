@@ -1,0 +1,13 @@
+[package]
+name = "openwsa-launcher"
+description = "OpenWSA launcher and Windows environment probe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "openwsa"
+path = "src/main.rs"
+
+[dependencies]
