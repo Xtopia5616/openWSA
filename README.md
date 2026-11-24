@@ -62,7 +62,7 @@ OpenWSA 让安卓应用在 Windows 11 上以接近原生的性能运行：每个
 
 - Windows 11 x86_64，Build 22000 或更高
 - 已启用“Windows 虚拟机监控程序平台”功能（WHP）
-- Rust 1.96 或更高，MSVC 工具链
+- Rust 1.100 或更高，MSVC 工具链（版本由 `rust-toolchain.toml` 固定，rustup 会自动安装）
 
 ```powershell
 cargo build --workspace

@@ -16,6 +16,8 @@
 | Vulkan | 加载器 1.4.313，枚举到 2 个物理设备 |
 | Rust | 1.96.0（x86_64-pc-windows-msvc） |
 
+上表的 Rust 版本是探测时的版本。随后工具链升级到 1.100.0，并固定在仓库根目录的 `rust-toolchain.toml`；其余环境数据不受影响。
+
 ## doctor 输出
 
 ```text

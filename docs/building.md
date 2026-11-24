@@ -5,7 +5,7 @@
 ### 环境
 
 - Windows 11 x86_64，Build 22000 或更高
-- Rust 1.96 或更高，默认 `x86_64-pc-windows-msvc` 工具链
+- Rust 1.100 或更高，默认 `x86_64-pc-windows-msvc` 工具链；版本与组件（`rustfmt`、`clippy`）由仓库根目录的 `rust-toolchain.toml` 固定，rustup 首次运行时会自动安装
 - 已安装 Visual Studio 生成工具（C++ 桌面开发工作负载）
 
 启动器只使用 Win32 文档化接口，没有第三方依赖，离线环境也能构建。
@@ -24,7 +24,7 @@ cargo run -p openwsa-launcher -- doctor
 
 ### 持续集成
 
-`.github/workflows/ci.yml` 在 `windows-latest` 上执行格式化检查、Clippy、测试、构建与 `doctor` 冒烟运行。Rust 稳定版由 runner 预装。
+`.github/workflows/ci.yml` 在 `windows-latest` 上执行格式化检查、Clippy、测试、构建与 `doctor` 冒烟运行。CI 按 `rust-toolchain.toml` 的同一版本安装工具链，不依赖 runner 预装的 stable。
 
 ## 系统镜像（M2 起）
 
