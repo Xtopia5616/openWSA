@@ -1,0 +1,25 @@
+diff --git a/disk/src/qcow/mod.rs b/disk/src/qcow/mod.rs
+index 86331d3ef..922333ad2 100644
+--- a/disk/src/qcow/mod.rs
++++ b/disk/src/qcow/mod.rs
+@@ -699,12 +699,15 @@ impl QcowFile {
+                 depth: params.depth + 1,
+                 ..Default::default()
+             };
+-            let backing_image_type = match header.backing_file_format {
+-                Some(format) => format,
+-                None => return Err(Error::MissingBackingFileFormat),
++            let backing_disk_file = match header.backing_file_format {
++                Some(format) => crate::open_disk_file_as(backing_params, format)
++                    .map_err(|e| Error::BackingFileOpen(Box::new(e)))?,
++                // Cuttlefish's qcow2 overlays omit the backing format extension and
++                // back onto a composite disk descriptor. Detect the backing format
++                // instead of rejecting the image outright.
++                None => crate::open_disk_file(backing_params)
++                    .map_err(|e| Error::BackingFileOpen(Box::new(e)))?,
+             };
+-            let backing_disk_file = crate::open_disk_file_as(backing_params, backing_image_type)
+-                .map_err(|e| Error::BackingFileOpen(Box::new(e)))?;
+             Some(backing_disk_file)
+         } else {
+             None

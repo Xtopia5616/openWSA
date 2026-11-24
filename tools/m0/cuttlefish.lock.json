@@ -1,0 +1,16 @@
+{
+  "branch": "aosp-android-latest-release",
+  "target": "aosp_cf_x86_64_only_phone-userdebug",
+  "build_id": "16968706",
+  "android": "17",
+  "archive": {
+    "build_id": "16968706",
+    "sha256": "810863433BFA6E6CDE2C880D3E2F7692A2B045C45A5E592FC58415316D15D81B",
+    "size": 1163635013
+  },
+  "host_package": {
+    "build_id": "16968706",
+    "sha256": "EE82AC50BBD1307238EB1193211AF71C1DC0B6BDDDF0562346FF06891F3351E8",
+    "size": 898832909
+  }
+}

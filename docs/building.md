@@ -40,7 +40,18 @@ M0 与 M1 使用 Google 预编译的 Cuttlefish 镜像，不需要先搭建构�
 
 ## VMM（M0 起）
 
-crosvm 分支以独立仓库维护，许可证 BSD-3-Clause，与上游保持一致以便回馈。Windows 构建步骤以上游文档为准（见技术路线参考资料）。本仓库的 `vmm/` 只放集成说明与脚本。
+crosvm 分支以独立仓库维护，许可证 BSD-3-Clause，与上游保持一致以便回馈。构建
+用固定提交与两个本地补丁：
+
+```powershell
+.\tools\m0\build-crosvm.ps1
+```
+
+脚本把源码放在仓库外的 `.m0/crosvm`，下载并校验 protoc，应用
+[`vmm/crosvm/`](../vmm/crosvm/README.md) 下的补丁，然后构建
+`all-msvc64,whpx,stats,composite-disk`。Windows 启动脚本与已知问题同样见该
+目录；M0 的结果见
+[`docs/status/2026-11-25-m0-baseline.md`](status/2026-11-25-m0-baseline.md)。
 
 如果 M1 改用 gameDroid 的 VMM，VMM 部分的许可证随它的上游。
 

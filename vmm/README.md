@@ -9,4 +9,7 @@ crosvm 分支以独立仓库维护，本目录只放集成说明与脚本，不�
 
 如果 M1 改用 gameDroid 的 VMM，VMM 部分的许可证随它的上游。
 
-当前状态：分支尚未建立，属于 M0 任务。
+当前状态：M0 分支已建立，固定在上游提交 `573d0db0`，构建脚本与两个本地补丁在
+[`crosvm/`](crosvm/README.md)。Windows 构建可用，U-Boot 启动路径未打通；直连
+内核可到 system_server，缺 Cuttlefish 宿主 HAL 通道。细节与数据见
+[`docs/status/2026-11-25-m0-baseline.md`](../docs/status/2026-11-25-m0-baseline.md)。
