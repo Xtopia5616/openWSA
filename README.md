@@ -114,6 +114,7 @@ Vulkan       加载器可用，2 个物理设备
 - [技术路线（第三版）](docs/design/technical-route-v3.md)
 - [路线图与 M0 任务清单](docs/roadmap.md)
 - [M0 基线记录](docs/status/2026-11-25-m0-baseline.md)
+- [M0 交接记录](docs/status/2026-11-25-m0-handoff.md)：现状、这轮的改动与未完成项
 - [架构决策记录](docs/adr/README.md)
 - [构建指南](docs/building.md)
 - [环境探测记录](docs/status/2026-11-25-environment.md)
@@ -137,6 +138,7 @@ Vulkan       加载器可用，2 个物理设备
 ## 参与
 
 项目处于早期阶段，最有价值的贡献是 M0、M1 的实验数据：crosvm 在 Windows 上的构建与启动记录、gfxstream 在 NVIDIA、AMD、Intel 显卡上的跑分、WHP 各项优化的收益。提交前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
 
 
 
