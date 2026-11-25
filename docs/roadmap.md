@@ -35,7 +35,7 @@ M0 的判断标准是同一份基线数据，不是功能数量。两个 VMM 用
 - [x] 用 gameDroid 的 VMM 启动同一构建的镜像，2 vCPU / 4 GiB 下 `sys.boot_completed=1` 用时 31.5 s（同一方法重测为 25.5 s，见 [status/2026-11-25-m0-baseline.md](status/2026-11-25-m0-baseline.md)）
 - [x] 采集 crosvm 的 VM exit 次数：修掉统计打印里的死锁后，用控制套接字让 crosvm 干净退出即可打印；141.6 s 窗口（启动 + 60 s 空闲）Io 737,813 / MMIO 91,135 / CPUID 1,531（2026-11-25，补丁 `vmm/crosvm/0005-windows-exit-stats-deadlock.patch`，见 [status/2026-11-25-m0-baseline.md](status/2026-11-25-m0-baseline.md)）
 - [x] 采集 gameDroid 的 Geekbench：2 vCPU / 4 GiB 下 Geekbench 5.4.1 单核 502、多核 772（2026-11-25；需要先上滑解锁屏幕、把网卡改回 `eth2` 拿到 DHCP，再用宿主上的 204 服务让连通性验证通过，结果页见 [status/2026-11-25-geekbench5-gamedroid.png](status/2026-11-25-geekbench5-gamedroid.png)）
-- [ ] 采集 crosvm 的 Geekbench：客机没有网络（net 后端关闭）、也没有可靠的命令通道，装不了也起不了 Geekbench；先修 net 后端，或把 APK 与启动命令放进客机镜像
+- [ ] 采集 crosvm 的 Geekbench：阻塞在 crosvm 的 Windows 网络能力上——这个提交没有 `--net` 参数（`crosvm run --net` 直接报 Unrecognized argument），net 后端无条件启动会把 VM 带崩；要给 Windows 补网络设备后端才能测
 - [x] 采集冷启动到可操作：crosvm 用 logcat（virtio-console num=3）打点，home resumed 约 38 s（框架层判定）；gameDroid 为 boot 46.6 s + Settings `am start -W` 3.1 s（2026-11-25，见 [status/2026-11-25-m0-baseline.md](status/2026-11-25-m0-baseline.md)）
 - [ ] 让 crosvm 的窗口真的显示并接输入注入：GPU 窗口现在是隐藏的 1×1，"可操作"还只是客机框架层判定
 - [ ] 整理两份数据，作为 M1 底座决策的输入（启动时间、空闲 CPU、VM exit、gameDroid 的 Geekbench、冷启动已可写；只缺 crosvm 的 Geekbench）
@@ -58,6 +58,7 @@ M1 结束时按四项标准在 crosvm 与 gameDroid 的 VMM 之间定案：
 ## 发布范围
 
 首发版本（M4）承诺：每应用窗口、Windows 输入法、音频与麦克风、网络、剪贴板、文件共享、APK 安装、应用模式动态内存、安装器与 VMM 沙箱。游戏模式、摄像头、硬件解码、高刷新率与键位映射在首发之后。
+
 
 
 
