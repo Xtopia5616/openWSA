@@ -138,11 +138,16 @@ gameDroid 侧已经跑通（2 vCPU / 4 GiB，Geekbench 5.4.1：单核 502 / 多�
 - gameDroid 的 Geekbench 5 已采到：单核 502 / 多核 772（2 vCPU / 4 GiB）。跑通需要
   先上滑解锁屏幕、把 `buried_eth2` 改回 `eth2` 拿到 DHCP，再用宿主上的 204 服务
   （`net204.py` + `captive_portal_http_url`）让连通性验证通过。
-- crosvm 的 Geekbench 仍未采到：客机没有网络（net 后端关闭），也没有可靠的命令通道。
+- crosvm 的客机网络已修通：`0006` 修掉 Windows vhost-user net 队列启动的单行 bug 后，
+  slirp 的 DHCP 给出 `10.0.2.4/24`；需要 `no_timer_check`，并把 `buried_eth0` 改回
+  `eth0` 才能被 EthernetTracker 接管。
+- crosvm 的 Geekbench 仍未采到：网络通了，但 ttyS0 的命令通道连发多条会丢，装 APK、
+  点按钮、取结果这一串还没打通。
 - 冷启动到可操作已采：crosvm 用 logcat（virtio-console num=3，`logcat-host.py`）打点，
   home resumed 约 38 s（框架层判定）；gameDroid 为 boot 46.6 s + Settings
   `am start -W` 3.1 s。crosvm 的 GPU 窗口在宿主上仍是隐藏的 1×1，"可操作"还不是窗口
   层面的事实。
+
 
 
 

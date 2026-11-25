@@ -1,0 +1,16 @@
+diff --git a/devices/device_virtio_net/src/vhost_user/sys/windows.rs b/devices/device_virtio_net/src/vhost_user/sys/windows.rs
+index cabf44612..854f87c59 100644
+--- a/devices/device_virtio_net/src/vhost_user/sys/windows.rs
++++ b/devices/device_virtio_net/src/vhost_user/sys/windows.rs
+@@ -162,7 +162,10 @@ pub(crate) fn start_queue<T: 'static + IntoAsync + TapT>(
+     queue: virtio::Queue,
+     _mem: GuestMemory,
+ ) -> anyhow::Result<()> {
+-    if backend.workers.get(idx).is_some() {
++    // `workers` is a fixed-size array, so `get(idx).is_some()` would always be true and every
++    // queue start would try to stop a worker that does not exist yet ("worker not found when
++    // stopping queue"). Check the entry, not the index — the Linux implementation already does.
++    if backend.workers[idx].is_some() {
+         warn!("Starting new queue handler without stopping old handler");
+         backend.stop_queue(idx)?;
+     }

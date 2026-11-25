@@ -25,12 +25,12 @@ OpenWSA 的 crosvm Windows 分支说明。源码在独立仓库，许可证 BSD-
 | 补丁 | 原因 |
 |---|---|
 | `0001-qcow-backing-format.patch` | Cuttlefish 的 qcow2 overlay 没有 backing format 扩展；缺省时自动探测 backing 类型，而不是拒绝镜像 |
-| `0002-windows-net-off.patch` | Windows 的 slirp/vhost-user net 后端在客户机重新配置 virtio-net 队列时会让整个 VM 退出；M0 不需要网络，暂时关闭 |
 | `0003-input-error-loop.patch` | virtio-input 的事件源在管道断开后一直可读、读取一直失败，worker 空转并把错误刷进日志（5 分钟 1.8 GB，吃掉一个核）；出错时把事件源从 wait context 移除 |
 | `0004-windows-serial-input.patch` | Windows 的 8250 串口只实现了输出，宿主写进命名管道的字节到不了客机；补丁加读取线程，把字节送进客机 UART，ttyS0 上的 console shell 因此可以接收命令（实测只稳到第一段输入，见下） |
 | `0005-windows-exit-stats-deadlock.patch` | `BusStatistics::merged` 在同一个结构体字面量里对同一个 mutex 加锁两次，`--exit-stats` 打印到 `Statistics Collected:` 就死锁，crosvm 退不出去；改成一次加锁取齐字段 |
+| `0006-windows-net-queue-start.patch` | Windows 的 vhost-user net 后端把 `workers.get(idx).is_some()` 当成"已有队列处理者"来判断，而 `workers` 是定长数组、该表达式恒为真；于是每个队列第一次启动都会去停一个不存在的 worker，net 设备进程退出、broker 把整个 VM 带走。改成检查元素本身（Linux 实现本来就是这样） |
 
-补丁只用于 M0 实验。两个问题都应作为独立修复回馈上游或替换成正式实现。
+这些补丁只用于 M0 实验，每个问题都应作为独立修复回馈上游或替换成正式实现。
 
 ## 启动
 
@@ -99,6 +99,24 @@ python ..\..\tools\m0\sensors-host.py \\.\pipe\cf-sensors-control \\.\pipe\cf-se
 这个数要带 `0003-input-error-loop.patch`，否则 virtio-input 的错误循环会把它抬到 100%
 以上（5 分钟写 1.8 GB 日志）。
 
+### 客机网络
+
+`0006` 之后，run-mp 的 broker 会拉起 slirp + vhost-user net 两个子进程，客机多出一张
+virtio-net（`virtio9`）。两件要注意的事：
+
+- 要加内核参数 `no_timer_check`：不带它时内核在 4 s 处报
+  `IO-APIC + timer doesn't work!` 直接 panic（多一张 virtio-net 改变了中断分配）；
+- Cuttlefish 镜像会把它改名成 `buried_eth0`，Android 的 EthernetTracker 只接管
+  `eth\d`。在客机里改回来并拉起：
+
+  ```text
+  su 0 sh -c 'ip link set buried_eth0 name eth0; ip link set eth0 up'
+  ```
+
+之后 slirp 的 DHCP 给出 `10.0.2.4/24`（网关 `10.0.2.2`），`IpClient/eth0` 正常上报
+LinkProperties。带 net 的启动比不带慢（实测 53–96 s 对 34–76 s），做启动时间基线时
+要说明用的是哪一种配置。
+
 ### 串口控制台
 
 `androidboot.console=ttyS0`、`androidboot.serialconsole=1` 时 Android 的 console
@@ -153,6 +171,9 @@ Unknown         5               2.3µs
 ```
 
 不要用 Windows Hyper-V 的 intercept counter 代替：两者统计口径不同。
+
+
+
 
 
 
