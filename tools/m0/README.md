@@ -10,6 +10,7 @@ M0 的取镜像、构建 crosvm 与采集脚本。所有产物写到仓库外（
 | `fetch-cuttlefish.ps1` | 按 `cuttlefish.lock.json` 取 Google 预编译镜像与 host 包；构建号可覆盖，`-Latest` 才查询 CI 最新构建 |
 | `build-crosvm.ps1` | 克隆固定提交、应用 `vmm/crosvm/*.patch`、构建 `all-msvc64,whpx,stats,composite-disk` |
 | `initrd-bootconfig.py` | 改写 initrd 尾部 bootconfig 里的 androidboot 键（重算 size 与 checksum）；改 console 设备时用 |
+| `initrd-list.py` | 列出 initrd 的段结构与 cpio 条目；要往 initrd 里加文件时先看它 |
 | `sensors-host.py` | Cuttlefish sensors HAL 的宿主通道（`/dev/hvc18` control、`/dev/hvc19` data），crosvm on Windows 启动镜像时必需 |
 | `console.py` | 驱动 crosvm 的客机 console shell，并在客机里拉起可靠通道（TCP 反连 shell 或 `/dev/hvc5` 上的 shell）：逐条命令、取回输出、取回二进制（截图）、记录时间点 |
 | `measure.ps1` | 观察 VMM 日志中的启动标记，采样进程 CPU 与峰值工作集，输出 Markdown 和 JSON |
