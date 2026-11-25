@@ -48,12 +48,27 @@
     控制台放 ttyS0（8250，需要 0004 补丁）还是 hvc0（virtio-console）。默认 ttyS0，
     因为 hvc0 上的 console 服务会被客机的 SELinux/DAC 拒绝。
 
+.PARAMETER ConsoleWatch
+    控制台脚本跑完之后继续监听的文件：往这个文件追加一行，`console.py` 就当作下一条
+    指令执行。配合 `-ConsoleScript` 做"启动后交互式实验"，不必为每一步重启 VM；
+    文件里写 `quit` 结束。
+
 .PARAMETER StopAfterIdleSeconds
     看到 sys.boot_completed=1 后再空闲这么多秒，然后用 -ControlSocket 调
     `crosvm stop` 让 VM 干净退出；配合 -ExitStats 打印 VM exit 统计。
 
 .PARAMETER ControlSocket
     控制套接字（命名管道），例如 \\.\pipe\cf-ctl。
+
+.PARAMETER ShellPipe
+    数据用的 virtio-console 命名管道（num=6，客机里是 /dev/hvc5）。ttyS0 的 8250
+    在输出快的时候会丢字节，不适合当脚本通道；这条给客机里再开一个 shell 用，
+    `tools/m0/guest-shell.py` 是配套的客户端。要看客机画面时用它跑
+    `screencap -p | base64`，不必再挂磁盘。
+
+.PARAMETER InputDevice
+    额外的 `--input` 参数，例如 `single-touch,path=\\.\pipe\cf-touch,width=720,height=1080`。
+    crosvm 在 Windows 上没有默认输入设备，客机的触摸注入要靠它。
 
 .PARAMETER Seconds
     观察 sys.boot_completed=1 的时限；0 表示一直运行。
@@ -81,9 +96,12 @@ param(
     [int]$Seconds = 600,
     [ValidateSet('ttyS0', 'hvc0')][string]$ConsolePort = 'ttyS0',
     [string]$ConsoleScript,
+    [string]$ConsoleWatch,
     [int]$StopAfterIdleSeconds = 0,
     [string]$ControlSocket,
     [string]$LogcatPipe,
+    [string]$ShellPipe,
+    [string[]]$InputDevice = @(),
     [ValidateSet('TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR')][string]$LogLevel = 'INFO',
     [switch]$KeepRunning,
     [switch]$ExitStats
@@ -132,13 +150,16 @@ $arguments = @(
 )
 if ($ExitStats) { $arguments += '--exit-stats' }
 if ($ControlSocket) { $arguments += @('-s', $ControlSocket) }
+foreach ($device in $InputDevice) { $arguments += @('--input', $device) }
 $arguments += @($Kernel, '-i', $Initrd, '-p', $params, '--block', "path=$Disk")
 foreach ($disk in $ExtraBlock) { $arguments += @('--block', "path=$disk") }
 
 # 控制台：ttyS0（8250）或 /dev/hvc0（virtio-console）。两者在 Windows 上都走命名管道，
 # 需要平台补丁 0004-windows-serial-input.patch 提供宿主到客机的输入路径。
+# `stdin=true` 只是把上游 arch 里那条"轮询 in_stream"的读者线程关掉：它和 0004 的
+# 叠加读者线程会在同一个管道实例上抢字节，一条命令被拆进两个队列（见 README 串口一节）。
 if ($ConsolePort -eq 'ttyS0') {
-    $arguments += @('--serial', "hardware=serial,num=1,type=namedpipe,path=$consolePipe")
+    $arguments += @('--serial', "hardware=serial,num=1,type=namedpipe,path=$consolePipe,stdin=true")
 } else {
     $arguments += @('--serial', 'hardware=serial,num=1,type=sink')
 }
@@ -160,6 +181,13 @@ for ($i = 1; $i -le 20; $i++) {
                 $arguments += @('--serial', "hardware=virtio-console,num=$i,type=sink")
             }
         }
+        6 {
+            if ($ShellPipe) {
+                $arguments += @('--serial', "hardware=virtio-console,num=$i,type=namedpipe,path=$ShellPipe")
+            } else {
+                $arguments += @('--serial', "hardware=virtio-console,num=$i,type=sink")
+            }
+        }
         19 { $arguments += @('--serial', "hardware=virtio-console,num=$i,type=namedpipe,path=$sensorsControl") }
         20 { $arguments += @('--serial', "hardware=virtio-console,num=$i,type=namedpipe,path=$sensorsData") }
         default { $arguments += @('--serial', "hardware=virtio-console,num=$i,type=sink") }
@@ -169,6 +197,8 @@ for ($i = 1; $i -le 20; $i++) {
 $started = Get-Date
 # -p 的参数里有空格，Start-Process 的数组参数会被直接拼成字符串，这里自己加引号。
 $argLine = ($arguments | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
+# 留一份实际参数，复现时不必猜。
+Set-Content -Path (Join-Path $logDirFull 'crosvm-args.txt') -Value $argLine -Encoding utf8
 $process = Start-Process -FilePath $Crosvm -ArgumentList $argLine `
     -RedirectStandardOutput (Join-Path $logDirFull 'crosvm.out.log') `
     -RedirectStandardError (Join-Path $logDirFull 'crosvm.err.log') `
@@ -187,9 +217,13 @@ if ($LogcatPipe) {
 
 $consoleDriver = $null
 if ($ConsoleScript) {
+    $consoleArgs = @($consoleTool, $consolePipe, (Resolve-Path $ConsoleScript).Path,
+        '--log', (Join-Path $logDirFull 'console-input.log'))
+    if ($ConsoleWatch) {
+        $consoleArgs += @('--watch', (Join-Path $repo $ConsoleWatch))
+    }
     $consoleDriver = Start-Process -FilePath 'python' `
-        -ArgumentList @($consoleTool, $consolePipe, (Resolve-Path $ConsoleScript).Path,
-            '--log', (Join-Path $logDirFull 'console-input.log')) `
+        -ArgumentList $consoleArgs `
         -RedirectStandardOutput (Join-Path $logDirFull 'console.out.log') `
         -RedirectStandardError (Join-Path $logDirFull 'console.err.log') `
         -PassThru -WindowStyle Hidden

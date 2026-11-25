@@ -1,0 +1,21 @@
+# crosvm 上开一条可靠命令通道：等开机完成，探到 ttyS0 输入可用，只发一行把客机里的
+# shell 反连到宿主；之后 run / capture 走 TCP，不再受 8250 输入丢字节的影响。
+#
+# 用法：
+#   .\vmm\crosvm\run-direct.ps1 -Crosvm .m0\src\crosvm\target\release\crosvm.exe `
+#       -Kernel .m0\prepared-hvc\kernel -Initrd .m0\prepared-hvc\initrd-ttyS0.img `
+#       -CmdlineFile .m0\prepared-hvc\cmdline-net.txt -Disk .m0\gd.cdisk `
+#       -ConsolePort ttyS0 -ConsoleScript tools\m0\scripts\crosvm-boot.script `
+#       -ConsoleWatch .m0\console-watch.txt -LogcatPipe '\\.\pipe\cf-logcat'
+#
+# 之后往 .m0\console-watch.txt 追加 `run ...` / `capture ...`，写 quit 结束。
+#
+# waitinput 是必要的：8250 的输入在客机输出拥挤时会整行丢；只有探到回显出现，后面的
+# 引导行才有意义。netshell 连不上会按 45 秒重发引导，直到 TCP 通道建立或超时。
+expect sys.boot_completed=1 --timeout 300
+wait 5
+waitinput 180
+netshell
+run id
+run getprop sys.boot_completed
+run ip -4 addr show eth0 | head -3

@@ -1,0 +1,28 @@
+# crosvm + Geekbench 5 CPU：开机、开通道、解锁、启动、点 RUN、等结果、取截图。
+#
+# 用法（`.m0\shots` 目录要先存在）：
+#   .\vmm\crosvm\run-direct.ps1 -Crosvm .m0\src\crosvm\target\release\crosvm.exe `
+#       -Kernel .m0\prepared-hvc\kernel -Initrd .m0\prepared-hvc\initrd-ttyS0.img `
+#       -CmdlineFile .m0\prepared-hvc\cmdline-net.txt -Disk .m0\gd.cdisk `
+#       -ConsolePort ttyS0 -ConsoleScript tools\m0\scripts\crosvm-geekbench.script
+#
+# 前提：共用 userdata 里已经装好 Geekbench 5.4.1（`pm path com.primatelabs.geekbench5`
+# 有输出），客机网络不需要联网——Geekbench 的 CPU 部分离线。
+# 坐标按 720×1080 实测；换镜像或分辨率要对锁屏上滑与 RUN 按钮的位置重拍。
+# 点 RUN 之后约 150 s 出结果页，wait 200 留余量。
+expect sys.boot_completed=1 --timeout 300
+wait 5
+waitinput 180
+netshell
+run input keyevent 224
+run wm dismiss-keyguard
+run input keyevent 82
+run input swipe 360 1000 360 200 300
+wait 3
+capture .m0/shots/gb-unlock.png screencap -p
+run am start -W -n com.primatelabs.geekbench5/com.primatelabs.geekbench.HomeActivity
+wait 5
+capture .m0/shots/gb-home.png screencap -p
+run input tap 520 857
+wait 200
+capture .m0/shots/gb-result.png screencap -p

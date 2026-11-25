@@ -1,27 +1,32 @@
 #!/usr/bin/env python3
-r"""驱动 crosvm 命名管道串口上的 Android console shell。
+r"""驱动 crosvm 客机里的 Android console shell，并把它升级成一条可靠的 TCP 通道。
 
-crosvm 在 Windows 上的两种串口用法不同：
+控制台在 ttyS0（`hardware=serial,num=1,type=namedpipe`，宿主到客机的输入要
+`vmm/crosvm/0004-windows-serial-input.patch`）。8250 的输入侧没有流控，内核日志
+又和命令回显混在一起，连续发命令时会丢字节、截断命令，所以 ttyS0 只用来做一件事：
+在客机里拉起一个反连宿主的 shell（toybox `nc HOST PORT sh`）。客机经 slirp 出网，
+宿主上的监听地址是本机的局域网地址（crosvm 默认不编进
+`guest-to-host-net-loopback`，10.0.2.2 到不了宿主的 127.0.0.1）。
 
-* `hardware=serial,type=namedpipe`（ttyS0，8250）：只有输出。crosvm 的
-  `create_system_type_serial_device` 忽略 input 参数，`Serial::read` 也从不读
-  `in_stream`，宿主写进去的字节到不了客机。所以命令不能从 ttyS0 注入。
-* `hardware=virtio-console,type=namedpipe`（/dev/hvcN）：有完整的输入线程
-  （`device_virtio_console/src/sys/windows.rs`），可以读写。
+TCP 通道建立后，`run` 与 `capture` 都走它：没有回显、没有内核日志、不丢字节，
+可以连续执行任意多条命令，也能取回二进制（截图）。
 
-Android 的 console shell 绑在 `androidboot.console` 指定的设备上。Cuttlefish
-镜像把它写在 initrd 尾部的 bootconfig 里（ttyS0），要挪到 hvc0 需要改写
-bootconfig（见 `initrd-bootconfig.py`），然后这样启动：
+指令（脚本文件每行一条，`#` 开头为注释）：
 
-    crosvm run ... \
-      --serial hardware=virtio-console,num=1,type=namedpipe,path=\\.\pipe\cf-console,console=true
-
-本脚本作为管道客户端连上去，按行执行指令：
-
-  send <text>            向控制台发送一行（不等待）
-  run <command>          发一条命令，用独占标记行取出它的输出
+  netshell [IP]          经 ttyS0 拉起反连 shell（顺带把 buried_eth0 改回 eth0 拉起）；
+                         IP 缺省时取宿主默认路由出口的地址
+  pipeshell [PATH]       连接 `-ShellPipe` 那条 virtio-console（客机 /dev/hvc5）上的 shell，
+                         PATH 缺省为 \\.\pipe\cf-sh；握手成功后 run/capture 走它
+  waitinput [秒]         反复往 ttyS0 发探测行，直到回显出现（输入通路真的可用）再返回；
+                         8250 的输入在客机输出拥挤时会整行丢失，先探到通再做后续动作
+  sendx <regex> <text>   send text，直到 ttyS0 输出匹配 regex；最多 8 次
+  send <text>            向 ttyS0 发送一行（不等待）
+  run <command>          执行命令并打印输出；有 hvc/TCP 通道时走通道，否则走 ttyS0
+  capture <path> <cmd>   执行输出二进制到 stdout 的命令（自动包一层 base64），
+                         解码后写到宿主上的 path；用于 `screencap -p` 取回画面
   wait <seconds>         等待
-  expect <regex>         等输出里出现匹配（默认 120 秒，可加 --timeout N）
+  expect <regex>         等 ttyS0 输出里出现匹配（默认 120 秒，可加 --timeout N）
+  until <s> <regex> <cmd>  每 5 秒执行一次 cmd，直到输出匹配 regex 或超过 s 秒
   echo <text>            只在本地记录一行
   quit                   结束驱动
 
@@ -29,8 +34,10 @@ bootconfig（见 `initrd-bootconfig.py`），然后这样启动：
 算起的秒数，用于给启动测量打时间点。
 """
 import argparse
+import base64
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -79,9 +86,10 @@ class Console:
                 self.log.flush()
 
     def send(self, line: str) -> None:
-        # 一行一行写，给客机的 tty 缓冲留出取走的时间。
+        # 一次写整行：crosvm 的串口读取线程按每次 ReadFile 的返回交付字节，
+        # 逐字节写会把它拆成很多次 1 字节的读取（见 vmm/crosvm/README.md 的串口一节）。
         self.pipe.write((line + "\n").encode())
-        time.sleep(0.15)
+        time.sleep(0.2)
 
     def wait_line(self, token: str, timeout: float) -> int:
         """等一条只含 token 的输出行，返回它的起始偏移；超时返回 -1。"""
@@ -107,7 +115,175 @@ class Console:
         return False
 
 
+class NetShell:
+    """客机里 `nc HOST PORT sh` 反连过来的 shell。
+
+    sh 的 stdin 不是终端：没有提示符、没有回显，输出按字节原样到达。每条命令后面
+    跟一行带序号与退出码的结束标记，读到标记即为结束。
+    """
+
+    def __init__(self, sock: socket.socket):
+        self.sock = sock
+        self.buf = b""
+        self.counter = 0
+
+    def run(self, command: str, timeout: float) -> tuple[bool, str]:
+        self.counter += 1
+        marker = f"__OWSA_END_{self.counter}_"
+        # 标记用 printf 拼出来，命令文本里就不会出现完整的标记串。
+        script = f"{{ {command}\n}} </dev/null 2>&1; printf '\\n%s%s__\\n' '{marker}' \"$?\"\n"
+        self.sock.sendall(script.encode())
+        rx = re.compile(rb"\n" + re.escape(marker.encode()) + rb"(\d+)__\n")
+        deadline = time.time() + timeout
+        while True:
+            m = rx.search(self.buf)
+            if m:
+                out, self.buf = self.buf[: m.start()], self.buf[m.end():]
+                return m.group(1) == b"0", out.decode("utf-8", "replace")
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return False, self.buf.decode("utf-8", "replace")
+            self.sock.settimeout(min(remaining, 5.0))
+            try:
+                chunk = self.sock.recv(1 << 16)
+            except socket.timeout:
+                continue
+            if not chunk:
+                return False, "[连接已断开]"
+            self.buf += chunk
+
+
+class PipeShell:
+    """客机里 `/dev/hvcN` 另一端的 shell，宿主通过同一个命名管道读写。
+
+    virtio-console 的 Windows 实现有完整的输入线程，输入不会被 8250 那套
+    输出拥挤时的丢字节影响；客机里用 `exec sh </dev/hvc5 >/dev/hvc5 2>&1 &`
+    把 shell 挂上去。sh 的 stdin/stdout 都不是终端，没有回显与提示符，所以
+    每条命令后面跟一行带序号与退出码的结束标记。
+    """
+
+    def __init__(self, path: str, timeout_s: float = 120.0):
+        deadline = time.time() + timeout_s
+        while True:
+            try:
+                self.pipe = open(path, "r+b", buffering=0)
+                break
+            except OSError:
+                if time.time() > deadline:
+                    raise SystemExit(f"无法连接到通信管道 {path}")
+                time.sleep(0.1)
+        self.buf = b""
+        self.lock = threading.Lock()
+        self.counter = 0
+        threading.Thread(target=self._read_loop, daemon=True).start()
+
+    def _read_loop(self) -> None:
+        while True:
+            try:
+                chunk = self.pipe.read(1 << 16)
+            except OSError:
+                return
+            if not chunk:
+                return
+            with self.lock:
+                self.buf += chunk
+
+    def run(self, command: str, timeout: float) -> tuple[bool, str]:
+        self.counter += 1
+        marker = f"__OWSH_{self.counter}_"
+        # 标记用 printf 拼出来，命令文本里就不会出现完整的标记串。
+        script = f"{{ {command}\n}} </dev/null 2>&1; printf '\\n%s%s__\\n' '{marker}' \"$?\"\n"
+        self.pipe.write(script.encode())
+        rx = re.compile(rb"\n" + re.escape(marker.encode()) + rb"(\d+)__\n")
+        deadline = time.time() + timeout
+        while True:
+            with self.lock:
+                m = rx.search(self.buf)
+                if m:
+                    out, self.buf = self.buf[: m.start()], self.buf[m.end():]
+                    return m.group(1) == b"0", out.decode("utf-8", "replace")
+            if time.time() > deadline:
+                with self.lock:
+                    out, self.buf = self.buf, b""
+                return False, "[超时] " + out.decode("utf-8", "replace")
+            time.sleep(0.02)
+
+
+def start_pipeshell(path: str, timeout: float = 60.0) -> PipeShell | None:
+    try:
+        shell = PipeShell(path, timeout)
+    except SystemExit as e:
+        print(f"[console] {e}", flush=True)
+        return None
+    shell.pipe.write(b"\n")
+    time.sleep(0.5)
+    ok, out = shell.run("id", 20)
+    if ok:
+        print(f"[console] hvc shell 已连上（{path}）：{out.strip()}", flush=True)
+        return shell
+    print(f"[console] hvc shell 测试命令失败：{out!r}", flush=True)
+    return shell
+
+
+def default_host_ip() -> str:
+    """宿主默认路由出口的地址（UDP connect 不发包，只让系统选路）。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect(("192.0.2.1", 9))
+        return s.getsockname()[0]
+
+
+def start_netshell(con: "Console", host_ip: str, timeout: float = 240.0) -> NetShell | None:
+    """让客机反连宿主，把 ttyS0 上的一行引导变成一条双向可靠通道。
+
+    客机里的 mksh 没有 /dev/tcp，toybox 的 nc 也没有 -e，所以 shell 用一条
+    FIFO 回环拼出来：
+
+        cat fifo | sh | nc HOST PORT > fifo
+
+    cat 打开 FIFO 读端与 nc 打开写端会配对，sh 的 stdin 来自 cat 的管道、
+    stdout 进 nc 的 stdin，于是 nc 的 stdout 回到 FIFO、被 cat 喂给 sh。
+    整段落在一个 `su 0 sh -c` 里后台执行：连不上就退出来重试，连上了就停在
+    nc 的阻塞读上，不会再动 ttyS0。
+    """
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind((host_ip, 0))
+    listener.listen(4)
+    port = listener.getsockname()[1]
+    # 整段放后台：ttyS0 上的 console shell 立刻回到提示符，重发这一行也无害。
+    bootstrap = (
+        "su 0 sh -c 'setenforce 0; ip link set buried_eth0 name eth0 2>/dev/null;"
+        " ip link set eth0 up; f=/data/local/tmp/owsh.fifo; rm -f $f; mkfifo $f;"
+        f" for i in $(seq 240); do cat $f | sh 2>&1 | nc {host_ip} {port} > $f;"
+        " sleep 2; done' >/dev/null 2>&1 &"
+    )
+    print(f"[console] netshell：监听 {host_ip}:{port}，等客机反连", flush=True)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        con.send("")
+        con.send(bootstrap)
+        listener.settimeout(45)
+        try:
+            sock, peer = listener.accept()
+        except socket.timeout:
+            print("[console] 45 秒内没有反连，重发引导命令", flush=True)
+            continue
+        listener.close()
+        shell = NetShell(sock)
+        ok, out = shell.run("id; getprop ro.build.version.release; ip -4 addr show eth0 | head -3", 30)
+        if ok:
+            print(f"[console] TCP shell 已连上（{peer[0]}:{peer[1]} -> {host_ip}:{port}）"
+                  f"\n{out}", flush=True)
+            return shell
+        print(f"[console] TCP shell 握手失败：{out!r}", flush=True)
+        sock.close()
+        return None
+    listener.close()
+    return None
+
+
 _run_counter = 0
+_shell: "NetShell | None" = None
 
 
 def clean_chunk(chunk: str, command: str) -> str:
@@ -157,7 +333,23 @@ def run_command(con: "Console", command: str, timeout: float = 120.0) -> tuple[b
     return True, clean_chunk(chunk, command)
 
 
+def run_any(con: "Console", command: str, timeout: float = 120.0) -> tuple[bool, str]:
+    """有 TCP 通道走 TCP，否则回落到 ttyS0 上的标记行。"""
+    if _shell is not None:
+        return _shell.run(command, timeout)
+    return run_command(con, command, timeout)
+
+
+def decode_base64(output: str) -> bytes:
+    payload = "".join(
+        line.strip() for line in output.replace("\r", "").split("\n")
+        if re.fullmatch(r"[A-Za-z0-9+/=]+", line.strip() or "-")
+    )
+    return base64.b64decode(payload, validate=True)
+
+
 def execute(con: Console, line: str, default_timeout: float) -> tuple[bool, bool]:
+    global _shell
     line = line.strip()
     if not line or line.startswith("#"):
         return True, False
@@ -166,12 +358,78 @@ def execute(con: Console, line: str, default_timeout: float) -> tuple[bool, bool
         print(f"\n[console] >>> {rest}", flush=True)
         con.send(rest)
         return True, False
+    if verb == "sendx":
+        pattern, _, text = rest.partition(" ")
+        for i in range(8):
+            print(f"\n[console] >>> {text}（第 {i+1} 次，等 {pattern}）", flush=True)
+            con.send(text)
+            if con.wait_for(pattern, 10):
+                print(f"[console] sendx 命中 {pattern}", flush=True)
+                return True, False
+            time.sleep(1)
+        print(f"[console] sendx 未命中：{pattern}", flush=True)
+        return False, False
+    if verb == "netshell":
+        host_ip = rest.strip() or default_host_ip()
+        _shell = start_netshell(con, host_ip)
+        print(f"\n[console] {'TCP shell 就绪' if _shell else 'TCP shell 失败'}", flush=True)
+        return _shell is not None, False
+    if verb == "pipeshell":
+        path = rest.strip() or r"\\.\pipe\cf-sh"
+        _shell = start_pipeshell(path)
+        print(f"\n[console] {'hvc shell 就绪' if _shell else 'hvc shell 失败'}", flush=True)
+        return _shell is not None, False
+    if verb == "waitinput":
+        limit = float(rest or 180)
+        deadline = time.time() + limit
+        n = 0
+        while time.time() < deadline:
+            n += 1
+            token = f"OWIN{n}"
+            con.send(f"echo {token}")
+            if con.wait_for(token, 8):
+                print(f"\n[console] ttyS0 输入可用（第 {n} 次探测，t={con.elapsed():.1f}s）", flush=True)
+                return True, False
+            time.sleep(2)
+        print(f"\n[console] ttyS0 输入在 {limit:.0f}s 内不可用", flush=True)
+        return False, False
     if verb == "run":
-        ok, output = run_command(con, rest, default_timeout)
+        ok, output = run_any(con, rest, default_timeout)
         print(f"\n[console] $ {rest}  (t={con.elapsed():.1f}s)", flush=True)
         print(output, flush=True)
         print(f"[console] {'ok' if ok else 'TIMEOUT'}", flush=True)
         return ok, False
+    if verb == "capture":
+        path, _, command = rest.partition(" ")
+        ok, output = run_any(con, f"{command} | base64", max(default_timeout, 300.0))
+        print(f"\n[console] capture {path} <- {command}  (t={con.elapsed():.1f}s)", flush=True)
+        if not ok:
+            print("[console] TIMEOUT", flush=True)
+            return False, False
+        try:
+            data = decode_base64(output)
+        except Exception as e:  # noqa: BLE001 - 失败时把原文留在日志里更利于排查
+            print(f"[console] base64 解码失败：{e}", flush=True)
+            return False, False
+        with open(path, "wb") as f:
+            f.write(data)
+        print(f"[console] 写入 {path}（{len(data)} 字节）", flush=True)
+        return True, False
+    if verb == "until":
+        seconds, _, tail = rest.partition(" ")
+        pattern, _, command = tail.partition(" ")
+        deadline = time.time() + float(seconds)
+        attempt = 0
+        while True:
+            attempt += 1
+            ok, output = run_any(con, command, max(default_timeout, 180.0))
+            if re.search(pattern, output):
+                print(f"\n[console] until 第 {attempt} 次命中 {pattern!r}：\n{output}", flush=True)
+                return True, False
+            if time.time() >= deadline:
+                print(f"\n[console] until 超时：{pattern!r}（最后一次输出）\n{output}", flush=True)
+                return False, False
+            time.sleep(5)
     if verb in ("wait", "sleep"):
         time.sleep(float(rest))
         return True, False
