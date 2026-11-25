@@ -30,7 +30,8 @@ OpenWSA 的 crosvm Windows 分支说明。源码在独立仓库，许可证 BSD-
 | `0005-windows-exit-stats-deadlock.patch` | `BusStatistics::merged` 在同一个结构体字面量里对同一个 mutex 加锁两次，`--exit-stats` 打印到 `Statistics Collected:` 就死锁，crosvm 退不出去；改成一次加锁取齐字段 |
 | `0006-windows-net-queue-start.patch` | Windows 的 vhost-user net 后端把 `workers.get(idx).is_some()` 当成"已有队列处理者"来判断，而 `workers` 是定长数组、该表达式恒为真；于是每个队列第一次启动都会去停一个不存在的 worker，net 设备进程退出、broker 把整个 VM 带走。改成检查元素本身（Linux 实现本来就是这样） |
 
-| `0007-windows-gpu-display-show-window.patch` | windowed 窗口以 `size2(1, 1)` 且不带 `WS_VISIBLE` 创建，负责调整尺寸与显示的 `WindowManager` 在开源树里是 `NoopWindowManager`（`show()` 没有调用者）。补丁在 WndProc 线程的 `Surface::new` 里按 `DisplayProperties` 算客户区，`get_adjusted_window_rect` 之后 `set_pos(..., SWP_NOACTIVATE \| SWP_NOZORDER \| SWP_SHOWWINDOW)`，scanout 0 的窗口因此可见。画面仍全黑：2D present 未实现，见下“窗口显示” |
+| `0007-windows-gpu-display-show-window.patch` | windowed 窗口以 `size2(1, 1)` 且不带 `WS_VISIBLE` 创建，负责调整尺寸与显示的 `WindowManager` 在开源树里是 `NoopWindowManager`（`show()` 没有调用者）。补丁在 WndProc 线程的 `Surface::new` 里按 `DisplayProperties` 算客户区，`get_adjusted_window_rect` 之后 `set_pos(..., SWP_NOACTIVATE \| SWP_NOZORDER \| SWP_SHOWWINDOW)`，scanout 0 的窗口因此可见 |
+| `0008-windows-gpu-display-dib-present.patch` | Windows 的 `SurfaceWin` 没有实现 `framebuffer()`，2D 帧缓冲到不了宿主窗口（每帧 `ResourceFlush: ErrUnspec`）。补丁在 WndProc 线程建 `CreateDIBSection`，`HostDisplayWrapper` 加 `Cpu` 变体，worker 侧 `framebuffer()` 直接返回 DIB 内存、`flip()` 投递消息由 WndProc 线程 `StretchDIBits` 呈现；`virtio_gpu.rs` 不改，2D copy 路径自动生效 |
 这些补丁只用于 M0 实验，每个问题都应作为独立修复回馈上游或替换成正式实现。
 
 ## 启动
@@ -159,29 +160,38 @@ virtio-console（`/dev/hvcN`）的输入线程是完整的，但把 console shel
 `androidboot.vendor.apex.com.google.emulated.camera.provider.hal`，否则
 `apexd-bootstrap` 会因为同一个模块有两个 APEX 包而 SIGABRT，init 直接重启系统。
 
-### 窗口显示
+### 窗口显示与 2D 呈现
 
 `--gpu backend=2d,displays=[[mode=windowed[...]]]` 起出来的窗口原本是隐藏的 1×1：
 `window_procedure_thread.rs` 以 `WS_POPUP | WS_CLIPCHILDREN` 建窗、注释写着尺寸与样式
 稍后调整，而负责调整的 `WindowManager` 是 `NoopWindowManager`，`GuiWindow::show()` 全仓
-没有调用者。`0007-windows-gpu-display-show-window.patch` 补上这一步，位置在 WndProc 线程
-的 `Surface::new`。
+没有调用者。窗口显示之后画面仍然是黑的：`SurfaceWin` 没有实现 `framebuffer()`
+（`gpu_display_win/mod.rs` 的 `GpuDisplaySurface` 实现只覆盖 close_requested /
+set_mouse_mode / flip_to），`VirtioGpuScanout::flush` 每帧在 `virtio_gpu.rs:435-437`
+拿不到帧缓冲，日志持续 `ResourceFlush: ErrUnspec`。
 
-实测（同一镜像、同一启动命令，`.m0/logs/vis1` 与 `vis1-baseline`）：
+两个补丁分别补上这两段：
 
-| | 基线 | 打上 `0007` |
-|---|---|---|
-| `CROSVM_1` 窗口 | 16 个（另 1 个 `IME` 窗口），全部不可见、1×1 | 16 个，scanout 0 那个 `IsWindowVisible=True`、`GetWindowRect=720×1080 @ (0,0)`、`DWMWA_CLOAKED=0` |
-| crosvm 日志 | 只有 `Creating surface 2 to associate with scanout 0` | 多一行 `Showing window for scanout 0: client 720x1080, window rect Rect(720x1080 at (0, 0))` |
-| `PrintWindow` | 没有可打印窗口 | 720×1080，全黑（平均亮度 0） |
+| 补丁 | 内容 |
+|---|---|
+| `0007-windows-gpu-display-show-window.patch` | WndProc 线程的 `Surface::new` 里按 `DisplayProperties` 算客户区，`get_adjusted_window_rect` 之后 `set_pos(..., SWP_NOACTIVATE \| SWP_NOZORDER \| SWP_SHOWWINDOW)` |
+| `0008-windows-gpu-display-dib-present.patch` | WndProc 线程 `CreateDIBSection`（32bpp、top-down、stride=4w），`HostDisplayWrapper` 加 `Cpu` 变体；worker 侧 `framebuffer()` 直接返回 DIB 内存，`flip()` 用原子标志合并后投递消息，WndProc 线程 `StretchDIBits` 到窗口 DC；`WM_PAINT` 从 DIB 重绘，`WM_ERASEBKGND` 返回 1 防闪 |
 
-窗口尺寸由客机 modeset 决定（720×1080，CLI 的 720×1280 被 clamp 到 1080），窗口固定在
-(0,0)、没有居中，也没有处理后续分辨率变化。**窗口里仍是黑的**：2D present 没实现，
-`SurfaceWin` 没有 `framebuffer()`（`gpu_display_win/mod.rs:411-417`），
-`VirtioGpuScanout::flush` 每帧在 `virtio_gpu.rs:435-437` 拿不到帧缓冲，日志持续
-`ResourceFlush: ErrUnspec`；窗口只有黑色背景刷（`window_procedure_thread.rs:169`）。
-下一步是 WndProc 线程 `CreateDIBSection`，把 bits 交给 worker 侧的 `SurfaceWin`，补
-`framebuffer()` 与 GDI 呈现；输入通路要等窗口有画面后再验证。
+实测（同一镜像、同一启动命令，`.m0/logs/vis1*` 与 `.m0/logs/dib2`；截图
+[2026-11-25-window-crosvm-lockscreen.png](../../docs/status/2026-11-25-window-crosvm-lockscreen.png)）：
+
+| 指标 | 基线 | 打上 `0007` | `0007` + `0008` |
+|---|---|---|---|
+| `CROSVM_1` 窗口 | 16 个（另 1 个 `IME` 窗口），全部不可见、1×1 | scanout 0 可见、720×1080 @ (0,0) | 同左 |
+| `ResourceFlush: ErrUnspec` | 持续 | 持续 | **0 次** |
+| `PrintWindow` | 没有可打印窗口 | 720×1080，全黑 | 720×1080，亮度 57.7、202 色，内容是 Android 锁屏（时间、电量、壁纸，画面随时间刷新） |
+
+代价与限制：每帧 720×1080×4 ≈ 2.97 MiB，60 Hz 约 186 MB/s，路径是 `rutabaga` 的
+`transfer_read`（guest 内存 → DIB）加 GDI `StretchDIBits`（DIB → 窗口 DC），没有 Rust 侧
+中间缓冲；带窗口的显示进程在 2 vCPU 上采样到约 60% 单核（含 `backend=2d` 的软件路径）。
+GDI/USER 句柄在 60 s 采样里没有增长。单 DIB、无 vsync，快速动画可能撕裂；窗口按客机
+720×1080 建，宿主屏 960 高时底部 120 px 在屏外，还没做缩放/居中；分辨率热切换、输入
+注入与长稳测试没有做。
 
 ### 退出统计
 

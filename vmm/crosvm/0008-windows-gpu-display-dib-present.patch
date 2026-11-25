@@ -1,0 +1,514 @@
+diff --git a/gpu_display/src/gpu_display_win/surface.rs b/gpu_display/src/gpu_display_win/surface.rs
+--- a/gpu_display/src/gpu_display_win/surface.rs
++++ b/gpu_display/src/gpu_display_win/surface.rs
+@@ -41,14 +41,16 @@
+ use winapi::um::winuser::SWP_SHOWWINDOW;
+ use winapi::um::winuser::VK_F4;
+ use winapi::um::winuser::VK_MENU;
++use winapi::um::winuser::ValidateRect;
+ use winapi::um::winuser::WM_CLOSE;
++use winapi::um::winuser::WM_ERASEBKGND;
++use winapi::um::winuser::WM_PAINT;
+ 
+ use super::keyboard_input_manager::KeyboardInputManager;
+ use super::math_util::Rect;
+ use super::math_util::Size2DCheckedCast;
+ use super::mouse_input_manager::MouseInputManager;
+ use super::virtual_display_manager::NoopVirtualDisplayManager as VirtualDisplayManager;
+-#[cfg(feature = "gfxstream_display")]
+ use super::window::BasicWindow;
+ use super::window::GuiWindow;
+ use super::window_manager::NoopWindowManager as WindowManager;
+@@ -335,6 +337,34 @@
+         }
+     }
+ 
++    /// M0/Step B: a new frame was copied into the CPU display buffer by the GPU worker thread.
++    /// Blit it to the window. Runs on the WndProc thread.
++    pub(crate) fn on_flip(&mut self, window: &GuiWindow) {
++        // SAFETY: `window` outlives the call, and we are on the WndProc thread that owns the HWND.
++        let hwnd = unsafe { window.handle() };
++        let guard = self.host_display.lock();
++        if let HostDisplayWrapper::Cpu(cpu_display) = &*guard {
++            cpu_display.clear_flip_pending();
++            cpu_display.blit_to_window(hwnd);
++        }
++    }
++
++    /// M0/Step B: repaint handler for `WM_PAINT` (window uncovered, restored from minimized, ...).
++    fn paint(&mut self, window: &GuiWindow) {
++        // SAFETY: `window` outlives the call, and we are on the WndProc thread that owns the HWND.
++        let hwnd = unsafe { window.handle() };
++        let guard = self.host_display.lock();
++        match &*guard {
++            HostDisplayWrapper::Cpu(cpu_display) => cpu_display.paint(hwnd),
++            _ => {
++                // Nothing to paint yet, but the update region must be validated or the system keeps
++                // sending WM_PAINT.
++                // SAFETY: trivially safe; `hwnd` is a live window owned by this thread.
++                unsafe { ValidateRect(hwnd, std::ptr::null()) };
++            }
++        }
++    }
++
+     /// Called whenever any window message is retrieved. Returns None if `DefWindowProcW()` should
+     /// be called after our processing.
+     #[inline]
+@@ -345,6 +375,22 @@
+     ) -> Option<LRESULT> {
+         if let ControlFlow::Break(ret) = self.mouse_input.handle_window_message(window, &message) {
+             return ret;
++        }
++
++        // M0/Step B: repaint the window from the CPU display buffer instead of letting the system
++        // use the (black) class background brush.
++        if let WindowMessage::Other(packet) = &message {
++            match packet.msg {
++                WM_ERASEBKGND => {
++                    // The whole client area is repainted from the DIB, so report "erased".
++                    return Some(1);
++                }
++                WM_PAINT => {
++                    self.paint(window);
++                    return Some(0);
++                }
++                _ => (),
++            }
+         }
+ 
+         // Just return 0 for most of the messages we processed.
+diff --git a/gpu_display/src/gpu_display_win/mod.rs b/gpu_display/src/gpu_display_win/mod.rs
+--- a/gpu_display/src/gpu_display_win/mod.rs
++++ b/gpu_display/src/gpu_display_win/mod.rs
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++mod cpu_display;
+ mod keyboard_input_manager;
+ mod math_util;
+ mod mouse_input_manager;
+@@ -36,6 +37,7 @@
+ use base::RawDescriptor;
+ use base::ReadNotifier;
+ use base::SendTube;
++use base::VolatileSlice;
+ use metrics::sys::windows::Metrics;
+ pub use surface::Surface;
+ use sync::Mutex;
+@@ -55,6 +57,7 @@
+ use crate::EventDevice;
+ use crate::FlipToExtraInfo;
+ use crate::GpuDisplayError;
++use crate::GpuDisplayFramebuffer;
+ use crate::GpuDisplayResult;
+ use crate::GpuDisplaySurface;
+ use crate::MouseMode;
+@@ -72,6 +75,9 @@
+     Uninitialized,
+     #[cfg(feature = "vulkan_display")]
+     Initialized(Box<HostDisplay>),
++    /// Windows 2D display: a CPU-side DIB section that the GPU worker fills and the WndProc thread
++    /// blits to the window. This is what `backend=2d` uses.
++    Cpu(cpu_display::CpuDisplay),
+ }
+ 
+ pub struct DisplayWin {
+@@ -136,6 +142,9 @@
+             .post_display_command(DisplaySendToWndProc::CreateSurface {
+                 scanout_id,
+                 function: Box::new(move |window, display_event_dispatcher| {
++                    // M0/Step B: for the 2D backend there is no Vulkan host display, so create the
++                    // CPU-side DIB that the GPU worker fills and this thread blits to the window.
++                    let (display_width, display_height) = display_params_clone.get_window_size();
+                     #[cfg(feature = "vulkan_display")]
+                     let host_display = {
+                         let create_display_closure =
+@@ -170,7 +179,10 @@
+                             Some(host_display) => {
+                                 HostDisplayWrapper::Initialized(Box::new(host_display))
+                             }
+-                            None => HostDisplayWrapper::Uninitialized,
++                            None => HostDisplayWrapper::Cpu(
++                                cpu_display::CpuDisplay::new(display_width, display_height)
++                                    .with_context(|| "create CPU display buffer")?,
++                            ),
+                         };
+                         let host_display = Arc::new(Mutex::new(host_display));
+                         host_display_sender
+@@ -182,7 +194,10 @@
+                     };
+ 
+                     #[cfg(not(feature = "vulkan_display"))]
+-                    let host_display = Arc::new(Mutex::new(HostDisplayWrapper::Uninitialized));
++                    let host_display = Arc::new(Mutex::new(HostDisplayWrapper::Cpu(
++                        cpu_display::CpuDisplay::new(display_width, display_height)
++                            .with_context(|| "create CPU display buffer")?,
++                    )));
+ 
+                     Surface::new(
+                         surface_id,
+@@ -352,6 +367,9 @@
+                 HostDisplayWrapper::Uninitialized => {
+                     bail!("HostDisplay is not initialized for this surface")
+                 }
++                HostDisplayWrapper::Cpu(_) => {
++                    bail!("gpu_display_win does not support importing resources into a CPU display")
++                }
+             },
+             None => {
+                 bail!("No HostDisplay for surface id {}", surface_id)
+@@ -412,7 +430,6 @@
+     surface_id: u32,
+     wndproc_thread: std::rc::Weak<WindowProcedureThread>,
+     close_requested_event: Event,
+-    #[allow(dead_code)]
+     host_display: Arc<Mutex<HostDisplayWrapper>>,
+ }
+ 
+@@ -429,6 +446,57 @@
+             Err(e) => {
+                 error!("Failed to read whether display is closed: {}", e);
+                 false
++            }
++        }
++    }
++
++    /// M0/Step B: hand the CPU display buffer to the 2D copy path (`VirtioGpuScanout::flush()`),
++    /// which memcpy's the guest scanout into it and then calls `flip()`.
++    fn framebuffer(&mut self) -> Option<GpuDisplayFramebuffer> {
++        let guard = self.host_display.lock();
++        let cpu_display = match &*guard {
++            HostDisplayWrapper::Cpu(cpu_display) => cpu_display,
++            _ => return None,
++        };
++        let (bits, len, stride, bytes_per_pixel) = (
++            cpu_display.bits(),
++            cpu_display.len(),
++            cpu_display.stride(),
++            cpu_display.bytes_per_pixel(),
++        );
++        drop(guard);
++
++        // SAFETY: the DIB section outlives this surface: the buffer is owned by the `Arc` shared
++        // with the WndProc thread's `Surface`, and the surface is only released (which drops that
++        // `Arc`) after this object is dropped (see the `Drop` impl below). The GPU worker thread is
++        // the only writer, and it writes the whole frame before `flip()` is called.
++        let buffer = unsafe { std::slice::from_raw_parts_mut(bits, len) };
++        Some(GpuDisplayFramebuffer::new(
++            VolatileSlice::new(buffer),
++            stride,
++            bytes_per_pixel,
++        ))
++    }
++
++    /// M0/Step B: ask the WndProc thread (which owns the window and the DIB) to blit the frame.
++    /// Flips are coalesced through `CpuDisplay::set_flip_pending()` so a slow blit does not make the
++    /// WndProc message queue grow without bound.
++    fn flip(&mut self) {
++        let should_post = {
++            let guard = self.host_display.lock();
++            match &*guard {
++                HostDisplayWrapper::Cpu(cpu_display) => cpu_display.set_flip_pending(),
++                _ => false,
++            }
++        };
++        if !should_post {
++            return;
++        }
++        if let Some(wndproc_thread) = self.wndproc_thread.upgrade() {
++            if let Err(e) = wndproc_thread.post_display_command(DisplaySendToWndProc::Flip {
++                surface_id: self.surface_id,
++            }) {
++                warn!("Failed to post Flip message: {:?}", e);
+             }
+         }
+     }
+@@ -487,6 +555,9 @@
+             ),
+             HostDisplayWrapper::Uninitialized => {
+                 bail!("HostDisplay is not initialized for this surface")
++            }
++            HostDisplayWrapper::Cpu(_) => {
++                bail!("flip_to is not supported by the CPU display backend")
+             }
+         }
+     }
+diff --git a/gpu_display/src/gpu_display_win/window_message_dispatcher.rs b/gpu_display/src/gpu_display_win/window_message_dispatcher.rs
+--- a/gpu_display/src/gpu_display_win/window_message_dispatcher.rs
++++ b/gpu_display/src/gpu_display_win/window_message_dispatcher.rs
+@@ -407,6 +407,21 @@
+                 surface_id,
+                 mouse_mode,
+             } => self.set_mouse_mode(surface_id, mouse_mode),
++            DisplaySendToWndProc::Flip { surface_id } => self.flip(surface_id),
++        }
++    }
++
++    /// M0/Step B: blit the new frame to the window that is displaying `surface_id`. A flip can race
++    /// with `ReleaseSurface` (the GPU worker posts both from different code paths), so a missing
++    /// surface is benign.
++    fn flip(&mut self, surface_id: u32) {
++        match self
++            .in_use_gui_windows
++            .iter_mut()
++            .find(|(_, processor)| processor.surface_id() == surface_id)
++        {
++            Some(iter) => iter.1.flip(),
++            None => {}
+         }
+     }
+ 
+diff --git a/gpu_display/src/gpu_display_win/window_message_processor.rs b/gpu_display/src/gpu_display_win/window_message_processor.rs
+--- a/gpu_display/src/gpu_display_win/window_message_processor.rs
++++ b/gpu_display/src/gpu_display_win/window_message_processor.rs
+@@ -115,6 +115,11 @@
+         surface_id: u32,
+         mouse_mode: MouseMode,
+     },
++    /// M0/Step B: the GPU worker thread copied a new frame into the CPU display buffer; the
++    /// WndProc thread (owner of the window) should blit it to the screen.
++    Flip {
++        surface_id: u32,
++    },
+ }
+ 
+ /// This struct wraps a `GuiWindow` that is currently not associated with any `Surface`.
+@@ -215,6 +220,13 @@
+             &message,
+             keyboard_input_manager,
+         );
++    }
++
++    /// M0/Step B: blit the latest frame of the CPU display buffer to the window. Runs on the WndProc
++    /// thread, which owns the window handle.
++    pub fn flip(&mut self) {
++        self.surface
++            .on_flip(&self.window_resources.window);
+     }
+ 
+     #[allow(clippy::if_same_then_else)]
+diff --git a/gpu_display/src/gpu_display_win/cpu_display.rs b/gpu_display/src/gpu_display_win/cpu_display.rs
+new file mode 100644
+--- /dev/null
++++ b/gpu_display/src/gpu_display_win/cpu_display.rs
+@@ -0,0 +1,219 @@
++// Copyright 2022 The ChromiumOS Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++//! A CPU-visible display buffer for the Windows 2D display backend.
++//!
++//! The GPU worker thread copies guest scanout pixels into this buffer (see
++//! `VirtioGpuScanout::flush()` in `devices`), and the WndProc thread blits the buffer to the
++//! window DC. The buffer is a GDI DIB section so that the blit needs no format conversion:
++//! virtio-gpu 2D scanouts are 32bpp BGRX, which is exactly what a 32bpp `BI_RGB` DIB expects.
++
++use std::mem::size_of;
++use std::ptr::null_mut;
++use std::sync::atomic::AtomicBool;
++use std::sync::atomic::Ordering;
++
++use anyhow::bail;
++use anyhow::Result;
++use base::error;
++use winapi::shared::minwindef::UINT;
++use winapi::shared::windef::HBITMAP;
++use winapi::shared::windef::HDC;
++use winapi::shared::windef::HGDIOBJ;
++use winapi::shared::windef::HWND;
++use winapi::um::wingdi::CreateDIBSection;
++use winapi::um::wingdi::DeleteObject;
++use winapi::um::wingdi::StretchDIBits;
++use winapi::um::wingdi::BITMAPINFO;
++use winapi::um::wingdi::BITMAPINFOHEADER;
++use winapi::um::wingdi::BI_RGB;
++use winapi::um::wingdi::DIB_RGB_COLORS;
++use winapi::um::wingdi::RGBQUAD;
++use winapi::um::wingdi::SRCCOPY;
++use winapi::um::winuser::BeginPaint;
++use winapi::um::winuser::EndPaint;
++use winapi::um::winuser::GetDC;
++use winapi::um::winuser::ReleaseDC;
++use winapi::um::winuser::PAINTSTRUCT;
++
++/// All virtio-gpu 2D formats used by the guest are 4 bytes per pixel.
++pub(crate) const BYTES_PER_PIXEL: u32 = 4;
++
++/// CPU-side display buffer shared between the WndProc thread (owner of the DIB and the window) and
++/// the GPU worker thread (writer of the pixels).
++pub struct CpuDisplay {
++    width: u32,
++    height: u32,
++    stride: u32,
++    bits: *mut u8,
++    hbitmap: HBITMAP,
++    bmi: BITMAPINFO,
++    /// Set when the GPU worker posts a flip that the WndProc thread has not blitted yet, so that we
++    /// coalesce frames instead of growing the WndProc message queue without bound.
++    flip_pending: AtomicBool,
++}
++
++// SAFETY: `bits` points into the DIB section owned by this object (see `Drop`); the pointer stays
++// valid as long as any `Arc<CpuDisplay>` (and hence this object) is alive. Pixel writes from the
++// GPU worker thread and pixel reads from the WndProc thread target disjoint usage patterns (the
++// worker writes a full frame, the WndProc thread reads a full frame), and the flip hand-off is
++// synchronized through the `flip_pending` atomic, so sharing the buffer across the two threads is
++// safe in practice; a full tearing-free implementation would need double buffering.
++unsafe impl Send for CpuDisplay {}
++unsafe impl Sync for CpuDisplay {}
++
++impl CpuDisplay {
++    pub fn new(width: u32, height: u32) -> Result<Self> {
++        let width = width.max(1);
++        let height = height.max(1);
++        let stride = width * BYTES_PER_PIXEL;
++        let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
++        bmi.bmiHeader = BITMAPINFOHEADER {
++            biSize: size_of::<BITMAPINFOHEADER>() as u32,
++            biWidth: width as i32,
++            // Negative height: top-down DIB, matching the guest scanout row order.
++            biHeight: -(height as i32),
++            biPlanes: 1,
++            biBitCount: 32,
++            biCompression: BI_RGB,
++            biSizeImage: stride * height,
++            biXPelsPerMeter: 0,
++            biYPelsPerMeter: 0,
++            biClrUsed: 0,
++            biClrImportant: 0,
++        };
++        bmi.bmiColors = [RGBQUAD {
++            rgbBlue: 0,
++            rgbGreen: 0,
++            rgbRed: 0,
++            rgbReserved: 0,
++        }];
++
++        let mut bits: *mut std::ffi::c_void = null_mut();
++        // SAFETY: `bmi` and `bits` are valid for the duration of the call; the returned DIB section
++        // owns the memory that `bits` points to.
++        let hbitmap = unsafe {
++            CreateDIBSection(
++                null_mut(),
++                &bmi,
++                DIB_RGB_COLORS as UINT,
++                &mut bits,
++                null_mut(),
++                0,
++            )
++        };
++        if hbitmap.is_null() || bits.is_null() {
++            bail!("Failed to call CreateDIBSection() for {width}x{height}");
++        }
++
++        let display = Self {
++            width,
++            height,
++            stride,
++            bits: bits as *mut u8,
++            hbitmap,
++            bmi,
++            flip_pending: AtomicBool::new(false),
++        };
++        display.clear();
++        Ok(display)
++    }
++
++    pub fn stride(&self) -> u32 {
++        self.stride
++    }
++
++    pub fn bytes_per_pixel(&self) -> u32 {
++        BYTES_PER_PIXEL
++    }
++
++    /// Raw pointer to the DIB pixels. Valid while this object (or one of its `Arc`s) is alive.
++    pub fn bits(&self) -> *mut u8 {
++        self.bits
++    }
++
++    pub fn len(&self) -> usize {
++        self.stride as usize * self.height as usize
++    }
++
++    fn clear(&self) {
++        // SAFETY: `bits` points to `len()` bytes owned by the DIB section.
++        unsafe { std::ptr::write_bytes(self.bits, 0, self.len()) };
++    }
++
++    /// Marks a flip as pending. Returns true if the GPU worker should post the flip message.
++    pub fn set_flip_pending(&self) -> bool {
++        !self.flip_pending.swap(true, Ordering::AcqRel)
++    }
++
++    pub fn clear_flip_pending(&self) {
++        self.flip_pending.store(false, Ordering::Release);
++    }
++
++    /// Blits the buffer to an arbitrary DC.
++    fn blit_to_dc(&self, hdc: HDC) {
++        if hdc.is_null() {
++            return;
++        }
++        // SAFETY: `hdc` is a valid device context for the duration of the call, `bits` points to a
++        // `width * height * 4` DIB, and `bmi` describes that DIB.
++        let ret = unsafe {
++            StretchDIBits(
++                hdc,
++                0,
++                0,
++                self.width as i32,
++                self.height as i32,
++                0,
++                0,
++                self.width as i32,
++                self.height as i32,
++                self.bits as *const std::ffi::c_void,
++                &self.bmi,
++                DIB_RGB_COLORS as UINT,
++                SRCCOPY,
++            )
++        };
++        if ret == 0 {
++            error!("Failed to call StretchDIBits()");
++        }
++    }
++
++    /// Paints the buffer in response to `WM_PAINT`: the update region is validated by
++    /// `BeginPaint()`/`EndPaint()`.
++    pub fn paint(&self, hwnd: HWND) {
++        // SAFETY: `hwnd` is a live window owned by the calling (WndProc) thread.
++        unsafe {
++            let mut paint_struct: PAINTSTRUCT = std::mem::zeroed();
++            let hdc = BeginPaint(hwnd, &mut paint_struct);
++            self.blit_to_dc(hdc);
++            EndPaint(hwnd, &paint_struct);
++        }
++    }
++
++    /// Blits the buffer to the window's client area outside of `WM_PAINT` (flip path).
++    pub fn blit_to_window(&self, hwnd: HWND) {
++        // SAFETY: `hwnd` is a live window owned by the calling (WndProc) thread.
++        unsafe {
++            let hdc = GetDC(hwnd);
++            self.blit_to_dc(hdc);
++            if !hdc.is_null() {
++                ReleaseDC(hwnd, hdc);
++            }
++        }
++    }
++}
++
++impl Drop for CpuDisplay {
++    fn drop(&mut self) {
++        // SAFETY: the DIB section was created by `CreateDIBSection()` in `new()` and is not used
++        // anymore at this point (the object is being dropped).
++        unsafe {
++            if !self.hbitmap.is_null() {
++                DeleteObject(self.hbitmap as HGDIOBJ);
++                self.hbitmap = null_mut();
++            }
++        }
++    }
++}
