@@ -13,6 +13,8 @@ M0 的取镜像、构建 crosvm 与采集脚本。所有产物写到仓库外（
 | `sensors-host.py` | Cuttlefish sensors HAL 的宿主通道（`/dev/hvc18` control、`/dev/hvc19` data），crosvm on Windows 启动镜像时必需 |
 | `console.py` | 在命名管道串口上驱动客机的 console shell（逐条命令、取回输出、记录时间点） |
 | `measure.ps1` | 观察 VMM 日志中的启动标记，采样进程 CPU 与峰值工作集，输出 Markdown 和 JSON |
+| `logcat-host.py` | 把 crosvm 的 logcat 命名管道（virtio-console num=3）落盘，每行带宿主侧相对时间；配合 `run-direct.ps1 -LogcatPipe` 使用 |
+| `logcat-timeline.py` | 从 logcat 落盘文件里挑出冷启动关键点：开屏、FallbackHome 首次显示、`sys.boot_completed=1`、home resumed |
 | `net204.py` | 对任何路径返回 204 的 HTTP 服务；把 `captive_portal_http_url` 指过去，让 Android 的连通性验证通过（gameDroid 的 NAT 上默认探测只到 `PARTIAL_CONNECTIVITY`） |
 | `scripts/gamedroid-geekbench.script` | gameDroid 上跑 Geekbench 5 的完整脚本：解锁屏幕、改回 `eth2`、用 204 服务过验证、装 APK、点 RUN CPU BENCHMARK、截图 |
 | `cuttlefish.lock.json` | 镜像构建号、大小与 SHA-256；M0 数据只对同一构建可比 |
@@ -137,8 +139,12 @@ gameDroid 侧已经跑通（2 vCPU / 4 GiB，Geekbench 5.4.1：单核 502 / 多�
   先上滑解锁屏幕、把 `buried_eth2` 改回 `eth2` 拿到 DHCP，再用宿主上的 204 服务
   （`net204.py` + `captive_portal_http_url`）让连通性验证通过。
 - crosvm 的 Geekbench 仍未采到：客机没有网络（net 后端关闭），也没有可靠的命令通道。
-- 冷启动到可操作未采：crosvm 的 GPU 窗口实际不可见（17 个 `CROSVM_1` 窗口全部隐藏、
-  1×1），要先让 windowed 显示出现。
+- 冷启动到可操作已采：crosvm 用 logcat（virtio-console num=3，`logcat-host.py`）打点，
+  home resumed 约 38 s（框架层判定）；gameDroid 为 boot 46.6 s + Settings
+  `am start -W` 3.1 s。crosvm 的 GPU 窗口在宿主上仍是隐藏的 1×1，"可操作"还不是窗口
+  层面的事实。
+
+
 
 
 

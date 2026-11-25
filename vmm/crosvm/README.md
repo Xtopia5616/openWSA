@@ -62,9 +62,10 @@ Cuttlefish 的 U-Boot 在 WHP 上没打通，M0 改用同一份镜像的 `kernel
 |---|---|---|
 | `/dev/hvc0` | 内核控制台 + Android console shell | 命名管道 + [`tools/m0/console.py`](../../tools/m0/console.py) |
 | `/dev/hvc1` | 串口控制台（Cuttlefish 的 console_forwarder） | sink |
+| `/dev/hvc2` | logcat（Cuttlefish 的 num=3） | 命名管道 + [`tools/m0/logcat-host.py`](../../tools/m0/logcat-host.py)，`run-direct.ps1 -LogcatPipe` 接上 |
 | `/dev/hvc18` | sensors control | 命名管道 + [`tools/m0/sensors-host.py`](../../tools/m0/sensors-host.py) |
 | `/dev/hvc19` | sensors data | 命名管道 + 同一个宿主进程 |
-| 其余 | logcat、keymaster、NFC、MCU 等 | sink（保持编号不变） |
+| 其余 | keymaster、NFC、MCU 等 | sink（保持编号不变） |
 | ttyS0（8250，不是 hvc） | — | sink，见下 |
 
 `/dev/hvc18` 与 `/dev/hvc19` 是 sensors HAL 的 control 与 data 通道：客机在
@@ -152,5 +153,6 @@ Unknown         5               2.3µs
 ```
 
 不要用 Windows Hyper-V 的 intercept counter 代替：两者统计口径不同。
+
 
 

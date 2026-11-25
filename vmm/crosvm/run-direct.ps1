@@ -83,6 +83,7 @@ param(
     [string]$ConsoleScript,
     [int]$StopAfterIdleSeconds = 0,
     [string]$ControlSocket,
+    [string]$LogcatPipe,
     [ValidateSet('TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR')][string]$LogLevel = 'INFO',
     [switch]$KeepRunning,
     [switch]$ExitStats
@@ -98,10 +99,11 @@ $logDirFull = (Resolve-Path $LogDir).Path
 $sensorsControl = '\\.\pipe\cf-sensors-control'
 $sensorsData = '\\.\pipe\cf-sensors-data'
 $consolePipe = '\\.\pipe\cf-console'
+$logcatTool = Join-Path $repo 'tools/m0/logcat-host.py'
 
 Get-Process crosvm -ErrorAction SilentlyContinue | Stop-Process -Force
 Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='python3.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -match 'sensors-host\.py|console\.py' } |
+    Where-Object { $_.CommandLine -match 'sensors-host\.py|console\.py|logcat-host\.py' } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Seconds 1
 
@@ -151,6 +153,13 @@ for ($i = 1; $i -le 20; $i++) {
                 $arguments += @('--serial', "hardware=virtio-console,num=$i,type=sink")
             }
         }
+        3 {
+            if ($LogcatPipe) {
+                $arguments += @('--serial', "hardware=virtio-console,num=$i,type=namedpipe,path=$LogcatPipe")
+            } else {
+                $arguments += @('--serial', "hardware=virtio-console,num=$i,type=sink")
+            }
+        }
         19 { $arguments += @('--serial', "hardware=virtio-console,num=$i,type=namedpipe,path=$sensorsControl") }
         20 { $arguments += @('--serial', "hardware=virtio-console,num=$i,type=namedpipe,path=$sensorsData") }
         default { $arguments += @('--serial', "hardware=virtio-console,num=$i,type=sink") }
@@ -165,6 +174,16 @@ $process = Start-Process -FilePath $Crosvm -ArgumentList $argLine `
     -RedirectStandardError (Join-Path $logDirFull 'crosvm.err.log') `
     -PassThru -NoNewWindow
 Write-Host "crosvm pid $($process.Id)"
+
+$logcatHost = $null
+if ($LogcatPipe) {
+    $logcatHost = Start-Process -FilePath 'python' `
+        -ArgumentList @($logcatTool, $LogcatPipe, '--out', (Join-Path $logDirFull 'logcat.log')) `
+        -RedirectStandardOutput (Join-Path $logDirFull 'logcat-host.out.log') `
+        -RedirectStandardError (Join-Path $logDirFull 'logcat-host.err.log') `
+        -PassThru -WindowStyle Hidden
+    Write-Host "logcat-host pid $($logcatHost.Id)"
+}
 
 $consoleDriver = $null
 if ($ConsoleScript) {
@@ -218,3 +237,8 @@ if (-not $KeepRunning) {
     Get-Process -Id $process.Id -ErrorAction SilentlyContinue | Stop-Process -Force
     Get-Process -Id $hostStub.Id -ErrorAction SilentlyContinue | Stop-Process -Force
 }
+if ($logcatHost -and (Get-Process -Id $logcatHost.Id -ErrorAction SilentlyContinue)) {
+    Stop-Process -Id $logcatHost.Id -Force
+}
+
+

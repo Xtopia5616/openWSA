@@ -4,7 +4,7 @@ OpenWSA 让安卓应用在 Windows 11 上以接近原生的性能运行：每个
 
 项目定位为 Windows Subsystem for Android（WSA）停止服务后的开源继任者。系统镜像自建，虚拟化底座选用可裁剪的 VMM，性能目标为同一台机器上原生 Windows 成绩的 90%（CPU 跑分）与 80%（GPU 跑分）。项目不做商业发行版。OpenWSA 为工作名，正式名称在首个公开版本前确定。
 
-仓库处于 M0：镜像已固定并校验，crosvm 的 Windows 构建可用，crosvm 与 gameDroid 的 VMM 都已在 WHP 上完成同一镜像的启动；M0 的基线数据还在补齐（Geekbench、VM exit 次数、冷启动到可操作）。
+仓库处于 M0：镜像已固定并校验，crosvm 的 Windows 构建可用，crosvm 与 gameDroid 的 VMM 都已在 WHP 上完成同一镜像的启动；启动时间、空闲 CPU、VM exit、冷启动与 gameDroid 的 Geekbench 已有数据，crosvm 的 Geekbench 还缺。
 
 ## 已定决策
 
@@ -51,7 +51,7 @@ OpenWSA 让安卓应用在 Windows 11 上以接近原生的性能运行：每个
 | 技术路线（第三版） | 已定稿，见 [docs/design/technical-route-v3.md](docs/design/technical-route-v3.md) |
 | 架构决策记录 | 8 项，见 [docs/adr/README.md](docs/adr/README.md) |
 | 启动器脚手架与 `openwsa doctor` | 已完成，2026-11-25 |
-| M0：crosvm 与 gameDroid VMM 的 WHP 基线 | 进行中：两个 VMM 都完成启动（crosvm 28.5 s / gameDroid 25.5 s，本轮重测 crosvm 34–76 s），稳定空闲 CPU 7.16% / 7.58% 单核；crosvm 的 VM exit 已可采（Io 737,813 / MMIO 91,135 / CPUID 1,531，141.6 s 窗口，需要 `vmm/crosvm/0005-windows-exit-stats-deadlock.patch`）；gameDroid 的 Geekbench 5 已采到（单核 502 / 多核 772，2 vCPU / 4 GiB）；crosvm 侧因客机无网络、无可靠命令通道仍采不到，冷启动到可操作也因 crosvm 的 GPU 窗口不可见未采，见 [status/2026-11-25-m0-baseline.md](docs/status/2026-11-25-m0-baseline.md) |
+| M0：crosvm 与 gameDroid VMM 的 WHP 基线 | 进行中：两个 VMM 都完成启动（crosvm 28.5 s / gameDroid 25.5 s，本轮重测 crosvm 34–76 s），稳定空闲 CPU 7.16% / 7.58% 单核；crosvm 的 VM exit 已可采（Io 737,813 / MMIO 91,135 / CPUID 1,531，141.6 s 窗口，需要 `vmm/crosvm/0005-windows-exit-stats-deadlock.patch`）；gameDroid 的 Geekbench 5 已采到（单核 502 / 多核 772，2 vCPU / 4 GiB）；crosvm 侧因客机无网络、无可靠命令通道仍采不到；冷启动到可操作已用客机 logcat 打点（crosvm home resumed ≈38 s，gameDroid boot + Settings 3.1 s，框架层判定），见 [status/2026-11-25-m0-baseline.md](docs/status/2026-11-25-m0-baseline.md) |
 | M1：gfxstream 与 VMM 底座定案 | 未开始 |
 
 参考机器（Intel Arc 核显、WHP 已启用）的探测结果记录在 [docs/status/2026-11-25-environment.md](docs/status/2026-11-25-environment.md)。
@@ -137,4 +137,6 @@ Vulkan       加载器可用，2 个物理设备
 ## 参与
 
 项目处于早期阶段，最有价值的贡献是 M0、M1 的实验数据：crosvm 在 Windows 上的构建与启动记录、gfxstream 在 NVIDIA、AMD、Intel 显卡上的跑分、WHP 各项优化的收益。提交前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+
 
