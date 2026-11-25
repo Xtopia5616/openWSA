@@ -11,12 +11,14 @@ M0 的取镜像、构建 crosvm 与采集脚本。所有产物写到仓库外（
 | `build-crosvm.ps1` | 克隆固定提交、应用 `vmm/crosvm/*.patch`、构建 `all-msvc64,whpx,stats,composite-disk` |
 | `initrd-bootconfig.py` | 改写 initrd 尾部 bootconfig 里的 androidboot 键（重算 size 与 checksum）；改 console 设备时用 |
 | `sensors-host.py` | Cuttlefish sensors HAL 的宿主通道（`/dev/hvc18` control、`/dev/hvc19` data），crosvm on Windows 启动镜像时必需 |
-| `console.py` | 在命名管道串口上驱动客机的 console shell（逐条命令、取回输出、记录时间点） |
+| `console.py` | 驱动 crosvm 的客机 console shell，并在客机里拉起可靠通道（TCP 反连 shell 或 `/dev/hvc5` 上的 shell）：逐条命令、取回输出、取回二进制（截图）、记录时间点 |
 | `measure.ps1` | 观察 VMM 日志中的启动标记，采样进程 CPU 与峰值工作集，输出 Markdown 和 JSON |
 | `logcat-host.py` | 把 crosvm 的 logcat 命名管道（virtio-console num=3）落盘，每行带宿主侧相对时间；配合 `run-direct.ps1 -LogcatPipe` 使用 |
 | `logcat-timeline.py` | 从 logcat 落盘文件里挑出冷启动关键点：开屏、FallbackHome 首次显示、`sys.boot_completed=1`、home resumed |
 | `net204.py` | 对任何路径返回 204 的 HTTP 服务；把 `captive_portal_http_url` 指过去，让 Android 的连通性验证通过（gameDroid 的 NAT 上默认探测只到 `PARTIAL_CONNECTIVITY`） |
 | `scripts/gamedroid-geekbench.script` | gameDroid 上跑 Geekbench 5 的完整脚本：解锁屏幕、改回 `eth2`、用 204 服务过验证、装 APK、点 RUN CPU BENCHMARK、截图 |
+| `scripts/crosvm-boot.script` | crosvm 上开可靠命令通道：等开机、探到 ttyS0 输入可用、一行引导拉起 TCP 反连 shell |
+| `scripts/crosvm-geekbench.script` | crosvm 上跑 Geekbench 5 的完整脚本：解锁、`am start`、点 RUN、等结果页、取截图 |
 | `cuttlefish.lock.json` | 镜像构建号、大小与 SHA-256；M0 数据只对同一构建可比 |
 
 ### 为什么有 `sensors-host.py`
@@ -53,26 +55,37 @@ shell 没有跟过去（没有提示符，命令也没有回显）。crosvm 的�
 
 ### 为什么有 `console.py`
 
-`--serial hardware=virtio-console,type=namedpipe`（virtio-console）与
 `--serial hardware=serial,type=namedpipe`（ttyS0 的 8250，需要
-`vmm/crosvm/0004-windows-serial-input.patch`）都由 crosvm 建服务端管道，脚本作客户端
-连上去，按行执行指令：
+`vmm/crosvm/0004-windows-serial-input.patch`）与 `--serial hardware=virtio-console,type=namedpipe`
+都由 crosvm 建服务端管道，脚本作客户端连上去，按行执行指令。脚本支持两种通道：
 
-```text
-wait 30
-run id
-run getprop sys.boot_completed
-run su 0 id
-quit
-```
+- **ttyS0**：`send`、`run`（标记行协议）走 8250。8250 的输入侧没有流控，客机输出拥挤时
+  整行会丢，所以先用 `waitinput` 反复发探测行，直到回显出现再发真正的命令。
+- **TCP 反连 shell**：`netshell` 在 ttyS0 上只发一行，让客机用 FIFO 回环
+  （`cat $f | sh 2>&1 | nc HOST PORT > $f`）连回宿主；连上以后 `run` 与 `capture` 都走
+  TCP，没有回显、没有内核日志、不丢字节，还能 `screencap -p | base64` 取回二进制。
+  crosvm 的 Windows 构建没有编入 `guest-to-host-net-loopback`，监听地址用宿主自己的
+  局域网地址，不用 127.0.0.1。
 
 `run` 先发一条独占的标记行（`echo B1Z`）并等它作为输出出现，再发命令、再发结束标记，
 取两次标记之间的文本，去掉内核日志行与提示符。按次数匹配标记会被启动日志里的同名字样
 骗到，所以标记必须整行匹配。每条 `run` 打印的时间戳（`t=NN.Ns`）可用于给启动测量打点。
+`capture <宿主路径> <命令>` 给输出包一层 base64 再解码落盘，用于取回截图。
 
-ttyS0 路径实测只稳到第一段输入（第一行命令会执行，后面的有时收不到），所以
-`console.py` 现在只用来确认 shell 在 ttyS0 上；VM exit 之类的测量走控制套接字，不依赖
-这条通道。
+`run-direct.ps1 -ConsoleWatch <文件>` 让脚本跑完后继续从文件收指令（写 `quit` 结束），
+交互式实验不必为每一步重启 VM。
+
+ttyS0 输入不稳定的根因是同一个命名管道上挂了两个读者：上游
+`arch/src/serial/sys/windows.rs:57-84` 的轮询线程与 `0004` 补丁的 `PipeSerialInput`
+各持一个克隆句柄，Windows 把字节交给任一挂起的读，一行命令会被拆进两条下游队列。给
+`--serial` 加 `stdin=true` 可以关掉上游那条读者线程，`run-direct.ps1` 已经这么做；
+根修是撤掉 `0004` 或把补丁的 `read` 改成阻塞，见
+[vmm/crosvm/README.md](../../vmm/crosvm/README.md) 与
+[交接记录](../status/2026-11-25-m0-handoff.md)。
+
+命名管道一次只能连一个客户端，客户端断开后不能重连（再连是 `ERROR_PIPE_BUSY`），读线程
+也随之失效。`console.py` 一次连接、活到 VM 结束的行为要保持，不要用"连上试一下"的脚本
+碰这条管道。
 
 ## 快速开始
 
@@ -123,6 +136,20 @@ gameDroid 侧已经跑通（2 vCPU / 4 GiB，Geekbench 5.4.1：单核 502 / 多�
 下一次启动后 `pm path com.primatelabs.geekbench5` 为空，所以安装、启动、跑分要放在
 同一次运行的脚本里。
 
+### crosvm 侧
+
+共用 userdata 里已经装好 Geekbench 5.4.1，所以不需要再装。步骤见
+`scripts/crosvm-geekbench.script`：等开机 → `waitinput` 探到 ttyS0 输入可用 →
+`netshell` 拉起 TCP 反连 shell → 解锁（`keyevent 224`、`wm dismiss-keyguard`、
+`keyevent 82`、上滑）→ `am start -W` → `input tap` 点 RUN CPU BENCHMARK →
+等约 150 s 取结果页截图。
+
+2026-11-25 的结果：两次运行，**单核 978 / 多核 1890** 与 **单核 1017 / 多核 1871**
+（2 vCPU / 4 GiB），结果页
+[第一次](../../docs/status/2026-11-25-geekbench5-crosvm.png)、
+[第二次](../../docs/status/2026-11-25-geekbench5-crosvm-2.png)。
+客机网络由 slirp 给到 `10.0.2.4/24`，Geekbench 的 CPU 部分离线，不依赖连通性验证。
+
 ## 当前结果
 
 见 [`docs/status/2026-11-25-m0-baseline.md`](../../docs/status/2026-11-25-m0-baseline.md)：
@@ -135,15 +162,17 @@ gameDroid 侧已经跑通（2 vCPU / 4 GiB，Geekbench 5.4.1：单核 502 / 多�
   141.6 s 窗口（启动 + 60 s 空闲）Io 737,813 / MMIO 91,135 / CPUID 1,531。
 - crosvm 的 ttyS0 命令通道：`0004` 改成自己发 `ReadFile`/`GetOverlappedResult`（每次读
   一个新 auto-reset 事件、固定缓冲、短读按实际长度处理）之后，连发多条命令都能执行，
-  可以直接驱动客机里的测量脚本。
+  可以直接驱动客机里的测量脚本。`stdin=true` 关掉上游那条轮询读者后输入才稳定：两条
+  读者会抢同一个管道的字节，一行命令被拆成两段。
 - gameDroid 的 Geekbench 5 已采到：单核 502 / 多核 772（2 vCPU / 4 GiB）。跑通需要
   先上滑解锁屏幕、把 `buried_eth2` 改回 `eth2` 拿到 DHCP，再用宿主上的 204 服务
   （`net204.py` + `captive_portal_http_url`）让连通性验证通过。
 - crosvm 的客机网络已修通：`0006` 修掉 Windows vhost-user net 队列启动的单行 bug 后，
   slirp 的 DHCP 给出 `10.0.2.4/24`；需要 `no_timer_check`，并把 `buried_eth0` 改回
   `eth0` 才能被 EthernetTracker 接管。
-- crosvm 的 Geekbench 仍未采到：网络与 ttyS0 命令通道都已修通（一次连发 5 条命令全部
-  执行），剩下的客机内 UI 自动化（解锁、点 RUN、截图取回）还没固定下来。
+- crosvm 的 Geekbench 5 已采到，两次运行：单核 978 / 1017、多核 1890 / 1871
+  （2 vCPU / 4 GiB）。走 `scripts/crosvm-geekbench.script`：ttyS0 只做一行引导，命令与
+  截图都走 TCP 反连 shell。
 - 冷启动到可操作已采：crosvm 用 logcat（virtio-console num=3，`logcat-host.py`）打点，
   home resumed 约 38 s（框架层判定）；gameDroid 为 boot 46.6 s + Settings
   `am start -W` 3.1 s。crosvm 的 GPU 窗口在宿主上仍是隐藏的 1×1，"可操作"还不是窗口

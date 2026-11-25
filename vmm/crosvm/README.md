@@ -26,7 +26,7 @@ OpenWSA 的 crosvm Windows 分支说明。源码在独立仓库，许可证 BSD-
 |---|---|
 | `0001-qcow-backing-format.patch` | Cuttlefish 的 qcow2 overlay 没有 backing format 扩展；缺省时自动探测 backing 类型，而不是拒绝镜像 |
 | `0003-input-error-loop.patch` | virtio-input 的事件源在管道断开后一直可读、读取一直失败，worker 空转并把错误刷进日志（5 分钟 1.8 GB，吃掉一个核）；出错时把事件源从 wait context 移除 |
-| `0004-windows-serial-input.patch` | Windows 的 8250 串口只实现了输出，宿主写进命名管道的字节到不了客机；补丁加读取线程，把字节送进客机 UART，ttyS0 上的 console shell 因此可以接收命令（实测只稳到第一段输入，见下） |
+| `0004-windows-serial-input.patch` | Windows 的 8250 串口只实现了输出，宿主写进命名管道的字节到不了客机；补丁加读取线程，把字节送进客机 UART，ttyS0 上的 console shell 因此可以接收命令。补丁的读者与上游 `arch` 里那条轮询读者会抢同一个管道的字节，要用 `stdin=true` 关掉后者，见“串口控制台” |
 | `0005-windows-exit-stats-deadlock.patch` | `BusStatistics::merged` 在同一个结构体字面量里对同一个 mutex 加锁两次，`--exit-stats` 打印到 `Statistics Collected:` 就死锁，crosvm 退不出去；改成一次加锁取齐字段 |
 | `0006-windows-net-queue-start.patch` | Windows 的 vhost-user net 后端把 `workers.get(idx).is_some()` 当成"已有队列处理者"来判断，而 `workers` 是定长数组、该表达式恒为真；于是每个队列第一次启动都会去停一个不存在的 worker，net 设备进程退出、broker 把整个 VM 带走。改成检查元素本身（Linux 实现本来就是这样） |
 
@@ -60,13 +60,13 @@ Cuttlefish 的 U-Boot 在 WHP 上没打通，M0 改用同一份镜像的 `kernel
 
 | 端口 | 用途 | 本仓库的做法 |
 |---|---|---|
-| `/dev/hvc0` | 内核控制台 + Android console shell | 命名管道 + [`tools/m0/console.py`](../../tools/m0/console.py) |
+| `/dev/hvc0` | 内核控制台（console shell 走 ttyS0，见“串口控制台”） | sink |
 | `/dev/hvc1` | 串口控制台（Cuttlefish 的 console_forwarder） | sink |
 | `/dev/hvc2` | logcat（Cuttlefish 的 num=3） | 命名管道 + [`tools/m0/logcat-host.py`](../../tools/m0/logcat-host.py)，`run-direct.ps1 -LogcatPipe` 接上 |
 | `/dev/hvc18` | sensors control | 命名管道 + [`tools/m0/sensors-host.py`](../../tools/m0/sensors-host.py) |
 | `/dev/hvc19` | sensors data | 命名管道 + 同一个宿主进程 |
 | 其余 | keymaster、NFC、MCU 等 | sink（保持编号不变） |
-| ttyS0（8250，不是 hvc） | — | sink，见下 |
+| ttyS0（8250，不是 hvc） | Android console shell（bootconfig 的 `androidboot.console=ttyS0`） | 命名管道 + [`tools/m0/console.py`](../../tools/m0/console.py)，需要 `0004` 与 `stdin=true` |
 
 `/dev/hvc18` 与 `/dev/hvc19` 是 sensors HAL 的 control 与 data 通道：客机在
 control 上发 `list-sensors`，宿主回 sensors mask；data 上宿主每秒推送读数。
@@ -126,10 +126,27 @@ shell 跑在 ttyS0 上。crosvm 在 Windows 上的 8250 串口原本**只实现�
 不能打字。
 
 `0004-windows-serial-input.patch` 补上了读取线程：命名管道里来自宿主的字节被送进
-客机 UART，`tools/m0/console.py` 连上同一个管道就能发命令。实测第一行命令能完整执行
-（`echo OPENWSA-WARMUP` 有回显和输出），之后的重叠读在部分运行里不再完成，命令会丢；
-因此这条通道现在只用于"确认 shell 在 ttyS0 上"，**不要**用它跑测量脚本。原因还没
-查清，下一步是换成每次读都新建 overlapped 事件之外的写法，或改用 virtio-console。
+客机 UART，`tools/m0/console.py` 连上同一个管道就能发命令。
+
+实测"第一行能进、之后整行丢"的根因是**同一个命名管道上挂了两个读者**：上游
+`arch/src/serial/sys/windows.rs` 在 `!serial_params.stdin` 时会再起一条线程，每 20 ms
+轮询同一个 `in_stream` 并 `queue_input_bytes`；`0004` 的读者用重叠读拿同一个克隆句柄。
+Windows 把到达的字节交给任一挂起的读，一行命令会被拆进两条下游队列，补丁那条还要经过
+`VecDeque → Event → mpsc`，只在 VCPU 读寄存器时才落地。给 ttyS0 的 `--serial` 加
+`stdin=true` 可以关掉上游那条读者，此时连发多行都能执行（`run-direct.ps1` 已经这么做）。
+
+根修二选一：撤掉 `0004`、只留上游读者（字节直接进 UART `in_buffer`，语义最简单）；或者
+把补丁的 `read` 改成阻塞、只在 `closed` 时返回 `Ok(0)`（通用输入线程把 `Ok(0)` 当流结束
+直接退出，退出后不会再启动），并给断连加重听与日志。补丁的读者还要注意
+`GetOverlappedResult` 用 `bWait=FALSE`：事件已经被 `WaitContext` 消费，再等一次可能挂住。
+
+命名管道 `nMaxInstances=1`，crosvm 不调用 `DisconnectNamedPipe`/`ConnectNamedPipe`：
+第一个客户端退出后重连拿到 `ERROR_PIPE_BUSY`，读线程也随之失效。宿主工具要一次连接、
+活到 VM 结束，不要用"连上试一下"的脚本碰它。
+
+长命令与二进制走 TCP 反连 shell，不走 8250：`tools/m0/console.py` 的 `netshell` 在
+ttyS0 上只发一行，客机用 FIFO 回环（`cat $f | sh 2>&1 | nc HOST PORT > $f`）连回宿主，
+之后的命令与 `screencap -p | base64` 都走 TCP，见 [tools/m0/README.md](../../tools/m0/README.md)。
 
 virtio-console（`/dev/hvcN`）的输入线程是完整的，但把 console shell 换到 hvc0 会
 失败：`init` 的 console 服务要以 `shell` 用户打开 `/dev/hvc0`，客机的 SELinux/DAC
