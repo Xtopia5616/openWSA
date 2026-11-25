@@ -9,3 +9,4 @@
 /tools/m0/cache/
 /tools/m0/images/
 __pycache__/
+slirp_capture.pcap
