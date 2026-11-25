@@ -190,8 +190,16 @@ set_mouse_mode / flip_to），`VirtioGpuScanout::flush` 每帧在 `virtio_gpu.rs
 `transfer_read`（guest 内存 → DIB）加 GDI `StretchDIBits`（DIB → 窗口 DC），没有 Rust 侧
 中间缓冲；带窗口的显示进程在 2 vCPU 上采样到约 60% 单核（含 `backend=2d` 的软件路径）。
 GDI/USER 句柄在 60 s 采样里没有增长。单 DIB、无 vsync，快速动画可能撕裂；窗口按客机
-720×1080 建，宿主屏 960 高时底部 120 px 在屏外，还没做缩放/居中；分辨率热切换、输入
-注入与长稳测试没有做。
+720×1080 建，宿主屏 960 高时底部 120 px 在屏外，还没做缩放/居中；分辨率热切换与长稳
+测试没有做。
+
+输入：窗口的键鼠消息在 `MouseMode::Touchscreen` 下会被 `mouse_input_manager` 翻成
+multi-touch 事件（`EventDeviceKind::Touchscreen`），前提是客机侧有 `--input multi-touch`
+建出的触摸设备——日志里能看到 `Importing Event device (Touchscreen)`。这一轮用
+PostMessage 向窗口投递 WM_LBUTTONDOWN/WM_MOUSEMOVE/WM_LBUTTONUP 上滑手势，本机是非
+交互桌面会话（桌面级抓屏全黑、SetForegroundWindow 不生效），客机侧没有反应，所以
+"宿主窗口输入进 guest"仍算未验证；自动化目前走客机内的 `input tap` / `input swipe`
+（TCP shell）。
 
 ### 退出统计
 
