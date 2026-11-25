@@ -48,7 +48,7 @@ bootconfig 段格式是 `[数据][size: uint32 LE][checksum: uint32 LE]["#BOOTCO
 checksum 是文本的逐字节求和。脚本会校验原 checksum、只改指定键、再重算新值。
 
 注意：这一步只把内核控制台换到了 hvc0（启动日志确实走这条命名管道），init 的 console
-shell 没有跟过去（没有提示符，命令也没有回显）。crosvm 的命令通道仍未打通，`console.py`
+shell 没有跟过去（没有提示符，命令也没有回显）。crosvm 的命令通道后来改走 ttyS0（`0004`），`console.py`
 是下一步的工具，不是已经可用的路径。
 
 ### 为什么有 `console.py`
@@ -133,20 +133,24 @@ gameDroid 侧已经跑通（2 vCPU / 4 GiB，Geekbench 5.4.1：单核 502 / 多�
   `run-direct.ps1 -ControlSocket ... -ExitStats -StopAfterIdleSeconds 60` 启动，再让
   `crosvm stop` 干净退出，`main_stdout.log` 里有 Port IO / MMIO / Vm Exits 三张表。
   141.6 s 窗口（启动 + 60 s 空闲）Io 737,813 / MMIO 91,135 / CPUID 1,531。
-- crosvm 的 ttyS0 命令通道：`0004` 补丁之后第一段输入可用，之后会丢，只用于确认
-  shell 在 ttyS0 上，不用于跑测量脚本。
+- crosvm 的 ttyS0 命令通道：`0004` 改成自己发 `ReadFile`/`GetOverlappedResult`（每次读
+  一个新 auto-reset 事件、固定缓冲、短读按实际长度处理）之后，连发多条命令都能执行，
+  可以直接驱动客机里的测量脚本。
 - gameDroid 的 Geekbench 5 已采到：单核 502 / 多核 772（2 vCPU / 4 GiB）。跑通需要
   先上滑解锁屏幕、把 `buried_eth2` 改回 `eth2` 拿到 DHCP，再用宿主上的 204 服务
   （`net204.py` + `captive_portal_http_url`）让连通性验证通过。
 - crosvm 的客机网络已修通：`0006` 修掉 Windows vhost-user net 队列启动的单行 bug 后，
   slirp 的 DHCP 给出 `10.0.2.4/24`；需要 `no_timer_check`，并把 `buried_eth0` 改回
   `eth0` 才能被 EthernetTracker 接管。
-- crosvm 的 Geekbench 仍未采到：网络通了，但 ttyS0 的命令通道连发多条会丢，装 APK、
-  点按钮、取结果这一串还没打通。
+- crosvm 的 Geekbench 仍未采到：网络与 ttyS0 命令通道都已修通（一次连发 5 条命令全部
+  执行），剩下的客机内 UI 自动化（解锁、点 RUN、截图取回）还没固定下来。
 - 冷启动到可操作已采：crosvm 用 logcat（virtio-console num=3，`logcat-host.py`）打点，
   home resumed 约 38 s（框架层判定）；gameDroid 为 boot 46.6 s + Settings
   `am start -W` 3.1 s。crosvm 的 GPU 窗口在宿主上仍是隐藏的 1×1，"可操作"还不是窗口
   层面的事实。
+
+
+
 
 
 

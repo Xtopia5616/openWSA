@@ -51,7 +51,7 @@ OpenWSA 让安卓应用在 Windows 11 上以接近原生的性能运行：每个
 | 技术路线（第三版） | 已定稿，见 [docs/design/technical-route-v3.md](docs/design/technical-route-v3.md) |
 | 架构决策记录 | 8 项，见 [docs/adr/README.md](docs/adr/README.md) |
 | 启动器脚手架与 `openwsa doctor` | 已完成，2026-11-25 |
-| M0：crosvm 与 gameDroid VMM 的 WHP 基线 | 进行中：两个 VMM 都完成启动（crosvm 28.5 s / gameDroid 25.5 s，本轮重测 crosvm 34–76 s），稳定空闲 CPU 7.16% / 7.58% 单核；crosvm 的 VM exit 已可采（Io 737,813 / MMIO 91,135 / CPUID 1,531，141.6 s 窗口，需要 `vmm/crosvm/0005-windows-exit-stats-deadlock.patch`）；gameDroid 的 Geekbench 5 已采到（单核 502 / 多核 772，2 vCPU / 4 GiB）；crosvm 的客机网络这一轮修通（`0006` 修掉 Windows net 队列启动的 bug，slirp DHCP `10.0.2.4/24`），Geekbench 还差可靠的命令通道；冷启动到可操作已用客机 logcat 打点（crosvm home resumed ≈38 s，gameDroid boot + Settings 3.1 s，框架层判定），见 [status/2026-11-25-m0-baseline.md](docs/status/2026-11-25-m0-baseline.md) |
+| M0：crosvm 与 gameDroid VMM 的 WHP 基线 | 进行中：两个 VMM 都完成启动（crosvm 28.5 s / gameDroid 25.5 s，本轮重测 crosvm 34–76 s），稳定空闲 CPU 7.16% / 7.58% 单核；crosvm 的 VM exit 已可采（Io 737,813 / MMIO 91,135 / CPUID 1,531，141.6 s 窗口，需要 `vmm/crosvm/0005-windows-exit-stats-deadlock.patch`）；gameDroid 的 Geekbench 5 已采到（单核 502 / 多核 772，2 vCPU / 4 GiB）；crosvm 的客机网络这一轮修通（`0006` 修掉 Windows net 队列启动的 bug，slirp DHCP `10.0.2.4/24`），Geekbench 还差客机内 UI 自动化（解锁、点 RUN、截图取回）；冷启动到可操作已用客机 logcat 打点（crosvm home resumed ≈38 s，gameDroid boot + Settings 3.1 s，框架层判定），见 [status/2026-11-25-m0-baseline.md](docs/status/2026-11-25-m0-baseline.md) |
 | M1：gfxstream 与 VMM 底座定案 | 未开始 |
 
 参考机器（Intel Arc 核显、WHP 已启用）的探测结果记录在 [docs/status/2026-11-25-environment.md](docs/status/2026-11-25-environment.md)。
@@ -137,6 +137,7 @@ Vulkan       加载器可用，2 个物理设备
 ## 参与
 
 项目处于早期阶段，最有价值的贡献是 M0、M1 的实验数据：crosvm 在 Windows 上的构建与启动记录、gfxstream 在 NVIDIA、AMD、Intel 显卡上的跑分、WHP 各项优化的收益。提交前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
 
 
 
