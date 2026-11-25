@@ -1,5 +1,5 @@
 diff --git a/devices/src/serial/sys/windows.rs b/devices/src/serial/sys/windows.rs
-index 7799f31fd..a45cfb5f4 100644
+index 7799f31fd..86071e292 100644
 --- a/devices/src/serial/sys/windows.rs
 +++ b/devices/src/serial/sys/windows.rs
 @@ -2,23 +2,31 @@
@@ -34,7 +34,7 @@ index 7799f31fd..a45cfb5f4 100644
  use winapi::um::ioapiset::CancelIoEx;
  
  use crate::bus::BusDevice;
-@@ -39,6 +47,188 @@ pub struct SystemSerialParams {
+@@ -39,6 +47,194 @@ pub struct SystemSerialParams {
      pub kill_evt: Option<Event>,
  }
  
@@ -150,6 +150,12 @@ index 7799f31fd..a45cfb5f4 100644
 +        };
 +        if started == 0 {
 +            let err = unsafe { winapi::um::errhandlingapi::GetLastError() };
++            // No client yet: the pipe is still listening. Retry instead of giving up, otherwise a
++            // host tool that connects a moment later never gets its input read.
++            if err == winapi::shared::winerror::ERROR_PIPE_LISTENING {
++                std::thread::sleep(std::time::Duration::from_millis(20));
++                continue;
++            }
 +            if err != winapi::shared::winerror::ERROR_IO_PENDING {
 +                error!(
 +                    "serial input: ReadFile failed: {}",
@@ -223,7 +229,7 @@ index 7799f31fd..a45cfb5f4 100644
  impl Serial {
      // Spawn the worker thread if it hasn't been spawned yet.
      pub(in crate::serial) fn handle_sync_thread(&mut self) {
-@@ -119,6 +309,21 @@ impl SerialDevice for Serial {
+@@ -119,6 +315,21 @@ impl SerialDevice for Serial {
          _options: SerialOptions,
          _keep_rds: Vec<RawDescriptor>,
      ) -> Serial {
@@ -245,7 +251,7 @@ index 7799f31fd..a45cfb5f4 100644
          let system_params = SystemSerialParams {
              in_stream: Some(Box::new(pipe_in)),
              sync: None,
-@@ -128,7 +333,7 @@ impl SerialDevice for Serial {
+@@ -128,7 +339,7 @@ impl SerialDevice for Serial {
          let out_timestamp = false;
          Serial::new_common(
              interrupt_evt,
@@ -254,7 +260,7 @@ index 7799f31fd..a45cfb5f4 100644
              Some(Box::new(pipe_out)),
              out_timestamp,
              system_params,
-@@ -299,3 +504,4 @@ mod tests {
+@@ -299,3 +510,4 @@ mod tests {
          }
      }
  }
