@@ -42,7 +42,18 @@
     额外挂载的块设备镜像，可重复。
 
 .PARAMETER ConsoleScript
-    交给 tools/m0/console.py 的指令文件；给了就在 hvc0 上驱动 console shell。
+    交给 tools/m0/console.py 的指令文件；给了就在控制台上驱动 console shell。
+
+.PARAMETER ConsolePort
+    控制台放 ttyS0（8250，需要 0004 补丁）还是 hvc0（virtio-console）。默认 ttyS0，
+    因为 hvc0 上的 console 服务会被客机的 SELinux/DAC 拒绝。
+
+.PARAMETER StopAfterIdleSeconds
+    看到 sys.boot_completed=1 后再空闲这么多秒，然后用 -ControlSocket 调
+    `crosvm stop` 让 VM 干净退出；配合 -ExitStats 打印 VM exit 统计。
+
+.PARAMETER ControlSocket
+    控制套接字（命名管道），例如 \\.\pipe\cf-ctl。
 
 .PARAMETER Seconds
     观察 sys.boot_completed=1 的时限；0 表示一直运行。
@@ -68,7 +79,9 @@ param(
     [int]$Cpus = 2,
     [int]$MemoryMiB = 4096,
     [int]$Seconds = 600,
+    [ValidateSet('ttyS0', 'hvc0')][string]$ConsolePort = 'ttyS0',
     [string]$ConsoleScript,
+    [int]$StopAfterIdleSeconds = 0,
     [string]$ControlSocket,
     [ValidateSet('TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR')][string]$LogLevel = 'INFO',
     [switch]$KeepRunning,
@@ -102,8 +115,12 @@ Write-Host "sensors-host pid $($hostStub.Id)"
 # bootconfig 里已经带齐了 androidboot.*，命令行只补 kernel 需要的部分；
 # x86 的 boot_params 命令行上限是 2047 字节，别在这里重复 androidboot.*。
 $cmdline = (Get-Content $CmdlineFile -Raw).Trim()
-$params = (($cmdline -split '\s+') | Where-Object { $_ -and $_ -ne 'console=ttyS0' }) -join ' '
-$params = "$params console=hvc0"
+$params = (($cmdline -split '\s+') | Where-Object { $_ -and $_ -notmatch '^(console|earlycon)=' }) -join ' '
+if ($ConsolePort -eq 'hvc0') {
+    $params = "$params console=hvc0"
+} else {
+    $params = "$params console=ttyS0 earlycon=uart8250,io,0x3f8"
+}
 
 $arguments = @(
     '--log-level', $LogLevel, 'run-mp', '--logs-directory', $logDirFull,
@@ -116,13 +133,24 @@ if ($ControlSocket) { $arguments += @('-s', $ControlSocket) }
 $arguments += @($Kernel, '-i', $Initrd, '-p', $params, '--block', "path=$Disk")
 foreach ($disk in $ExtraBlock) { $arguments += @('--block', "path=$disk") }
 
-# ttyS0 保留编号但不用：宿主输入到不了客机。
-$arguments += @('--serial', 'hardware=serial,num=1,type=sink')
+# 控制台：ttyS0（8250）或 /dev/hvc0（virtio-console）。两者在 Windows 上都走命名管道，
+# 需要平台补丁 0004-windows-serial-input.patch 提供宿主到客机的输入路径。
+if ($ConsolePort -eq 'ttyS0') {
+    $arguments += @('--serial', "hardware=serial,num=1,type=namedpipe,path=$consolePipe")
+} else {
+    $arguments += @('--serial', 'hardware=serial,num=1,type=sink')
+}
 
 # /dev/hvc0..hvc19：顺序必须与 Cuttlefish 的 vm_manager 一致。
 for ($i = 1; $i -le 20; $i++) {
     switch ($i) {
-        1 { $arguments += @('--serial', "hardware=virtio-console,num=$i,type=namedpipe,path=$consolePipe,console=true") }
+        1 {
+            if ($ConsolePort -eq 'hvc0') {
+                $arguments += @('--serial', "hardware=virtio-console,num=$i,type=namedpipe,path=$consolePipe,console=true")
+            } else {
+                $arguments += @('--serial', "hardware=virtio-console,num=$i,type=sink")
+            }
+        }
         19 { $arguments += @('--serial', "hardware=virtio-console,num=$i,type=namedpipe,path=$sensorsControl") }
         20 { $arguments += @('--serial', "hardware=virtio-console,num=$i,type=namedpipe,path=$sensorsData") }
         default { $arguments += @('--serial', "hardware=virtio-console,num=$i,type=sink") }
@@ -162,6 +190,23 @@ while ($Seconds -gt 0 -and (Get-Date) -lt $deadline) {
         Write-Warning 'crosvm 已退出'
         break
     }
+}
+
+if ($StopAfterIdleSeconds -gt 0) {
+    if (-not $ControlSocket) { throw '-StopAfterIdleSeconds 需要 -ControlSocket' }
+    Write-Host "空闲 ${StopAfterIdleSeconds}s 后通过控制套接字停止 crosvm（$ControlSocket）"
+    Start-Sleep -Seconds $StopAfterIdleSeconds
+    $stopAt = Get-Date
+    & $Crosvm stop $ControlSocket 2>&1 | ForEach-Object { Write-Host $_ }
+    $exitDeadline = (Get-Date).AddSeconds(120)
+    while ((Get-Process -Id $process.Id -ErrorAction SilentlyContinue) -and (Get-Date) -lt $exitDeadline) {
+        Start-Sleep -Milliseconds 500
+    }
+    Write-Host ("crosvm 已退出；从进程启动到停止 {0:N1}s" -f ((Get-Date) - $started).TotalSeconds)
+    if ($consoleDriver -and (Get-Process -Id $consoleDriver.Id -ErrorAction SilentlyContinue)) {
+        Get-Process -Id $consoleDriver.Id | Stop-Process -Force
+    }
+    $consoleDriver = $null
 }
 
 if ($consoleDriver -and (Get-Process -Id $consoleDriver.Id -ErrorAction SilentlyContinue)) {

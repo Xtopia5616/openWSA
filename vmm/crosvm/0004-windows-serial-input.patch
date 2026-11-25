@@ -1,0 +1,200 @@
+diff --git a/devices/src/serial/sys/windows.rs b/devices/src/serial/sys/windows.rs
+index 7799f31fd..3f1416b5f 100644
+--- a/devices/src/serial/sys/windows.rs
++++ b/devices/src/serial/sys/windows.rs
+@@ -2,23 +2,30 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++use std::collections::VecDeque;
+ use std::io;
+ use std::io::Write;
++use std::sync::atomic::AtomicBool;
++use std::sync::atomic::Ordering;
++use std::sync::Arc;
+ use std::thread;
+ use std::thread::JoinHandle;
+ use std::time::Duration;
+ 
+ use base::error;
++use base::named_pipes::OverlappedWrapper;
+ use base::named_pipes::PipeConnection;
+ use base::AsRawDescriptor;
+ use base::Event;
+ use base::EventToken;
+ use base::FileSync;
+ use base::RawDescriptor;
++use base::ReadNotifier;
+ use base::Result;
+ use base::TimerTrait;
+ use base::WaitContext;
+ use hypervisor::ProtectionType;
++use sync::Mutex;
+ use winapi::um::ioapiset::CancelIoEx;
+ 
+ use crate::bus::BusDevice;
+@@ -39,6 +46,133 @@ pub struct SystemSerialParams {
+     pub kill_evt: Option<Event>,
+ }
+ 
++/// Serial input backed by a named pipe.
++///
++/// The Windows serial device only had an output path: the input stream created for a
++/// `type=namedpipe` 8250 was stored but never read, so the host could watch ttyS0 but not type
++/// into it. Android's console shell runs on ttyS0 (`androidboot.console=ttyS0` plus
++/// `androidboot.serialconsole=1`), so crosvm on Windows had no shell in the guest.
++///
++/// A reader thread blocks on the pipe and appends bytes to a buffer; an event tells the generic
++/// serial input thread (`Serial::spawn_input_thread`) that bytes are available. `io::Read::read`
++/// only drains what is already buffered.
++pub struct PipeSerialInput {
++    buffer: Arc<Mutex<VecDeque<u8>>>,
++    in_avail_evt: Event,
++    closed: Arc<AtomicBool>,
++}
++
++impl PipeSerialInput {
++    pub fn new(mut pipe: PipeConnection) -> Result<PipeSerialInput> {
++        let buffer: Arc<Mutex<VecDeque<u8>>> = Default::default();
++        let in_avail_evt = Event::new()?;
++        let closed = Arc::new(AtomicBool::new(false));
++        let thread_buffer = buffer.clone();
++        let thread_closed = closed.clone();
++        let thread_evt = in_avail_evt.try_clone()?;
++        // The reader thread only exits when the client closes the pipe or the process ends; this
++        // event is never signaled but is required by the interruptible overlapped read.
++        let thread_kill = Event::new()?;
++        // Detached on purpose: the read blocks until the client sends something or closes the
++        // pipe, and the device only goes away with the process.
++        if let Err(e) = thread::Builder::new()
++            .name("serial_input".to_string())
++            .spawn(move || {
++                read_pipe_input(pipe, thread_buffer, thread_evt, thread_closed, thread_kill)
++            })
++        {
++            error!("serial input: failed to spawn the reader thread: {}", e);
++        }
++        Ok(PipeSerialInput {
++            buffer,
++            in_avail_evt,
++            closed,
++        })
++    }
++}
++
++impl io::Read for PipeSerialInput {
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        let mut queued = self.buffer.lock();
++        let len = std::cmp::min(buf.len(), queued.len());
++        for (dst, src) in buf.iter_mut().zip(queued.drain(..len)) {
++            *dst = src;
++        }
++        if queued.is_empty() {
++            // Reset while holding the lock: the reader thread only signals after appending under
++            // the same lock, so bytes queued after this point are not lost and the generic input
++            // thread never mistakes an empty buffer for EOF.
++            let _ = self.in_avail_evt.reset();
++            if len == 0 && self.closed.load(Ordering::SeqCst) {
++                return Ok(0);
++            }
++        }
++        Ok(len)
++    }
++}
++
++impl ReadNotifier for PipeSerialInput {
++    fn get_read_notifier(&self) -> &dyn AsRawDescriptor {
++        &self.in_avail_evt
++    }
++}
++
++impl SerialInput for PipeSerialInput {}
++
++/// Reads the host side of a serial named pipe until the pipe closes or the device is dropped.
++///
++/// Every read gets a fresh `OverlappedWrapper`. Reusing one wrapper would reuse its manual-reset
++/// event, so after the first read the event stays signaled and the wait returns immediately for an
++/// operation that has not completed yet. The read size is the number of bytes already queued (at
++/// least one, so the call blocks); `read_overlapped_blocking` treats a short read as an error.
++fn read_pipe_input(
++    mut pipe: PipeConnection,
++    buffer: Arc<Mutex<VecDeque<u8>>>,
++    in_avail_evt: Event,
++    closed: Arc<AtomicBool>,
++    kill_evt: Event,
++) {
++    loop {
++        let available = match pipe.get_available_byte_count() {
++            Ok(count) => count as usize,
++            Err(e) => {
++                error!("serial input: failed to query the pipe: {}", e);
++                break;
++            }
++        };
++        let mut buf = vec![0u8; available.clamp(1, 4096)];
++        let mut read_overlapped = match OverlappedWrapper::new(/* include_event= */ true) {
++            Ok(wrapper) => wrapper,
++            Err(e) => {
++                error!("serial input: failed to create an overlapped wrapper: {}", e);
++                break;
++            }
++        };
++        match pipe.read_overlapped_blocking(&mut buf, &mut read_overlapped, &kill_evt) {
++            Ok(()) => {
++                if buf.is_empty() {
++                    break;
++                }
++                // Signal while still holding the buffer lock so the input thread cannot see
++                // "event signaled, buffer empty".
++                let mut queued = buffer.lock();
++                queued.extend(buf.iter().copied());
++                if let Err(e) = in_avail_evt.signal() {
++                    error!("serial input: failed to signal the input event: {}", e);
++                    break;
++                }
++            }
++            Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
++            Err(e) => {
++                error!("serial input: failed to read from the pipe: {}", e);
++                break;
++            }
++        }
++    }
++    closed.store(true, Ordering::SeqCst);
++    let _ = in_avail_evt.signal();
++}
++
+ impl Serial {
+     // Spawn the worker thread if it hasn't been spawned yet.
+     pub(in crate::serial) fn handle_sync_thread(&mut self) {
+@@ -119,6 +253,21 @@ impl SerialDevice for Serial {
+         _options: SerialOptions,
+         _keep_rds: Vec<RawDescriptor>,
+     ) -> Serial {
++        // The same pipe is read and written: the host tool on the other end types into the guest
++        // and reads the guest's console output.
++        let input: Option<Box<dyn SerialInput>> = match pipe_in.try_clone() {
++            Ok(input_pipe) => match PipeSerialInput::new(input_pipe) {
++                Ok(input) => Some(Box::new(input)),
++                Err(e) => {
++                    error!("failed to set up serial input: {}", e);
++                    None
++                }
++            },
++            Err(e) => {
++                error!("failed to clone serial pipe for input: {}", e);
++                None
++            }
++        };
+         let system_params = SystemSerialParams {
+             in_stream: Some(Box::new(pipe_in)),
+             sync: None,
+@@ -128,7 +277,7 @@ impl SerialDevice for Serial {
+         let out_timestamp = false;
+         Serial::new_common(
+             interrupt_evt,
+-            None,
++            input,
+             Some(Box::new(pipe_out)),
+             out_timestamp,
+             system_params,

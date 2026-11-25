@@ -1,0 +1,39 @@
+# gameDroid + Geekbench 5 CPU（M0 的 Geekbench 采集脚本）。
+#
+# 用法：
+#   python tools/m0/net204.py --port 8099          # 宿主上另开一个窗口跑着
+#   gamedroid-run.exe <prepared> --cpus 2 --memory 4096 `
+#       --apk Geekbench.apk --script tools/m0/scripts/gamedroid-geekbench.script
+#
+# 把下面的 HOST 换成宿主在客机 NAT 上可达的地址（宿主自己的网卡地址即可；
+# 不需要是 127.0.0.1——NAT 默认不允许客机访问宿主回环）。
+#
+# 三件事缺一不可：解锁屏幕、把 buried_eth2 改回 eth2 拿到 DHCP、用 204 服务让
+# Android 的连通性验证通过。缺了解锁，应用能到 ResumedActivity 但截图永远是锁屏。
+# 两次 tap 的坐标按 720x1280 的首页/结果页取值，换镜像或分辨率要对坐标重拍。
+wait 20
+shell getprop sys.boot_completed; echo GD_READY
+expect GD_READY 180
+swipe 360 1100 360 300 400
+wait 4
+shell su 0 ip link set buried_eth2 down; su 0 ip link set buried_eth2 name eth2; su 0 ip link set eth2 up; echo GD_RENAMED
+expect GD_RENAMED 60
+wait 12
+shell su 0 settings put global captive_portal_http_url http://HOST:8099/generate_204; su 0 settings put global captive_portal_https_url http://HOST:8099/generate_204; su 0 settings put global captive_portal_mode 1; echo GD_SETTINGS
+expect GD_SETTINGS 60
+shell su 0 ip link set eth2 down; sleep 2; su 0 ip link set eth2 up; echo GD_TOGGLE
+expect GD_TOGGLE 60
+wait 20
+shell dumpsys connectivity | grep -oE 'Capabilities: [^]]*' | grep -m1 VALIDATED; echo GD_VAL
+expect GD_VAL 60
+install
+wait 3
+shell am start -n com.primatelabs.geekbench5/com.primatelabs.geekbench.HomeActivity; echo GD_START
+expect GD_START 120
+wait 20
+tap 578 688
+wait 8
+tap 520 852
+wait 240
+screenshot geekbench-result.ppm
+

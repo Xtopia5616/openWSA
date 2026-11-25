@@ -13,6 +13,8 @@ M0 的取镜像、构建 crosvm 与采集脚本。所有产物写到仓库外（
 | `sensors-host.py` | Cuttlefish sensors HAL 的宿主通道（`/dev/hvc18` control、`/dev/hvc19` data），crosvm on Windows 启动镜像时必需 |
 | `console.py` | 在命名管道串口上驱动客机的 console shell（逐条命令、取回输出、记录时间点） |
 | `measure.ps1` | 观察 VMM 日志中的启动标记，采样进程 CPU 与峰值工作集，输出 Markdown 和 JSON |
+| `net204.py` | 对任何路径返回 204 的 HTTP 服务；把 `captive_portal_http_url` 指过去，让 Android 的连通性验证通过（gameDroid 的 NAT 上默认探测只到 `PARTIAL_CONNECTIVITY`） |
+| `scripts/gamedroid-geekbench.script` | gameDroid 上跑 Geekbench 5 的完整脚本：解锁屏幕、改回 `eth2`、用 204 服务过验证、装 APK、点 RUN CPU BENCHMARK、截图 |
 | `cuttlefish.lock.json` | 镜像构建号、大小与 SHA-256；M0 数据只对同一构建可比 |
 
 ### 为什么有 `sensors-host.py`
@@ -49,7 +51,9 @@ shell 没有跟过去（没有提示符，命令也没有回显）。crosvm 的�
 
 ### 为什么有 `console.py`
 
-`--serial hardware=virtio-console,type=namedpipe` 由 crosvm 建服务端管道，脚本作客户端
+`--serial hardware=virtio-console,type=namedpipe`（virtio-console）与
+`--serial hardware=serial,type=namedpipe`（ttyS0 的 8250，需要
+`vmm/crosvm/0004-windows-serial-input.patch`）都由 crosvm 建服务端管道，脚本作客户端
 连上去，按行执行指令：
 
 ```text
@@ -63,6 +67,10 @@ quit
 `run` 先发一条独占的标记行（`echo B1Z`）并等它作为输出出现，再发命令、再发结束标记，
 取两次标记之间的文本，去掉内核日志行与提示符。按次数匹配标记会被启动日志里的同名字样
 骗到，所以标记必须整行匹配。每条 `run` 打印的时间戳（`t=NN.Ns`）可用于给启动测量打点。
+
+ttyS0 路径实测只稳到第一段输入（第一行命令会执行，后面的有时收不到），所以
+`console.py` 现在只用来确认 shell 在 ttyS0 上；VM exit 之类的测量走控制套接字，不依赖
+这条通道。
 
 ## 快速开始
 
@@ -94,10 +102,20 @@ M0 用 Geekbench 5.4.1（`com.primatelabs.geekbench5`，163,211,318 字节，SHA
 的官网下载被 Cloudflare 拦着、APK 体积 200 MiB 以上，这里用 archive.org 上的通用包，
 它带 x86_64 原生库。
 
-gameDroid 侧可以直接跑：`gamedroid-run <prepared> --apk Geekbench.apk --script ...`，
-脚本的 `install` 步骤把 APK 从第二块盘拷出来并 `pm install`，`start` 用
-`am start -n` 打开 `com.primatelabs.geekbench5/com.primatelabs.geekbench.HomeActivity`，
-之后 `tap` 接受 EULA、点 RUN CPU BENCHMARK，再分阶段 `screenshot`。
+gameDroid 侧已经跑通（2 vCPU / 4 GiB，Geekbench 5.4.1：单核 502 / 多核 772）。
+完整流程见 `scripts/gamedroid-geekbench.script`，三件事缺一不可：
+
+1. **解锁屏幕**：镜像启动后停在锁屏，不 swipe 解锁的话应用能到 `ResumedActivity`，
+   但截图永远是锁屏；
+2. **把 `buried_eth2` 改回 `eth2` 并拉起**，让 Android 的 EthernetTracker 接管并跑
+   DHCP；
+3. **用 `net204.py` 让连通性验证通过**，`Capabilities` 里出现 `VALIDATED` 之后
+   Geekbench 才会开始跑分。验证地址用 `settings put global captive_portal_http_url`
+   指到宿主上的 204 服务，再把 `eth2` 重新拉起触发一次验证。
+
+脚本的 `install` 步骤把 APK 从第二块盘拷出来并 `pm install`，`am start -n` 打开
+`com.primatelabs.geekbench5/com.primatelabs.geekbench.HomeActivity`，之后 `tap`
+接受 EULA、点 RUN CPU BENCHMARK，约 4 分钟后结果页出现。
 
 注意：gameDroid 的 `install` 只在当次运行里有效。VM 由 runner 结束时直接停掉，
 下一次启动后 `pm path com.primatelabs.geekbench5` 为空，所以安装、启动、跑分要放在
@@ -106,6 +124,21 @@ gameDroid 侧可以直接跑：`gamedroid-run <prepared> --apk Geekbench.apk --s
 ## 当前结果
 
 见 [`docs/status/2026-11-25-m0-baseline.md`](../../docs/status/2026-11-25-m0-baseline.md)：
-两个 VMM 都完成启动（crosvm 28.5 s、gameDroid 25.5 s），稳定空闲 CPU 7.16% 与 7.58%
-单核（crosvm 需要 `vmm/crosvm/0003-input-error-loop.patch`）。Geekbench 因客机无网络、
-VM exit 次数因 crosvm 统计打印卡住、冷启动到可操作因缺窗口输入，仍未完成。
+
+- 两个 VMM 都完成启动（crosvm 28.5 s、gameDroid 25.5 s；本轮重测 crosvm 34–76 s），
+  稳定空闲 CPU 7.16% 与 7.58% 单核（crosvm 需要 `vmm/crosvm/0003-input-error-loop.patch`）。
+- crosvm 的 VM exit 已采到：修掉统计打印的死锁（`0005`）后，用
+  `run-direct.ps1 -ControlSocket ... -ExitStats -StopAfterIdleSeconds 60` 启动，再让
+  `crosvm stop` 干净退出，`main_stdout.log` 里有 Port IO / MMIO / Vm Exits 三张表。
+  141.6 s 窗口（启动 + 60 s 空闲）Io 737,813 / MMIO 91,135 / CPUID 1,531。
+- crosvm 的 ttyS0 命令通道：`0004` 补丁之后第一段输入可用，之后会丢，只用于确认
+  shell 在 ttyS0 上，不用于跑测量脚本。
+- gameDroid 的 Geekbench 5 已采到：单核 502 / 多核 772（2 vCPU / 4 GiB）。跑通需要
+  先上滑解锁屏幕、把 `buried_eth2` 改回 `eth2` 拿到 DHCP，再用宿主上的 204 服务
+  （`net204.py` + `captive_portal_http_url`）让连通性验证通过。
+- crosvm 的 Geekbench 仍未采到：客机没有网络（net 后端关闭），也没有可靠的命令通道。
+- 冷启动到可操作未采：crosvm 的 GPU 窗口实际不可见（17 个 `CROSVM_1` 窗口全部隐藏、
+  1×1），要先让 windowed 显示出现。
+
+
+

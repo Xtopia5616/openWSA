@@ -27,6 +27,8 @@ OpenWSA 的 crosvm Windows 分支说明。源码在独立仓库，许可证 BSD-
 | `0001-qcow-backing-format.patch` | Cuttlefish 的 qcow2 overlay 没有 backing format 扩展；缺省时自动探测 backing 类型，而不是拒绝镜像 |
 | `0002-windows-net-off.patch` | Windows 的 slirp/vhost-user net 后端在客户机重新配置 virtio-net 队列时会让整个 VM 退出；M0 不需要网络，暂时关闭 |
 | `0003-input-error-loop.patch` | virtio-input 的事件源在管道断开后一直可读、读取一直失败，worker 空转并把错误刷进日志（5 分钟 1.8 GB，吃掉一个核）；出错时把事件源从 wait context 移除 |
+| `0004-windows-serial-input.patch` | Windows 的 8250 串口只实现了输出，宿主写进命名管道的字节到不了客机；补丁加读取线程，把字节送进客机 UART，ttyS0 上的 console shell 因此可以接收命令（实测只稳到第一段输入，见下） |
+| `0005-windows-exit-stats-deadlock.patch` | `BusStatistics::merged` 在同一个结构体字面量里对同一个 mutex 加锁两次，`--exit-stats` 打印到 `Statistics Collected:` 就死锁，crosvm 退不出去；改成一次加锁取齐字段 |
 
 补丁只用于 M0 实验。两个问题都应作为独立修复回馈上游或替换成正式实现。
 
@@ -98,32 +100,57 @@ python ..\..\tools\m0\sensors-host.py \\.\pipe\cf-sensors-control \\.\pipe\cf-se
 
 ### 串口控制台
 
-`ttyS0` 是 Android `console` shell 的默认设备，但 **crosvm 在 Windows 上的 8250 串口
-只实现输出**：`devices/src/sys/windows/serial_device.rs` 的
-`create_system_type_serial_device` 忽略 `input` 参数，`Serial::read` 也从不读
-`system_params.in_stream`，宿主写进命名管道的字节到不了客机。所以
-`--serial hardware=serial,num=1,type=namedpipe` 只能看输出，不能注入命令。
+`androidboot.console=ttyS0`、`androidboot.serialconsole=1` 时 Android 的 console
+shell 跑在 ttyS0 上。crosvm 在 Windows 上的 8250 串口原本**只实现输出**
+（`create_system_type_serial_device` 忽略 input，`Serial::read` 从不读
+`in_stream`），所以 `--serial hardware=serial,num=1,type=namedpipe` 以前只能看，
+不能打字。
 
-virtio-console 的实现（`devices/device_virtio_console/src/sys/windows.rs`）有完整的
-输入线程，命名管道可读写。Android 的 console shell 绑在 bootconfig 的
-`androidboot.console` 上，用 `tools/m0/initrd-bootconfig.py` 把它改成 `hvc0` 之后，
-内核控制台确实切到了 hvc0（启动日志走这条命名管道），但 **init 的 console shell 没有
-跟过去**：管道里只有内核日志，没有提示符，`tools/m0/console.py` 发的命令既没有回显
-也没有执行。所以到 M0 这一版为止，crosvm 仍然没有可用的命令通道；下一步要查 init
-为什么没把 shell 放到 hvc0（`/dev/console` 的实际指向、`androidboot.serialconsole`），
-或者改用窗口输入注入。
+`0004-windows-serial-input.patch` 补上了读取线程：命名管道里来自宿主的字节被送进
+客机 UART，`tools/m0/console.py` 连上同一个管道就能发命令。实测第一行命令能完整执行
+（`echo OPENWSA-WARMUP` 有回显和输出），之后的重叠读在部分运行里不再完成，命令会丢；
+因此这条通道现在只用于"确认 shell 在 ttyS0 上"，**不要**用它跑测量脚本。原因还没
+查清，下一步是换成每次读都新建 overlapped 事件之外的写法，或改用 virtio-console。
+
+virtio-console（`/dev/hvcN`）的输入线程是完整的，但把 console shell 换到 hvc0 会
+失败：`init` 的 console 服务要以 `shell` 用户打开 `/dev/hvc0`，客机的 SELinux/DAC
+不给权限（`Couldn't open console '/dev/hvc0': Permission denied`），改权限要动镜像。
 
 注意命令行里的 `androidboot.console=hvc0` 不够：kernel 先应用 initrd 的 bootconfig，
 同名参数以 bootconfig 为准（`Init cannot set 'ro.boot.console' ... already set`），
-所以必须改 bootconfig 本身。bootconfig 里也不能少了
+要改只能改 bootconfig 本身（`tools/m0/initrd-bootconfig.py`）。bootconfig 里也不能少了
 `androidboot.vendor.apex.com.google.emulated.camera.provider.hal`，否则
 `apexd-bootstrap` 会因为同一个模块有两个 APEX 包而 SIGABRT，init 直接重启系统。
 
-## 退出统计
+### 退出统计
 
-`--exit-stats` 只在 crosvm 干净退出时打印 VM exit 统计。控制套接字在 Windows 上是
-命名管道：`crosvm stop '\\.\pipe\cf-ctl'` 能连上并返回成功，但主进程不会在 60 s 内
-退出，`main_stdout.log` 只写出 `Statistics Collected:` 一行就停住（统计打印看起来卡在
-收尾路径上）；单进程 `crosvm run`（不带 `-mp`）启动即退出（0xC0000409）。M0 因此还
-没有可用的 exit 次数；不能用 Windows Hyper-V 的 intercept counter 代替，两者统计
-口径不同。
+`--exit-stats` 在 crosvm 干净退出时把统计打印到主进程 stdout（run-mp 模式下是日志
+目录的 `main_stdout.log`）。控制套接字在 Windows 上是命名管道：
+
+```powershell
+.\run-direct.ps1 ... -ControlSocket '\\.\pipe\cf-ctl' -ExitStats `
+    -ConsoleScript ..\..\.m0\console-hold.script -StopAfterIdleSeconds 60 -KeepRunning
+# 或者启动后手工停：
+crosvm.exe stop '\\.\pipe\cf-ctl'
+```
+
+`0005-windows-exit-stats-deadlock.patch` 之前，打印会在 `Statistics Collected:` 之后
+死锁，进程永远不退；修掉之后 `crosvm stop` 能让主进程干净退出并打印完整的 Port IO、
+MMIO 与 Vm Exits 表。单进程 `crosvm run`（不带 `-mp`）仍然启动即退出（0xC0000409），
+样例只走 run-mp。
+
+统计示例（2 vCPU / 4 GiB，启动 + 60 s 空闲，141.6 s 窗口）：
+
+```text
+Vm Exits:
+Exit Type       Count           Duration
+Io              737813          8.7443982s
+Mmio            91135           2.6485764s
+Cpuid           1531            4.6186ms
+Canceled        1               900ns
+Unknown         5               2.3µs
+```
+
+不要用 Windows Hyper-V 的 intercept counter 代替：两者统计口径不同。
+
+

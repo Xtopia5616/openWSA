@@ -1,0 +1,25 @@
+diff --git a/devices/src/bus_stats.rs b/devices/src/bus_stats.rs
+index 404d60b8a..73c21f9aa 100644
+--- a/devices/src/bus_stats.rs
++++ b/devices/src/bus_stats.rs
+@@ -197,10 +197,18 @@ impl BusStatistics {
+ 
+         let device_count = stats[0].lock().device_identifiers.lock().len();
+ 
++        // Copy the header fields in one guarded borrow: taking `stats[0].lock()` twice in the same
++        // struct literal would keep the first guard alive until the end of the statement and
++        // deadlock on the second lock (the collection runs at shutdown, so the VM never exits).
++        let (enabled, device_identifiers) = {
++            let first = stats[0].lock();
++            (first.enabled, first.device_identifiers.clone())
++        };
++
+         let mut merged = BusStatistics {
+-            enabled: stats[0].lock().enabled,
++            enabled,
+             device_stats: Vec::with_capacity(device_count),
+-            device_identifiers: stats[0].lock().device_identifiers.clone(),
++            device_identifiers,
+         };
+ 
+         for idx in 0..device_count {
