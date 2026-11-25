@@ -1,0 +1,109 @@
+diff --git a/gpu_display/src/gpu_display_win/surface.rs b/gpu_display/src/gpu_display_win/surface.rs
+index 5e1f411ac..ded8aca4f 100644
+--- a/gpu_display/src/gpu_display_win/surface.rs
++++ b/gpu_display/src/gpu_display_win/surface.rs
+@@ -19,6 +19,7 @@ use base::error;
+ use base::info;
+ use base::warn;
+ use base::Tube;
++use euclid::point2;
+ use euclid::size2;
+ use euclid::Box2D;
+ use euclid::Size2D;
+@@ -33,11 +34,17 @@ use winapi::shared::minwindef::LPARAM;
+ use winapi::shared::minwindef::LRESULT;
+ use winapi::shared::minwindef::TRUE;
+ use winapi::shared::minwindef::WPARAM;
++use winapi::um::winuser::GWL_EXSTYLE;
++use winapi::um::winuser::GWL_STYLE;
++use winapi::um::winuser::SWP_NOACTIVATE;
++use winapi::um::winuser::SWP_NOZORDER;
++use winapi::um::winuser::SWP_SHOWWINDOW;
+ use winapi::um::winuser::VK_F4;
+ use winapi::um::winuser::VK_MENU;
+ use winapi::um::winuser::WM_CLOSE;
+ 
+ use super::keyboard_input_manager::KeyboardInputManager;
++use super::math_util::Rect;
+ use super::math_util::Size2DCheckedCast;
+ use super::mouse_input_manager::MouseInputManager;
+ use super::virtual_display_manager::NoopVirtualDisplayManager as VirtualDisplayManager;
+@@ -125,6 +132,53 @@ impl From<&DisplayParameters> for DisplayProperties {
+     }
+ }
+ 
++/// M0/Step A: resizes `window` so that its client area matches the requested display size and
++/// makes it visible on the host.
++///
++/// The windows are created hidden with a 1x1 client area (see `create_windows()` in
++/// `window_procedure_thread.rs`), and in this tree nothing ever resizes or shows them again,
++/// because `WindowManager` is a no-op placeholder (see `window_manager.rs`). This function is the
++/// missing "adjust size and show" step; it must run on the WndProc thread, which owns the HWND.
++///
++/// Note that this only makes the window visible: this tree still has no 2D present path (the
++/// `SurfaceWin` in the GPU worker thread does not implement `framebuffer()`), so the window
++/// content stays black.
++fn show_window_for_display(
++    window: &GuiWindow,
++    display_properties: &DisplayProperties,
++) -> Result<()> {
++    static CONTEXT_MESSAGE: &str = "When showing display window";
++
++    let client_size = size2(
++        display_properties.window_width.max(1) as i32,
++        display_properties.window_height.max(1) as i32,
++    );
++    let dw_style = window
++        .get_attribute(GWL_STYLE)
++        .context(CONTEXT_MESSAGE)? as u32;
++    let dw_ex_style = window
++        .get_attribute(GWL_EXSTYLE)
++        .context(CONTEXT_MESSAGE)? as u32;
++    let window_rect = window
++        .get_adjusted_window_rect(&Rect::new(point2(0, 0), client_size), dw_style, dw_ex_style)
++        .context(CONTEXT_MESSAGE)?;
++
++    info!(
++        "Showing window for scanout {}: client {}x{}, window rect {:?}",
++        window.scanout_id(),
++        client_size.width,
++        client_size.height,
++        window_rect
++    );
++
++    window
++        .set_pos(
++            &window_rect,
++            SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
++        )
++        .context(CONTEXT_MESSAGE)
++}
++
+ pub struct Surface {
+     surface_id: u32,
+     mouse_input: MouseInputManager,
+@@ -151,6 +205,15 @@ impl Surface {
+             window.scanout_id()
+         );
+ 
++        let display_properties: DisplayProperties = display_params.into();
++        // M0/Step A: the HWND was created hidden at 1x1 and nothing else ever adjusts it. Show and
++        // resize it here (on the WndProc thread) before measuring the client area below.
++        if !display_properties.start_hidden {
++            if let Err(e) = show_window_for_display(window, &display_properties) {
++                error!("Failed to show the display window: {:#}", e);
++            }
++        }
++
+         let initial_host_viewport_size = window.get_client_rect().context(CONTEXT_MESSAGE)?.size;
+         let virtual_display_size = {
+             let (width, height) = display_params.get_virtual_display_size();
+@@ -182,7 +245,7 @@ impl Surface {
+             mouse_input,
+             window_manager: WindowManager::new(
+                 window,
+-                &display_params.into(),
++                &display_properties,
+                 initial_host_viewport_size,
+                 gpu_main_display_tube.clone(),
+             )

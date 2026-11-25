@@ -37,8 +37,8 @@ M0 的判断标准是同一份基线数据，不是功能数量。两个 VMM 用
 - [x] 采集 gameDroid 的 Geekbench：2 vCPU / 4 GiB 下 Geekbench 5.4.1 单核 502、多核 772（2026-11-25；需要先上滑解锁屏幕、把网卡改回 `eth2` 拿到 DHCP，再用宿主上的 204 服务让连通性验证通过，结果页见 [status/2026-11-25-geekbench5-gamedroid.png](status/2026-11-25-geekbench5-gamedroid.png)）
 - [x] 采集 crosvm 的 Geekbench：Geekbench 5.4.1 两次运行单核 978 / 1017、多核 1890 / 1871（2 vCPU / 4 GiB，2026-11-25）。通路是 ttyS0 一行引导拉起 TCP 反连 shell，之后解锁、`am start`、点 RUN、`screencap` 取回都走这条通道；输入稳定需要 `--serial ... ,stdin=true` 关掉上游那条轮询读者（`0004` 的读者与它抢同一个管道）。结果页见 [status/2026-11-25-geekbench5-crosvm.png](status/2026-11-25-geekbench5-crosvm.png)，根因与复现见 [status/2026-11-25-m0-handoff.md](status/2026-11-25-m0-handoff.md)
 - [x] 采集冷启动到可操作：crosvm 用 logcat（virtio-console num=3）打点，home resumed 约 38 s（框架层判定）；gameDroid 为 boot 46.6 s + Settings `am start -W` 3.1 s（2026-11-25，见 [status/2026-11-25-m0-baseline.md](status/2026-11-25-m0-baseline.md)）
-- [ ] 让 crosvm 的窗口真的显示并接输入注入：GPU 窗口现在是隐藏的 1×1，"可操作"还只是客机框架层判定
-- [ ] 整理两份数据，作为 M1 底座决策的输入（启动时间、空闲 CPU、VM exit、gameDroid 的 Geekbench、冷启动已可写；只缺 crosvm 的 Geekbench）
+- [ ] 让 crosvm 的窗口真的显示并接输入注入：`0007-windows-gpu-display-show-window.patch` 之后 scanout 0 的窗口已经可见（720×1080，`IsWindowVisible=True`），但画面仍全黑——2D present 断在 `SurfaceWin` 没有 `framebuffer()`（每帧 `ResourceFlush: ErrUnspec`）；补 DIB 呈现之后再验证输入注入
+- [x] 整理两份数据，作为 M1 底座决策的输入：启动时间、空闲 CPU、VM exit、两个 VMM 的 Geekbench、冷启动都已写进 [status/2026-11-25-m0-baseline.md](status/2026-11-25-m0-baseline.md)，逐项证据与复现见 [status/2026-11-25-m0-handoff.md](status/2026-11-25-m0-handoff.md)
 
 采集基线时记录机器配置、Windows Build、驱动版本与镜像版本；数据不附环境的，不进入比较。
 

@@ -30,6 +30,7 @@ OpenWSA 的 crosvm Windows 分支说明。源码在独立仓库，许可证 BSD-
 | `0005-windows-exit-stats-deadlock.patch` | `BusStatistics::merged` 在同一个结构体字面量里对同一个 mutex 加锁两次，`--exit-stats` 打印到 `Statistics Collected:` 就死锁，crosvm 退不出去；改成一次加锁取齐字段 |
 | `0006-windows-net-queue-start.patch` | Windows 的 vhost-user net 后端把 `workers.get(idx).is_some()` 当成"已有队列处理者"来判断，而 `workers` 是定长数组、该表达式恒为真；于是每个队列第一次启动都会去停一个不存在的 worker，net 设备进程退出、broker 把整个 VM 带走。改成检查元素本身（Linux 实现本来就是这样） |
 
+| `0007-windows-gpu-display-show-window.patch` | windowed 窗口以 `size2(1, 1)` 且不带 `WS_VISIBLE` 创建，负责调整尺寸与显示的 `WindowManager` 在开源树里是 `NoopWindowManager`（`show()` 没有调用者）。补丁在 WndProc 线程的 `Surface::new` 里按 `DisplayProperties` 算客户区，`get_adjusted_window_rect` 之后 `set_pos(..., SWP_NOACTIVATE \| SWP_NOZORDER \| SWP_SHOWWINDOW)`，scanout 0 的窗口因此可见。画面仍全黑：2D present 未实现，见下“窗口显示” |
 这些补丁只用于 M0 实验，每个问题都应作为独立修复回馈上游或替换成正式实现。
 
 ## 启动
@@ -157,6 +158,30 @@ virtio-console（`/dev/hvcN`）的输入线程是完整的，但把 console shel
 要改只能改 bootconfig 本身（`tools/m0/initrd-bootconfig.py`）。bootconfig 里也不能少了
 `androidboot.vendor.apex.com.google.emulated.camera.provider.hal`，否则
 `apexd-bootstrap` 会因为同一个模块有两个 APEX 包而 SIGABRT，init 直接重启系统。
+
+### 窗口显示
+
+`--gpu backend=2d,displays=[[mode=windowed[...]]]` 起出来的窗口原本是隐藏的 1×1：
+`window_procedure_thread.rs` 以 `WS_POPUP | WS_CLIPCHILDREN` 建窗、注释写着尺寸与样式
+稍后调整，而负责调整的 `WindowManager` 是 `NoopWindowManager`，`GuiWindow::show()` 全仓
+没有调用者。`0007-windows-gpu-display-show-window.patch` 补上这一步，位置在 WndProc 线程
+的 `Surface::new`。
+
+实测（同一镜像、同一启动命令，`.m0/logs/vis1` 与 `vis1-baseline`）：
+
+| | 基线 | 打上 `0007` |
+|---|---|---|
+| `CROSVM_1` 窗口 | 16 个（另 1 个 `IME` 窗口），全部不可见、1×1 | 16 个，scanout 0 那个 `IsWindowVisible=True`、`GetWindowRect=720×1080 @ (0,0)`、`DWMWA_CLOAKED=0` |
+| crosvm 日志 | 只有 `Creating surface 2 to associate with scanout 0` | 多一行 `Showing window for scanout 0: client 720x1080, window rect Rect(720x1080 at (0, 0))` |
+| `PrintWindow` | 没有可打印窗口 | 720×1080，全黑（平均亮度 0） |
+
+窗口尺寸由客机 modeset 决定（720×1080，CLI 的 720×1280 被 clamp 到 1080），窗口固定在
+(0,0)、没有居中，也没有处理后续分辨率变化。**窗口里仍是黑的**：2D present 没实现，
+`SurfaceWin` 没有 `framebuffer()`（`gpu_display_win/mod.rs:411-417`），
+`VirtioGpuScanout::flush` 每帧在 `virtio_gpu.rs:435-437` 拿不到帧缓冲，日志持续
+`ResourceFlush: ErrUnspec`；窗口只有黑色背景刷（`window_procedure_thread.rs:169`）。
+下一步是 WndProc 线程 `CreateDIBSection`，把 bits 交给 worker 侧的 `SurfaceWin`，补
+`framebuffer()` 与 GDI 呈现；输入通路要等窗口有画面后再验证。
 
 ### 退出统计
 
