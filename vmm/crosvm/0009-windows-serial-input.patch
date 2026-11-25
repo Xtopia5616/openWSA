@@ -1,0 +1,368 @@
+diff --git a/arch/src/serial/sys/windows.rs b/arch/src/serial/sys/windows.rs
+index c9ceff71c..a45c98f82 100644
+--- a/arch/src/serial/sys/windows.rs
++++ b/arch/src/serial/sys/windows.rs
+@@ -4,15 +4,11 @@
+ 
+ #![allow(dead_code)]
+ 
+-use std::io::Read;
+ use std::sync::Arc;
+-use std::thread;
+-use std::time::Duration;
+ 
+ use base::RawDescriptor;
+ use base::Result;
+ use devices::serial_device::SerialParameters;
+-use devices::serial_device::SerialType;
+ use devices::BusDevice;
+ use devices::Serial;
+ use jail::FakeMinijailStub as Minijail;
+@@ -46,7 +42,7 @@ impl SerialInput {
+ 
+ pub fn add_serial_device(
+     com: Serial,
+-    serial_params: &SerialParameters,
++    _serial_params: &SerialParameters,
+     serial_jail: Option<Minijail>,
+     _preserved_descriptors: Vec<RawDescriptor>,
+ ) -> std::result::Result<Arc<Mutex<dyn BusDevice>>, DeviceRegistrationError> {
+@@ -54,36 +50,12 @@ pub fn add_serial_device(
+ 
+     let com = Arc::new(Mutex::new(com));
+ 
+-    if !serial_params.stdin {
+-        if let SerialType::SystemSerialType = serial_params.type_ {
+-            let mut in_pipe_result = com
+-                .lock()
+-                .system_params
+-                .in_stream
+-                .as_ref()
+-                .unwrap()
+-                .try_clone();
+-            let com = com.clone();
+-            thread::spawn(move || {
+-                let serial_input = SerialInput::new_local(com);
+-                let in_pipe = in_pipe_result.as_mut().unwrap();
+-
+-                let mut buffer: [u8; 255] = [0; 255];
+-                loop {
+-                    // Safe because we are reading bytes.
+-                    let bytes = in_pipe.read(&mut buffer).unwrap_or(0);
+-                    if bytes > 0 {
+-                        serial_input.queue_input_bytes(&buffer[0..bytes]).unwrap();
+-                    }
+-                    // We can't issue blocking reads here and overlapped I/O is
+-                    // incompatible with the call site where writes to this pipe are being
+-                    // made, so instead we issue a small wait to prevent us from hogging
+-                    // the CPU. This 20ms delay while typing doesn't seem to be noticeable.
+-                    thread::sleep(Duration::from_millis(20));
+-                }
+-            });
+-        }
+-    }
++    // Host-to-guest input is owned by the device now: `Serial::new_with_pipe` in
++    // `devices/src/serial/sys/windows.rs` installs a blocking overlapped reader and hands bytes to
++    // the UART. The old 20 ms polling reader that used to run here read the same pipe with a
++    // synchronous `ReadFile` on an overlapped handle and competed with the device reader, so a
++    // line could be split between two queues (and its tails were lost). Do not add a second
++    // reader.
+ 
+     Ok(com)
+ }
+diff --git a/devices/src/serial/sys/windows.rs b/devices/src/serial/sys/windows.rs
+index 7799f31fd..89c29c4d5 100644
+--- a/devices/src/serial/sys/windows.rs
++++ b/devices/src/serial/sys/windows.rs
+@@ -2,8 +2,12 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++use std::collections::VecDeque;
+ use std::io;
+ use std::io::Write;
++use std::sync::atomic::AtomicBool;
++use std::sync::atomic::Ordering;
++use std::sync::Arc;
+ use std::thread;
+ use std::thread::JoinHandle;
+ use std::time::Duration;
+@@ -12,13 +16,16 @@ use base::error;
+ use base::named_pipes::PipeConnection;
+ use base::AsRawDescriptor;
+ use base::Event;
++use base::EventExt;
+ use base::EventToken;
+ use base::FileSync;
+ use base::RawDescriptor;
++use base::ReadNotifier;
+ use base::Result;
+ use base::TimerTrait;
+ use base::WaitContext;
+ use hypervisor::ProtectionType;
++use sync::Mutex;
+ use winapi::um::ioapiset::CancelIoEx;
+ 
+ use crate::bus::BusDevice;
+@@ -39,6 +46,181 @@ pub struct SystemSerialParams {
+     pub kill_evt: Option<Event>,
+ }
+ 
++/// Serial input backed by a named pipe.
++///
++/// A reader thread blocks on the pipe and appends bytes to a queue; the generic serial input
++/// thread (`Serial::spawn_input_thread`) is told through an event and hands the bytes to the UART
++/// one at a time. The UART only re-triggers its receive interrupt when another byte is queued, so
++/// delivering a whole line at once used to leave the tail of the line unread; one byte per queue
++/// keeps the driver responsive.
++///
++/// This is the only reader of the pipe: the 20 ms polling reader in
++/// `arch/src/serial/sys/windows.rs` was removed in the same patch. Keeping both would split the
++/// bytes of one line between two queues, which is what made the console shell lose commands.
++pub struct PipeSerialInput {
++    buffer: Arc<Mutex<VecDeque<u8>>>,
++    in_avail_evt: Event,
++    closed: Arc<AtomicBool>,
++}
++
++impl PipeSerialInput {
++    pub fn new(pipe: PipeConnection) -> Result<PipeSerialInput> {
++        let buffer: Arc<Mutex<VecDeque<u8>>> = Default::default();
++        let in_avail_evt = Event::new()?;
++        let closed = Arc::new(AtomicBool::new(false));
++        let thread_buffer = buffer.clone();
++        let thread_closed = closed.clone();
++        let thread_evt = in_avail_evt.try_clone()?;
++        // Detached on purpose: the read blocks until the client sends something or closes the
++        // pipe, and the device only goes away with the process.
++        if let Err(e) = thread::Builder::new()
++            .name("serial_input".to_string())
++            .spawn(move || read_pipe_input(pipe, thread_buffer, thread_evt, thread_closed))
++        {
++            error!("serial input: failed to spawn the reader thread: {}", e);
++        }
++        Ok(PipeSerialInput {
++            buffer,
++            in_avail_evt,
++            closed,
++        })
++    }
++}
++
++impl io::Read for PipeSerialInput {
++    /// Blocks until at least one byte is queued, or returns `Ok(0)` once the pipe closed.
++    ///
++    /// The generic input thread treats `Ok(0)` as end-of-stream and is never restarted, so an
++    /// empty queue must not be reported as EOF. The event is reset while the queue lock is held;
++    /// the reader appends and signals under the same lock, so a byte queued between the empty
++    /// check and the wait is never lost.
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        if buf.is_empty() {
++            return Ok(0);
++        }
++        loop {
++            {
++                let mut queued = self.buffer.lock();
++                if !queued.is_empty() {
++                    let len = std::cmp::min(buf.len(), queued.len());
++                    for (dst, src) in buf.iter_mut().zip(queued.drain(..len)) {
++                        *dst = src;
++                    }
++                    if queued.is_empty() {
++                        let _ = self.in_avail_evt.reset();
++                    }
++                    return Ok(len);
++                }
++                if self.closed.load(Ordering::SeqCst) {
++                    return Ok(0);
++                }
++                let _ = self.in_avail_evt.reset();
++            }
++            if let Err(e) = self.in_avail_evt.wait() {
++                return Err(io::Error::other(format!("serial input: wait failed: {e}")));
++            }
++        }
++    }
++}
++
++impl ReadNotifier for PipeSerialInput {
++    fn get_read_notifier(&self) -> &dyn AsRawDescriptor {
++        &self.in_avail_evt
++    }
++}
++
++impl SerialInput for PipeSerialInput {}
++
++/// Reads the host side of a serial named pipe until the pipe closes.
++///
++/// The read is issued directly with `ReadFile`/`GetOverlappedResult` instead of
++/// `read_overlapped_blocking`: that helper reuses one manual-reset event and in practice later
++/// reads hung after the first chunk. Here every read gets a fresh auto-reset event, a short read
++/// is normal, and `GetOverlappedResult` waits for the operation because the event wait has
++/// already happened.
++fn read_pipe_input(
++    pipe: PipeConnection,
++    buffer: Arc<Mutex<VecDeque<u8>>>,
++    in_avail_evt: Event,
++    closed: Arc<AtomicBool>,
++) {
++    let handle = pipe.as_raw_descriptor();
++    let mut buf = vec![0u8; 1024];
++    loop {
++        let read_evt = match Event::new_auto_reset() {
++            Ok(event) => event,
++            Err(e) => {
++                error!("serial input: failed to create a read event: {}", e);
++                break;
++            }
++        };
++        // SAFETY: OVERLAPPED is a plain C struct; zero is the documented initial value.
++        let mut overlapped: winapi::um::minwinbase::OVERLAPPED = unsafe { std::mem::zeroed() };
++        overlapped.hEvent = read_evt.as_raw_descriptor();
++        // SAFETY: the handle belongs to `pipe`, `buf` outlives the operation, and hEvent is a
++        // valid event.
++        let started = unsafe {
++            winapi::um::fileapi::ReadFile(
++                handle,
++                buf.as_mut_ptr() as *mut _,
++                buf.len() as u32,
++                std::ptr::null_mut(),
++                &mut overlapped,
++            )
++        };
++        if started == 0 {
++            let err = unsafe { winapi::um::errhandlingapi::GetLastError() };
++            // No client yet: the pipe is still listening. Retry instead of giving up, otherwise a
++            // host tool that connects a moment later never gets its input read.
++            if err == winapi::shared::winerror::ERROR_PIPE_LISTENING {
++                thread::sleep(Duration::from_millis(20));
++                continue;
++            }
++            if err == winapi::shared::winerror::ERROR_BROKEN_PIPE {
++                break;
++            }
++            if err != winapi::shared::winerror::ERROR_IO_PENDING {
++                error!(
++                    "serial input: ReadFile failed: {}",
++                    io::Error::from_raw_os_error(err as i32)
++                );
++                break;
++            }
++        }
++        let mut transferred: u32 = 0;
++        // SAFETY: `overlapped` is the structure passed to ReadFile above.
++        let completed = unsafe {
++            winapi::um::ioapiset::GetOverlappedResult(handle, &mut overlapped, &mut transferred, 1)
++        };
++        if completed == 0 {
++            let err = unsafe { winapi::um::errhandlingapi::GetLastError() };
++            if err == winapi::shared::winerror::ERROR_BROKEN_PIPE
++                || err == winapi::shared::winerror::ERROR_OPERATION_ABORTED
++            {
++                break;
++            }
++            error!(
++                "serial input: GetOverlappedResult failed: {}",
++                io::Error::from_raw_os_error(err as i32)
++            );
++            break;
++        }
++        if transferred == 0 {
++            // The client closed its end.
++            break;
++        }
++        // Signal while holding the lock so the input thread cannot see "event signaled, empty".
++        let mut queued = buffer.lock();
++        queued.extend(buf[..transferred as usize].iter().copied());
++        if let Err(e) = in_avail_evt.signal() {
++            error!("serial input: failed to signal the input event: {}", e);
++            break;
++        }
++    }
++    closed.store(true, Ordering::SeqCst);
++    let _ = in_avail_evt.signal();
++}
++
+ impl Serial {
+     // Spawn the worker thread if it hasn't been spawned yet.
+     pub(in crate::serial) fn handle_sync_thread(&mut self) {
+@@ -119,6 +301,22 @@ impl SerialDevice for Serial {
+         _options: SerialOptions,
+         _keep_rds: Vec<RawDescriptor>,
+     ) -> Serial {
++        // The same pipe is read and written: the host tool on the other end types into the guest
++        // and reads the guest's console output. The reader thread owns the read side so bytes
++        // reach the UART even while the guest is busy printing kernel logs.
++        let input: Option<Box<dyn SerialInput>> = match pipe_in.try_clone() {
++            Ok(input_pipe) => match PipeSerialInput::new(input_pipe) {
++                Ok(input) => Some(Box::new(input)),
++                Err(e) => {
++                    error!("failed to set up serial input: {}", e);
++                    None
++                }
++            },
++            Err(e) => {
++                error!("failed to clone serial pipe for input: {}", e);
++                None
++            }
++        };
+         let system_params = SystemSerialParams {
+             in_stream: Some(Box::new(pipe_in)),
+             sync: None,
+@@ -128,7 +326,7 @@ impl SerialDevice for Serial {
+         let out_timestamp = false;
+         Serial::new_common(
+             interrupt_evt,
+-            None,
++            input,
+             Some(Box::new(pipe_out)),
+             out_timestamp,
+             system_params,
+@@ -232,6 +430,8 @@ mod tests {
+     #[cfg(windows)]
+     #[test]
+     fn named_pipe() {
++        use std::io::Read;
++
+         use base::named_pipes;
+         use base::named_pipes::BlockingMode;
+         use base::named_pipes::FramingMode;
+@@ -241,10 +441,10 @@ mod tests {
+         let pipe_in = named_pipes::create_server_pipe(
+             &path_str,
+             &FramingMode::Byte,
+-            &BlockingMode::NoWait,
++            &BlockingMode::Wait,
+             0, // default timeout
+             named_pipes::DEFAULT_BUFFER_SIZE,
+-            false,
++            true, // overlapped: the input reader issues overlapped reads
+         )
+         .unwrap();
+ 
+@@ -280,21 +480,13 @@ mod tests {
+             assert_eq!(client_pipe.read(&mut read_buf).unwrap(), 2);
+             assert_eq!(read_buf, [b'T', b'D']);
+ 
+-            // Check that pipe_in is the other end of client_pipe. It's not actually wired up to
+-            // SerialInput in this file so we can't test the data flow
++            // Host-to-guest input: the pipe reader owned by the device queues the bytes and the
++            // input stream blocks until they are available.
+             client_pipe
+                 .write(&[1, 2])
+                 .expect("Failed to write to client pipe");
+-            assert_eq!(
+-                device
+-                    .system_params
+-                    .in_stream
+-                    .as_mut()
+-                    .unwrap()
+-                    .read(&mut read_buf)
+-                    .unwrap(),
+-                2
+-            );
++            let mut input = device.input.take().expect("serial input");
++            assert_eq!(input.read(&mut read_buf).unwrap(), 2);
+             assert_eq!(read_buf, [1, 2]);
+         }
+     }

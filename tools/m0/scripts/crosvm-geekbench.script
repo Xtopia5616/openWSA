@@ -10,15 +10,26 @@
 # 有输出），客机网络不需要联网——Geekbench 的 CPU 部分离线。
 # 坐标按 720×1080 实测；换镜像或分辨率要对锁屏上滑与 RUN 按钮的位置重拍。
 # 点 RUN 之后约 150 s 出结果页，wait 200 留余量。
+#
+# 解锁不能省等待：`input keyevent 224` 之后屏幕要几秒才亮，亮完之前滑动会被丢掉，
+# `am start` 就起在锁屏后面，最后截到的是锁屏（2026-11-25 20:09 的一次运行如此）。
+# 先 `svc power stayon true` 防止跑分中途灭屏，再用 `dumpsys window` 确认焦点到桌面。
 expect sys.boot_completed=1 --timeout 300
-wait 5
+wait 20
 waitinput 180
 netshell
+wait 10
+run svc power stayon true
+wait 2
 run input keyevent 224
-run wm dismiss-keyguard
-run input keyevent 82
-run input swipe 360 1000 360 200 300
 wait 3
+run wm dismiss-keyguard
+wait 3
+run input keyevent 82
+wait 2
+run input swipe 360 1000 360 200 300
+wait 4
+run dumpsys window | grep -m1 mCurrentFocus
 capture .m0/shots/gb-unlock.png screencap -p
 run am start -W -n com.primatelabs.geekbench5/com.primatelabs.geekbench.HomeActivity
 wait 5
@@ -26,3 +37,4 @@ capture .m0/shots/gb-home.png screencap -p
 run input tap 520 857
 wait 200
 capture .m0/shots/gb-result.png screencap -p
+run dumpsys window | grep -m1 mCurrentFocus

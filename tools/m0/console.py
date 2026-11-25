@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 r"""驱动 crosvm 客机里的 Android console shell，并把它升级成一条可靠的 TCP 通道。
 
-控制台在 ttyS0（`hardware=serial,num=1,type=namedpipe`，宿主到客机的输入要
-`vmm/crosvm/0004-windows-serial-input.patch`）。8250 的输入侧没有流控，内核日志
-又和命令回显混在一起，连续发命令时会丢字节、截断命令，所以 ttyS0 只用来做一件事：
+控制台在 ttyS0（`hardware=serial,num=1,type=namedpipe`）。宿主到客机的输入走
+`vmm/crosvm/0009-windows-serial-input.patch` 在设备侧装的一条阻塞重叠读线程
+（`devices/src/serial/sys/windows.rs`），`arch` 里原来那条 20 ms 轮询读者已删；
+`--serial` 不能带 `stdin=true`，否则这条读者不会启动。8250 的输入侧没有流控，
+内核日志又和命令回显混在一起，连续发命令时会丢字节、截断命令，所以 ttyS0 只用来
+做一件事：
 在客机里拉起一个反连宿主的 shell（toybox `nc HOST PORT sh`）。客机经 slirp 出网，
 宿主上的监听地址是本机的局域网地址（crosvm 默认不编进
 `guest-to-host-net-loopback`，10.0.2.2 到不了宿主的 127.0.0.1）。

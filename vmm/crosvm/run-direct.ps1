@@ -16,12 +16,12 @@
     virtio 1 上的 uboot_env。这里改为直连内核 + composite disk，用的仍是同一
     构建的镜像。
 
-    控制台放在 virtio-console（/dev/hvc0）上，不用 ttyS0：
-    crosvm 在 Windows 上的 8250 串口（hardware=serial,type=namedpipe）只实现
-    输出，宿主写进去的字节到不了客机；virtio-console 有完整的命名管道输入
-    线程，能用 tools/m0/console.py 驱动。Android 的 console shell 绑在
-    androidboot.console 指定的设备上，所以要用 tools/m0/initrd-bootconfig.py
-    把 initrd 里 bootconfig 段的 androidboot.console 从 ttyS0 改成 hvc0。
+    控制台默认放在 ttyS0（8250，type=namedpipe）上：Android 的 console shell 绑在
+    androidboot.console 指定的设备上，镜像里是 ttyS0。8250 的宿主到客机输入由
+    devices/src/serial/sys/windows.rs 里的阻塞重叠读线程提供
+    （0009-windows-serial-input.patch）；arch 层原来那条 20 ms 轮询读者已删。
+    virtio-console（hvc0）也试过，但 init 以 shell 用户打开 /dev/hvc0 会被客机的
+    SELinux/DAC 拒绝，改权限要动镜像。
 
 .PARAMETER Kernel
     prepared 目录里的 kernel（从 boot.img 解出）。
@@ -45,7 +45,7 @@
     交给 tools/m0/console.py 的指令文件；给了就在控制台上驱动 console shell。
 
 .PARAMETER ConsolePort
-    控制台放 ttyS0（8250，需要 0004 补丁）还是 hvc0（virtio-console）。默认 ttyS0，
+    控制台放 ttyS0（8250）还是 hvc0（virtio-console）。默认 ttyS0，
     因为 hvc0 上的 console 服务会被客机的 SELinux/DAC 拒绝。
 
 .PARAMETER ConsoleWatch
@@ -154,12 +154,12 @@ foreach ($device in $InputDevice) { $arguments += @('--input', $device) }
 $arguments += @($Kernel, '-i', $Initrd, '-p', $params, '--block', "path=$Disk")
 foreach ($disk in $ExtraBlock) { $arguments += @('--block', "path=$disk") }
 
-# 控制台：ttyS0（8250）或 /dev/hvc0（virtio-console）。两者在 Windows 上都走命名管道，
-# 需要平台补丁 0004-windows-serial-input.patch 提供宿主到客机的输入路径。
-# `stdin=true` 只是把上游 arch 里那条"轮询 in_stream"的读者线程关掉：它和 0004 的
-# 叠加读者线程会在同一个管道实例上抢字节，一条命令被拆进两个队列（见 README 串口一节）。
+# 控制台：ttyS0（8250）或 /dev/hvc0（virtio-console）。两者在 Windows 上都走命名管道。
+# 8250 的宿主到客机输入由 `0009-windows-serial-input.patch` 在设备侧装的一条阻塞重叠读
+# 线程提供（`devices/src/serial/sys/windows.rs`），`arch` 里原来那条 20 ms 轮询读者已删。
+# 不要加 `stdin=true`：它会把这条唯一的读者关掉，输入就没人读了（见 README 串口一节）。
 if ($ConsolePort -eq 'ttyS0') {
-    $arguments += @('--serial', "hardware=serial,num=1,type=namedpipe,path=$consolePipe,stdin=true")
+    $arguments += @('--serial', "hardware=serial,num=1,type=namedpipe,path=$consolePipe")
 } else {
     $arguments += @('--serial', 'hardware=serial,num=1,type=sink')
 }

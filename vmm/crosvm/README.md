@@ -26,9 +26,9 @@ OpenWSA 的 crosvm Windows 分支说明。源码在独立仓库，许可证 BSD-
 |---|---|
 | `0001-qcow-backing-format.patch` | Cuttlefish 的 qcow2 overlay 没有 backing format 扩展；缺省时自动探测 backing 类型，而不是拒绝镜像 |
 | `0003-input-error-loop.patch` | virtio-input 的事件源在管道断开后一直可读、读取一直失败，worker 空转并把错误刷进日志（5 分钟 1.8 GB，吃掉一个核）；出错时把事件源从 wait context 移除 |
-| `0004-windows-serial-input.patch` | Windows 的 8250 串口只实现了输出，宿主写进命名管道的字节到不了客机；补丁加读取线程，把字节送进客机 UART，ttyS0 上的 console shell 因此可以接收命令。补丁的读者与上游 `arch` 里那条轮询读者会抢同一个管道的字节，要用 `stdin=true` 关掉后者，见“串口控制台” |
 | `0005-windows-exit-stats-deadlock.patch` | `BusStatistics::merged` 在同一个结构体字面量里对同一个 mutex 加锁两次，`--exit-stats` 打印到 `Statistics Collected:` 就死锁，crosvm 退不出去；改成一次加锁取齐字段 |
 | `0006-windows-net-queue-start.patch` | Windows 的 vhost-user net 后端把 `workers.get(idx).is_some()` 当成"已有队列处理者"来判断，而 `workers` 是定长数组、该表达式恒为真；于是每个队列第一次启动都会去停一个不存在的 worker，net 设备进程退出、broker 把整个 VM 带走。改成检查元素本身（Linux 实现本来就是这样） |
+| `0009-windows-serial-input.patch` | Windows 的 8250 串口宿主到客机输入：`arch/src/serial/sys/windows.rs` 原来用一条 20 ms 轮询的同步 `ReadFile` 读重叠管道，实测整行会丢；它与设备侧的读者抢同一个管道实例，一行命令会被拆进两条队列。补丁删掉那条轮询读者，改由 `devices/src/serial/sys/windows.rs` 里的阻塞重叠读线程独占读取，按字节送进 UART。`--serial` 不再需要 `stdin=true`（该参数会关掉 `arch` 的读者，现在会关掉唯一读者） |
 
 | `0007-windows-gpu-display-show-window.patch` | windowed 窗口以 `size2(1, 1)` 且不带 `WS_VISIBLE` 创建，负责调整尺寸与显示的 `WindowManager` 在开源树里是 `NoopWindowManager`（`show()` 没有调用者）。补丁在 WndProc 线程的 `Surface::new` 里按 `DisplayProperties` 算客户区，`get_adjusted_window_rect` 之后 `set_pos(..., SWP_NOACTIVATE \| SWP_NOZORDER \| SWP_SHOWWINDOW)`，scanout 0 的窗口因此可见 |
 | `0008-windows-gpu-display-dib-present.patch` | Windows 的 `SurfaceWin` 没有实现 `framebuffer()`，2D 帧缓冲到不了宿主窗口（每帧 `ResourceFlush: ErrUnspec`）。补丁在 WndProc 线程建 `CreateDIBSection`，`HostDisplayWrapper` 加 `Cpu` 变体，worker 侧 `framebuffer()` 直接返回 DIB 内存、`flip()` 投递消息由 WndProc 线程 `StretchDIBits` 呈现；`virtio_gpu.rs` 不改，2D copy 路径自动生效 |
@@ -68,7 +68,7 @@ Cuttlefish 的 U-Boot 在 WHP 上没打通，M0 改用同一份镜像的 `kernel
 | `/dev/hvc18` | sensors control | 命名管道 + [`tools/m0/sensors-host.py`](../../tools/m0/sensors-host.py) |
 | `/dev/hvc19` | sensors data | 命名管道 + 同一个宿主进程 |
 | 其余 | keymaster、NFC、MCU 等 | sink（保持编号不变） |
-| ttyS0（8250，不是 hvc） | Android console shell（bootconfig 的 `androidboot.console=ttyS0`） | 命名管道 + [`tools/m0/console.py`](../../tools/m0/console.py)，需要 `0004` 与 `stdin=true` |
+| ttyS0（8250，不是 hvc） | Android console shell（bootconfig 的 `androidboot.console=ttyS0`） | 命名管道 + [`tools/m0/console.py`](../../tools/m0/console.py)，输入由 `0009` 的阻塞读者提供，不需要 `stdin=true` |
 
 `/dev/hvc18` 与 `/dev/hvc19` 是 sensors HAL 的 control 与 data 通道：客机在
 control 上发 `list-sensors`，宿主回 sensors mask；data 上宿主每秒推送读数。
@@ -122,25 +122,22 @@ LinkProperties。带 net 的启动比不带慢（实测 53–96 s 对 34–76 s�
 ### 串口控制台
 
 `androidboot.console=ttyS0`、`androidboot.serialconsole=1` 时 Android 的 console
-shell 跑在 ttyS0 上。crosvm 在 Windows 上的 8250 串口原本**只实现输出**
-（`create_system_type_serial_device` 忽略 input，`Serial::read` 从不读
-`in_stream`），所以 `--serial hardware=serial,num=1,type=namedpipe` 以前只能看，
-不能打字。
+shell 跑在 ttyS0 上。Windows 的 8250 宿主到客机输入由设备侧的一条读者线程提供
+（`0009-windows-serial-input.patch`）：它用带事件的重叠 `ReadFile` 阻塞读命名管道，
+把字节排进队列，通用串口输入线程再逐字节送进 UART。`tools/m0/console.py` 连上同一个
+管道就能发命令，`--serial` 不需要 `stdin=true`。
 
-`0004-windows-serial-input.patch` 补上了读取线程：命名管道里来自宿主的字节被送进
-客机 UART，`tools/m0/console.py` 连上同一个管道就能发命令。
+早期版本（`0004`）也加了读者，但 `arch/src/serial/sys/windows.rs` 里还有一条 20 ms
+轮询的同步 `ReadFile` 读者，两条读者抢同一个管道实例：Windows 把到达的字节交给任一
+挂起的读，一行命令会被拆进两条下游队列；`stdin=true` 只是把 `arch` 那条关掉，属于
+绕法。`0009` 删掉 `arch` 的轮询读者，只留设备侧的阻塞读者，并把 `SerialInput::read`
+改成阻塞、只在管道关闭时返回 `Ok(0)`（通用输入线程把 `Ok(0)` 当流结束，且不会重启）。
+实测（`.m0/logs/ser4`，不带 `stdin=true`）：开机后按 1 s 间隔连发 6 行命令全部执行，
+随后两条带标记的 `run` 都返回 `ok`。
 
-实测"第一行能进、之后整行丢"的根因是**同一个命名管道上挂了两个读者**：上游
-`arch/src/serial/sys/windows.rs` 在 `!serial_params.stdin` 时会再起一条线程，每 20 ms
-轮询同一个 `in_stream` 并 `queue_input_bytes`；`0004` 的读者用重叠读拿同一个克隆句柄。
-Windows 把到达的字节交给任一挂起的读，一行命令会被拆进两条下游队列，补丁那条还要经过
-`VecDeque → Event → mpsc`，只在 VCPU 读寄存器时才落地。给 ttyS0 的 `--serial` 加
-`stdin=true` 可以关掉上游那条读者，此时连发多行都能执行（`run-direct.ps1` 已经这么做）。
-
-根修二选一：撤掉 `0004`、只留上游读者（字节直接进 UART `in_buffer`，语义最简单）；或者
-把补丁的 `read` 改成阻塞、只在 `closed` 时返回 `Ok(0)`（通用输入线程把 `Ok(0)` 当流结束
-直接退出，退出后不会再启动），并给断连加重听与日志。补丁的读者还要注意
-`GetOverlappedResult` 用 `bWait=FALSE`：事件已经被 `WaitContext` 消费，再等一次可能挂住。
+`0009` 的读者每次读新建一个 auto-reset 事件、短读按实际字节数处理；
+`GetOverlappedResult` 用 `bWait=TRUE`（事件由读者自己等待，不存在被 `WaitContext`
+先消费的问题）；`ERROR_PIPE_LISTENING` 等 20 ms 重试，客机断开时置 `closed` 并退出。
 
 命名管道 `nMaxInstances=1`，crosvm 不调用 `DisconnectNamedPipe`/`ConnectNamedPipe`：
 第一个客户端退出后重连拿到 `ERROR_PIPE_BUSY`，读线程也随之失效。宿主工具要一次连接、

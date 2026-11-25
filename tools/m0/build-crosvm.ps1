@@ -7,9 +7,8 @@
     M0 需要 crosvm 的 Windows 构建，并打开三个在本仓库记录过的配置：
     - composite-disk：Cuttlefish 的磁盘是 composite disk 描述符；
     - stats：crosvm 统计 VMM 出口；
-    - 两个本地补丁：qcow2 backing format 缺省时自动探测，以及暂时关闭
-      Windows 的 slirp/vhost-user net 后端（Android 重新加载 virtio_net 时
-      会让它崩溃）。
+    - vmm/crosvm/ 下的本地补丁（qcow2 backing format、输入错误循环、8250 串口输入、
+      退出统计死锁、net 队列启动、窗口显示与 DIB 呈现），按文件名顺序应用。
 
     源码放在仓库外（默认 .m0/crosvm），许可证 BSD-3-Clause。构建产物不提交。
 
