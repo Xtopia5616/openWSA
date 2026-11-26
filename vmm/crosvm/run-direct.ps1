@@ -4,7 +4,7 @@
     用 crosvm 的 WHP 后端直接启动 Cuttlefish 的内核，并补齐镜像依赖的宿主通道。
 
 .DESCRIPTION
-    Cuttlefish 镜像（16968706，Android 17）默认由 run_cvd 在 Linux 上编排：
+    Cuttlefish Android 17 镜像默认由 run_cvd 在 Linux 上编排：
     它给 crosvm 传 20 个 virtio-console 端口，其中 /dev/hvc18 与 /dev/hvc19
     是 sensors HAL 的 control 与 data 通道，宿主侧由 sensors_simulator 提供。
     Windows 上没有 run_cvd，本脚本按同样的端口布局启动，并用
@@ -36,7 +36,7 @@
     composite disk 描述文件（crosvm create_composite 生成）。
 
 .PARAMETER LogDir
-    日志与串口输出目录。
+    每轮独立日志目录的父目录。
 
 .PARAMETER ExtraBlock
     额外挂载的块设备镜像，可重复。
@@ -58,20 +58,25 @@
     `crosvm stop` 让 VM 干净退出；配合 -ExitStats 打印 VM exit 统计。
 
 .PARAMETER ControlSocket
-    控制套接字（命名管道），例如 \\.\pipe\cf-ctl。
+    控制管道前缀，每轮附加唯一后缀（命名管道），例如 \\.\pipe\cf-ctl。
 
 .PARAMETER ShellPipe
     数据用的 virtio-console 命名管道（num=6，客机里是 /dev/hvc5）。ttyS0 的 8250
     在输出快的时候会丢字节，不适合当脚本通道；这条给客机里再开一个 shell 用，
-    `tools/m0/guest-shell.py` 是配套的客户端。要看客机画面时用它跑
-    `screencap -p | base64`，不必再挂磁盘。
+    在 `console.py` 的脚本中用 `pipeshell` 连接本轮的管道。
+    要取客机画面，用 `capture <文件> screencap -p`。
 
 .PARAMETER InputDevice
-    额外的 `--input` 参数，例如 `single-touch,path=\\.\pipe\cf-touch,width=720,height=1080`。
-    crosvm 在 Windows 上没有默认输入设备，客机的触摸注入要靠它。
+    额外的 `--input` 参数。
+
+.PARAMETER WindowTouch
+    添加一条本轮独立的多点触控设备，将 Windows 窗口鼠标映射到客机显示。
 
 .PARAMETER Seconds
-    观察 sys.boot_completed=1 的时限；0 表示一直运行。
+    观察 sys.boot_completed=1 的时限。0 跳过启动观察，可配合 -KeepRunning。
+
+.PARAMETER CalibratedTsc
+    把宿主校准过的 TSC 频率通过 CPUID leaf 0x15 提供给客机，用于计时对照。
 
 .EXAMPLE
     python tools/m0/initrd-bootconfig.py --in .m0/prepared/initrd.img `
@@ -93,15 +98,23 @@ param(
     [string[]]$ExtraBlock = @(),
     [int]$Cpus = 2,
     [int]$MemoryMiB = 4096,
-    [int]$Seconds = 600,
+    [ValidateRange(0,86400)][int]$Seconds = 600,
     [ValidateSet('ttyS0', 'hvc0')][string]$ConsolePort = 'ttyS0',
     [string]$ConsoleScript,
     [string]$ConsoleWatch,
-    [int]$StopAfterIdleSeconds = 0,
+    [ValidateRange(0,86400)][int]$StopAfterIdleSeconds = 0,
+    [ValidateRange(0,86400)][int]$SampleSeconds = 0,
+    [ValidateRange(1,86400)][int]$ConsoleTimeoutSeconds = 1800,
+    [ValidateRange(1,86400)][int]$StopTimeoutSeconds = 120,
+    [switch]$BootProbe,
+    [switch]$QuietSerial,
+    [switch]$StopAtBoot,
+    [switch]$CalibratedTsc,
     [string]$ControlSocket,
     [string]$LogcatPipe,
     [string]$ShellPipe,
     [string[]]$InputDevice = @(),
+    [switch]$WindowTouch,
     [ValidateSet('TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR')][string]$LogLevel = 'INFO',
     [switch]$KeepRunning,
     [switch]$ExitStats
@@ -111,26 +124,40 @@ $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 if (-not $SensorsHost) { $SensorsHost = Join-Path $repo 'tools/m0/sensors-host.py' }
 $consoleTool = Join-Path $repo 'tools/m0/console.py'
-New-Item -ItemType Directory -Force $LogDir | Out-Null
-$logDirFull = (Resolve-Path $LogDir).Path
-
-$sensorsControl = '\\.\pipe\cf-sensors-control'
-$sensorsData = '\\.\pipe\cf-sensors-data'
-$consolePipe = '\\.\pipe\cf-console'
+. (Join-Path $repo 'tools/m0/measurement.ps1')
+if ($KeepRunning -and ($StopAtBoot -or $StopAfterIdleSeconds -gt 0 -or $SampleSeconds -gt 0)) {
+    throw '-KeepRunning 不能与自动停止或空闲采样一起使用'
+}
+if ($StopAtBoot -and ($ConsoleScript -or $ConsoleWatch -or $StopAfterIdleSeconds -gt 0 -or $SampleSeconds -gt 0)) {
+    throw '-StopAtBoot 仅用于启动阶段采集'
+}
+if ($SampleSeconds -gt 0 -and ($ConsoleScript -or $ConsoleWatch)) {
+    throw '稳定空闲采样需要没有控制台脚本或交互指令的一轮'
+}
+if ($QuietSerial) {
+    if ($ConsolePort -ne 'ttyS0') { throw '-QuietSerial 需要 ttyS0' }
+    $BootProbe = $true
+}
+if (($StopAtBoot -or $BootProbe -or $SampleSeconds -gt 0 -or $StopAfterIdleSeconds -gt 0) -and $Seconds -eq 0) {
+    throw '启动探测、采样和自动停止需要有限的启动时限'
+}
+if ($ConsoleWatch) { $ConsoleWatch = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ConsoleWatch) }
+if ($ConsoleScript) { $ConsoleScript = (Resolve-Path -LiteralPath $ConsoleScript).Path }
+$crosvmCommand = $Crosvm
+$Crosvm = (Get-Command $Crosvm -CommandType Application | Select-Object -First 1).Source
+if (-not $Crosvm) { throw "找不到 crosvm 可执行文件：$crosvmCommand" }
+$logDirFull = New-M0RunDirectory $LogDir
+$runId = [guid]::NewGuid().ToString('N')
+function Get-RunPipe([string]$Prefix) { "$Prefix-$runId" }
+$sensorsControl = Get-RunPipe '\\.\pipe\cf-sensors-control'
+$sensorsData = Get-RunPipe '\\.\pipe\cf-sensors-data'
+$consolePipe = Get-RunPipe '\\.\pipe\cf-console'
+$ControlSocket = Get-RunPipe ($ControlSocket ? $ControlSocket : '\\.\pipe\cf-ctl')
+if ($LogcatPipe) { $LogcatPipe = Get-RunPipe $LogcatPipe }
+if ($ShellPipe) { $ShellPipe = Get-RunPipe $ShellPipe }
 $logcatTool = Join-Path $repo 'tools/m0/logcat-host.py'
-
-Get-Process crosvm -ErrorAction SilentlyContinue | Stop-Process -Force
-Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='python3.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -match 'sensors-host\.py|console\.py|logcat-host\.py' } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-Start-Sleep -Seconds 1
-
-$hostStub = Start-Process -FilePath 'python' `
-    -ArgumentList @($SensorsHost, $sensorsControl, $sensorsData) `
-    -RedirectStandardOutput (Join-Path $logDirFull 'sensors-host.out.log') `
-    -RedirectStandardError (Join-Path $logDirFull 'sensors-host.err.log') `
-    -PassThru -WindowStyle Hidden
-Write-Host "sensors-host pid $($hostStub.Id)"
+Write-Host "日志目录 $logDirFull"
+Write-Host "控制管道 $ControlSocket"
 
 # bootconfig 里已经带齐了 androidboot.*，命令行只补 kernel 需要的部分；
 # x86 的 boot_params 命令行上限是 2047 字节，别在这里重复 androidboot.*。
@@ -138,6 +165,9 @@ $cmdline = (Get-Content $CmdlineFile -Raw).Trim()
 $params = (($cmdline -split '\s+') | Where-Object { $_ -and $_ -notmatch '^(console|earlycon)=' }) -join ' '
 if ($ConsolePort -eq 'hvc0') {
     $params = "$params console=hvc0"
+} elseif ($QuietSerial) {
+    $params = (($params -split '\s+') | Where-Object { $_ -notmatch '^(loglevel=|ignore_loglevel$|quiet$|debug$)' }) -join ' '
+    $params = "$params console=ttyS0 loglevel=4"
 } else {
     $params = "$params console=ttyS0 earlycon=uart8250,io,0x3f8"
 }
@@ -149,7 +179,12 @@ $arguments = @(
     '--gpu', 'backend=2d,displays=[[mode=windowed[720,1280],dpi=[280,280],refresh-rate=60]]'
 )
 if ($ExitStats) { $arguments += '--exit-stats' }
+if ($CalibratedTsc) { $arguments += '--force-calibrated-tsc-leaf' }
 if ($ControlSocket) { $arguments += @('-s', $ControlSocket) }
+if ($WindowTouch) {
+    $touchPipe = Get-RunPipe '\\.\pipe\cf-touch'
+    $arguments += @('--input', "multi-touch[path=$touchPipe,width=720,height=1080]")
+}
 foreach ($device in $InputDevice) { $arguments += @('--input', $device) }
 $arguments += @($Kernel, '-i', $Initrd, '-p', $params, '--block', "path=$Disk")
 foreach ($disk in $ExtraBlock) { $arguments += @('--block', "path=$disk") }
@@ -194,85 +229,123 @@ for ($i = 1; $i -le 20; $i++) {
     }
 }
 
-$started = Get-Date
-# -p 的参数里有空格，Start-Process 的数组参数会被直接拼成字符串，这里自己加引号。
-$argLine = ($arguments | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
-# 留一份实际参数，复现时不必猜。
-Set-Content -Path (Join-Path $logDirFull 'crosvm-args.txt') -Value $argLine -Encoding utf8
-$process = Start-Process -FilePath $Crosvm -ArgumentList $argLine `
-    -RedirectStandardOutput (Join-Path $logDirFull 'crosvm.out.log') `
-    -RedirectStandardError (Join-Path $logDirFull 'crosvm.err.log') `
-    -PassThru -NoNewWindow
-Write-Host "crosvm pid $($process.Id)"
-
-$logcatHost = $null
-if ($LogcatPipe) {
-    $logcatHost = Start-Process -FilePath 'python' `
-        -ArgumentList @($logcatTool, $LogcatPipe, '--out', (Join-Path $logDirFull 'logcat.log')) `
-        -RedirectStandardOutput (Join-Path $logDirFull 'logcat-host.out.log') `
-        -RedirectStandardError (Join-Path $logDirFull 'logcat-host.err.log') `
-        -PassThru -WindowStyle Hidden
-    Write-Host "logcat-host pid $($logcatHost.Id)"
-}
-
-$consoleDriver = $null
-if ($ConsoleScript) {
-    $consoleArgs = @($consoleTool, $consolePipe, (Resolve-Path $ConsoleScript).Path,
-        '--log', (Join-Path $logDirFull 'console-input.log'))
-    if ($ConsoleWatch) {
-        $consoleArgs += @('--watch', (Join-Path $repo $ConsoleWatch))
-    }
-    $consoleDriver = Start-Process -FilePath 'python' `
-        -ArgumentList $consoleArgs `
-        -RedirectStandardOutput (Join-Path $logDirFull 'console.out.log') `
-        -RedirectStandardError (Join-Path $logDirFull 'console.err.log') `
-        -PassThru -WindowStyle Hidden
-    Write-Host "console driver pid $($consoleDriver.Id)"
-}
-
+Set-Content -LiteralPath (Join-Path $logDirFull 'crosvm-args.txt') -Value (ConvertTo-M0ArgumentLine $arguments) -Encoding utf8
 $bootLog = Join-Path $logDirFull 'console-input.log'
-$deadline = (Get-Date).AddSeconds($Seconds)
-while ($Seconds -gt 0 -and (Get-Date) -lt $deadline) {
-    Start-Sleep -Seconds 3
-    if ((Test-Path $bootLog) -and
-        (Select-String -Path $bootLog -Pattern 'sys.boot_completed=1' -Quiet -ErrorAction SilentlyContinue)) {
-        Write-Host ("sys.boot_completed=1（进程启动后 {0:N1}s）" -f ((Get-Date) - $started).TotalSeconds)
-        break
+$consolePrefix = Join-Path $logDirFull 'console'
+$reader = New-M0LogReader $(if ($BootProbe) { "$consolePrefix.out.log" } else { $bootLog })
+$bootPattern = if ($BootProbe) { '^\[console\] guest sys\.boot_completed=1$' } else { $M0BootPattern }
+$scriptRequested = $ConsoleScript -or $ConsoleWatch
+$result = [ordered]@{
+    log_directory = $logDirFull
+    vmm_pid = $null
+    started_at = $null
+    console_pipe = $consolePipe
+    control_pipe = $ControlSocket
+    shell_pipe = $ShellPipe
+    logcat_pipe = $LogcatPipe
+    quiet_serial = [bool]$QuietSerial
+    calibrated_tsc = [bool]$CalibratedTsc
+    measurement = $null
+    console_exit_code = $null
+    console_timed_out = $false
+    stop_exit_code = $null
+    vmm_exited = $false
+    vmm_exit_code = $null
+    forced_cleanup = $false
+    stats_scope = if ($StopAtBoot) { 'through_boot_marker_and_shutdown' } else { 'whole_run' }
+    exit_stats = $null
+    valid = $false
+    error = $null
+}
+$process = $hostStub = $logcatHost = $consoleDriver = $stop = $null
+$leaveRunning = $false
+try {
+    $hostStub = Start-M0Process 'python' @($SensorsHost, $sensorsControl, $sensorsData) (Join-Path $logDirFull 'sensors-host') -Hidden
+    $result.started_at = [DateTimeOffset]::Now.ToString('o')
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $process = Start-M0Process $Crosvm $arguments (Join-Path $logDirFull 'crosvm')
+    $result.vmm_pid = $process.Id
+
+    if ($LogcatPipe) {
+        $logcatArgs = @($logcatTool, $LogcatPipe, '--out', (Join-Path $logDirFull 'logcat.log'))
+        $logcatHost = Start-M0Process 'python' $logcatArgs (Join-Path $logDirFull 'logcat-host') -Hidden
     }
-    if (-not (Get-Process -Id $process.Id -ErrorAction SilentlyContinue)) {
-        Write-Warning 'crosvm 已退出'
-        break
+
+    $consoleArgs = @('-X', 'utf8', '-u', $consoleTool, $consolePipe)
+    if ($ConsoleScript) { $consoleArgs += $ConsoleScript }
+    $consoleArgs += @('--log', $bootLog, '--artifacts', $logDirFull)
+    if ($ConsoleWatch) { $consoleArgs += @('--watch', $ConsoleWatch) }
+    if ($ShellPipe) { $consoleArgs += @('--shell-pipe', $ShellPipe) }
+    if ($BootProbe) { $consoleArgs += @('--boot-probe', "$Seconds") }
+    if (-not $scriptRequested) { $consoleArgs += '--monitor' }
+    $consoleDriver = Start-M0Process 'python' $consoleArgs $consolePrefix -Hidden
+
+    if ($Seconds -gt 0) {
+        $result.measurement = Watch-M0Run $process $clock $reader $bootPattern $Seconds $StopAfterIdleSeconds $SampleSeconds $consoleDriver
+        if ($result.measurement.status -ne 'ok') { throw "采集失败：$($result.measurement.status)" }
+        Write-Host ('客机启动标记 {0:N2}s' -f $result.measurement.boot_seconds)
     }
-}
-
-if ($StopAfterIdleSeconds -gt 0) {
-    if (-not $ControlSocket) { throw '-StopAfterIdleSeconds 需要 -ControlSocket' }
-    Write-Host "空闲 ${StopAfterIdleSeconds}s 后通过控制套接字停止 crosvm（$ControlSocket）"
-    Start-Sleep -Seconds $StopAfterIdleSeconds
-    $stopAt = Get-Date
-    & $Crosvm stop $ControlSocket 2>&1 | ForEach-Object { Write-Host $_ }
-    $exitDeadline = (Get-Date).AddSeconds(120)
-    while ((Get-Process -Id $process.Id -ErrorAction SilentlyContinue) -and (Get-Date) -lt $exitDeadline) {
-        Start-Sleep -Milliseconds 500
+    if ($scriptRequested) {
+        $consoleDeadline = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $consoleDriver.HasExited -and -not $process.HasExited -and
+               $consoleDeadline.Elapsed.TotalSeconds -lt $ConsoleTimeoutSeconds) {
+            Start-Sleep -Milliseconds 100
+        }
+        if ($consoleDriver.HasExited) {
+            $result.console_exit_code = $consoleDriver.ExitCode
+            if ($result.console_exit_code -ne 0) { throw "控制台退出码 $($result.console_exit_code)" }
+        } elseif ($process.HasExited) {
+            throw '控制台脚本完成前 VMM 已退出'
+        } else {
+            $result.console_timed_out = $true
+            throw '等待控制台脚本超时'
+        }
     }
-    Write-Host ("crosvm 已退出；从进程启动到停止 {0:N1}s" -f ((Get-Date) - $started).TotalSeconds)
-    if ($consoleDriver -and (Get-Process -Id $consoleDriver.Id -ErrorAction SilentlyContinue)) {
-        Get-Process -Id $consoleDriver.Id | Stop-Process -Force
+    if ($KeepRunning) {
+        if ($process.HasExited) { throw 'VMM 已提前退出' }
+        $leaveRunning = $true
+    } else {
+        if ($SampleSeconds -eq 0 -and $StopAfterIdleSeconds -gt 0) {
+            $stopAt = $result.measurement.boot_seconds + $StopAfterIdleSeconds
+            while (-not $process.HasExited -and $clock.Elapsed.TotalSeconds -lt $stopAt) {
+                Start-Sleep -Milliseconds 100
+            }
+        }
+        if ($process.HasExited) { throw 'VMM 在请求停止前已退出' }
+        $stopClock = [Diagnostics.Stopwatch]::StartNew()
+        $stop = Start-M0Process $Crosvm @('stop', $ControlSocket) (Join-Path $logDirFull 'stop')
+        if (-not $stop.WaitForExit(1000 * $StopTimeoutSeconds)) { throw 'crosvm stop 超时' }
+        $result.stop_exit_code = $stop.ExitCode
+        if ($stop.ExitCode -ne 0) { throw "crosvm stop 退出码 $($stop.ExitCode)" }
+        $remainingMs = [math]::Max(1000, 1000 * $StopTimeoutSeconds - $stopClock.ElapsedMilliseconds)
+        if (-not $process.WaitForExit([int]$remainingMs)) { throw 'VMM 未在停止时限内退出' }
+        if ($process.ExitCode -ne 0) { throw "VMM 退出码 $($process.ExitCode)" }
+        $result.exit_stats = Read-M0ExitStats (Join-Path $logDirFull 'main_stdout.log')
+        if ($ExitStats -and -not $result.exit_stats) { throw 'main_stdout.log 缺少 VM exit 统计表' }
+        Write-Host ('VMM 已退出，运行 {0:N2}s' -f $clock.Elapsed.TotalSeconds)
+        $result.valid = $Seconds -gt 0
     }
-    $consoleDriver = $null
+} catch {
+    $result.error = $_.Exception.Message
+} finally {
+    if ($scriptRequested -and $consoleDriver -and $consoleDriver.HasExited) {
+        $result.console_exit_code = $consoleDriver.ExitCode
+    }
+    if ($reader.Reader) { $reader.Reader.Dispose() }
+    if (-not $leaveRunning) {
+        foreach ($helper in @($stop, $consoleDriver, $logcatHost, $hostStub)) {
+            try { Stop-M0ProcessTree $helper } catch { Write-Warning $_ }
+        }
+        if ($process -and -not $process.HasExited) {
+            $result.forced_cleanup = $true
+            try { Stop-M0ProcessTree $process } catch { Write-Warning $_ }
+        }
+    }
+    if ($process) {
+        $result.vmm_exited = $process.HasExited
+        if ($process.HasExited) { $result.vmm_exit_code = $process.ExitCode }
+    }
+    $result | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $logDirFull 'run.json') -Encoding utf8
 }
-
-if ($consoleDriver -and (Get-Process -Id $consoleDriver.Id -ErrorAction SilentlyContinue)) {
-    Write-Host '--- 等待控制台脚本结束 ---'
-    $consoleDriver.WaitForExit(1800000) | Out-Null
-}
-
-if (-not $KeepRunning) {
-    Get-Process -Id $process.Id -ErrorAction SilentlyContinue | Stop-Process -Force
-    Get-Process -Id $hostStub.Id -ErrorAction SilentlyContinue | Stop-Process -Force
-}
-if ($logcatHost -and (Get-Process -Id $logcatHost.Id -ErrorAction SilentlyContinue)) {
-    Stop-Process -Id $logcatHost.Id -Force
-}
-
-
+if ($result.error) { throw "$($result.error)。日志目录 $logDirFull" }
+[pscustomobject]$result

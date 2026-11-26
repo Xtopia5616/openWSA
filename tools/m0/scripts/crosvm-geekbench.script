@@ -1,40 +1,30 @@
-# crosvm + Geekbench 5 CPU：开机、开通道、解锁、启动、点 RUN、等结果、取截图。
+# Start with the common, pre-seeded userdata and the APK's EULA already accepted.
 #
-# 用法（`.m0\shots` 目录要先存在）：
-#   .\vmm\crosvm\run-direct.ps1 -Crosvm .m0\src\crosvm\target\release\crosvm.exe `
-#       -Kernel .m0\prepared-hvc\kernel -Initrd .m0\prepared-hvc\initrd-ttyS0.img `
-#       -CmdlineFile .m0\prepared-hvc\cmdline-net.txt -Disk .m0\gd.cdisk `
-#       -ConsolePort ttyS0 -ConsoleScript tools\m0\scripts\crosvm-geekbench.script
-#
-# 前提：共用 userdata 里已经装好 Geekbench 5.4.1（`pm path com.primatelabs.geekbench5`
-# 有输出），客机网络不需要联网——Geekbench 的 CPU 部分离线。
-# 坐标按 720×1080 实测；换镜像或分辨率要对锁屏上滑与 RUN 按钮的位置重拍。
-# 点 RUN 之后约 150 s 出结果页，wait 200 留余量。
-#
-# 解锁不能省等待：`input keyevent 224` 之后屏幕要几秒才亮，亮完之前滑动会被丢掉，
-# `am start` 就起在锁屏后面，最后截到的是锁屏（2026-11-25 20:09 的一次运行如此）。
-# 先 `svc power stayon true` 防止跑分中途灭屏，再用 `dumpsys window` 确认焦点到桌面。
-expect sys.boot_completed=1 --timeout 300
-wait 20
-waitinput 180
+# Geekbench 用墙钟与单调时钟的差值判断本轮计时是否可信。客机在测量窗口内应用网络时间
+# 建议会让 time() 前跳十余秒，单调时钟不跟着跳，本轮就被标为 Invalid。所以点击 RUN
+# 之前关闭自动授时，结果页之后再取回时钟状态，作为本轮计时可信的证据。
+expect ^\[\s*\d+\.\d+\]\s+init:\s+processing\s+action\s+\(sys\.boot_completed=1\)\s+from --timeout 120
+waitinput 90
 netshell
-wait 10
-run svc power stayon true
-wait 2
+run cmd time_detector set_auto_detection_enabled false
+run settings get global auto_time
+run getprop ro.build.fingerprint
+run sha256sum "$(pm path com.primatelabs.geekbench5 | cut -d: -f2)"
+run settings put global stay_on_while_plugged_in 7
 run input keyevent 224
 wait 3
 run wm dismiss-keyguard
-wait 3
 run input keyevent 82
-wait 2
-run input swipe 360 1000 360 200 300
-wait 4
-run dumpsys window | grep -m1 mCurrentFocus
-capture .m0/shots/gb-unlock.png screencap -p
+run input swipe 360 1000 360 200 400
+until 40 mCurrentFocus=.*com\.android\.launcher3 dumpsys window | grep mCurrentFocus
 run am start -W -n com.primatelabs.geekbench5/com.primatelabs.geekbench.HomeActivity
+until 60 mCurrentFocus=.*com\.primatelabs\.geekbench\.HomeActivity dumpsys window | grep mCurrentFocus
 wait 5
-capture .m0/shots/gb-home.png screencap -p
 run input tap 520 857
-wait 200
-capture .m0/shots/gb-result.png screencap -p
-run dumpsys window | grep -m1 mCurrentFocus
+wait 100
+until 420 mCurrentFocus=.*com\.primatelabs\.geekbench\.BenchmarkDocumentActivity dumpsys window | grep mCurrentFocus
+wait 15
+capture geekbench-result.png screencap -p
+run dumpsys time_detector | grep -E "mCurrentConfigurationInternal|NetworkTimeSuggestion" | tail -8
+run logcat -d -t 8000 | grep -E "Set system clock" | tail -20
+quit

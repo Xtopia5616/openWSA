@@ -13,13 +13,16 @@ M0 的取镜像、构建 crosvm 与采集脚本。所有产物写到仓库外（
 | `initrd-list.py` | 列出 initrd 的段结构与 cpio 条目；要往 initrd 里加文件时先看它 |
 | `sensors-host.py` | Cuttlefish sensors HAL 的宿主通道（`/dev/hvc18` control、`/dev/hvc19` data），crosvm on Windows 启动镜像时必需 |
 | `console.py` | 驱动 crosvm 的客机 console shell，并在客机里拉起可靠通道（TCP 反连 shell 或 `/dev/hvc5` 上的 shell）：逐条命令、取回输出、取回二进制（截图）、记录时间点 |
-| `measure.ps1` | 观察 VMM 日志中的启动标记，采样进程 CPU 与峰值工作集，输出 Markdown 和 JSON |
+| `measure.ps1` | 启动前台 VMM，采集本轮启动时间、进程树空闲 CPU 与工作集，保存 JSON |
+| `benchmark.ps1` | 重置两套 VMM 的可写磁盘，交替跑 Geekbench 5，保存输入哈希和客机验证结果；跑分前关闭客机自动授时，记录本轮墙钟跳变 |
+| `check-geekbench-result.ps1` | 用 Windows OCR 从结果截图读出单核、多核与 `Invalid` 提示，输出 JSON；PNG 与 gameDroid 的 PPM 都支持 |
+| `measurement.ps1` | `measure.ps1` 与 `benchmark.ps1` 共用的进程启动、日志跟踪、CPU 采样和退出统计函数，由脚本 dot-source，不单独运行 |
 | `logcat-host.py` | 把 crosvm 的 logcat 命名管道（virtio-console num=3）落盘，每行带宿主侧相对时间；配合 `run-direct.ps1 -LogcatPipe` 使用 |
 | `logcat-timeline.py` | 从 logcat 落盘文件里挑出冷启动关键点：开屏、FallbackHome 首次显示、`sys.boot_completed=1`、home resumed |
 | `net204.py` | 对任何路径返回 204 的 HTTP 服务；把 `captive_portal_http_url` 指过去，让 Android 的连通性验证通过（gameDroid 的 NAT 上默认探测只到 `PARTIAL_CONNECTIVITY`） |
-| `scripts/gamedroid-geekbench.script` | gameDroid 上跑 Geekbench 5 的完整脚本：解锁屏幕、改回 `eth2`、用 204 服务过验证、装 APK、点 RUN CPU BENCHMARK、截图 |
+| `scripts/gamedroid-geekbench.script` | gameDroid 的 Geekbench 5 客机步骤，包含解锁、关闭自动授时、网络验证、运行 CPU 测试和结果页确认 |
 | `scripts/crosvm-boot.script` | crosvm 上开可靠命令通道：等开机、探到 ttyS0 输入可用、一行引导拉起 TCP 反连 shell |
-| `scripts/crosvm-geekbench.script` | crosvm 上跑 Geekbench 5 的完整脚本：解锁、`am start`、点 RUN、等结果页、取截图 |
+| `scripts/crosvm-geekbench.script` | crosvm 的 Geekbench 5 客机步骤，包含解锁、关闭自动授时、运行 CPU 测试和结果页确认 |
 | `cuttlefish.lock.json` | 镜像构建号、大小与 SHA-256；M0 数据只对同一构建可比 |
 
 ### 为什么有 `sensors-host.py`
@@ -97,61 +100,56 @@ ttyS0 输入以前不稳定的根因是同一个命名管道上挂了两个读�
 `rust-toolchain.toml` 自动安装）与 MSVC C++ 工具链。protoc 21.12 由脚本下载并
 校验。
 
-采集一次 gameDroid 启动（与 `gd-run` 的启动命令配合使用）：
+采集 gameDroid 的启动和稳定空闲 CPU（从仓库根目录执行）：
 
 ```powershell
-$env:GAMEDROID_DATA = 'D:\...\gd-data'
-Start-Process .\gamedroid-run.exe -ArgumentList '--setup','--script','...'
-.\measure.ps1 -Label gamedroid -ProcessName gamedroid-run -LogPath .\android.log
+.\tools\m0\measure.ps1 -Label gamedroid -Executable $GameDroid `
+    -Arguments @($Prepared, '--cpus', '2', '--memory', '4096') `
+    -IdleDelaySeconds 120 -SampleSeconds 60
 ```
 
-`measure.ps1` 的启动标记时间以脚本开始观察为原点，因此应在启动 VMM 后立即运行；
-空闲 CPU 从标记 `sys.boot_completed=1` 出现后开始采样。M0 的稳定空闲值用
-`-IdleDelaySeconds 180 -SampleSeconds 60`（启动后的收尾负载过去以后再采）。
+采集命令使用实验用磁盘。它会启动 VMM，并在采样完成后终止这棵进程树。
+每轮生成新的日志子目录，秒数从 VMM 启动前的单调时钟起点算起。两边默认只认
+客机 init 的 `processing action (sys.boot_completed=1)` 行。空闲采样遇到进程集合变化
+会重新累计完整窗口，持续不稳定则该轮不产生空闲 CPU 值。
+
+crosvm 用 `run-direct.ps1 -ExitStats -StopAfterIdleSeconds 120 -SampleSeconds 60`。
+`run.json` 会记录启动标记、控制台脚本退出码、VMM 退出状态和
+`main_stdout.log` 的 VM exit 表。串口 A/B 的两组都加 `-BootProbe`，精简组额外加
+`-QuietSerial`。启动 I/O 对照用同样的磁盘初始副本和 `-StopAtBoot`，统计范围含
+启动标记到有序退出之间的活动。稳定空闲 CPU 另用同样的稳定等待和采样窗口重跑。
 
 ## Geekbench
 
-M0 用 Geekbench 5.4.1（`com.primatelabs.geekbench5`，163,211,318 字节，SHA-256
-`415987E77E1D3B23A8F26D8583002B141AB28AFBDC776318B9A28CBF804606DE`）。Geekbench 6
-的官网下载被 Cloudflare 拦着、APK 体积 200 MiB 以上，这里用 archive.org 上的通用包，
-它带 x86_64 原生库。
+使用 Geekbench 5.4.1（`com.primatelabs.geekbench5`，APK SHA-256
+`415987E77E1D3B23A8F26D8583002B141AB28AFBDC776318B9A28CBF804606DE`）。
+给两边准备同一份已安装该 APK 且已接受 EULA 的 userdata，以及相同的
+`misc.img`、`metadata.img`、`frp.img` 初始文件。实验使用 2 vCPU / 4096 MiB。
 
-gameDroid 侧已经跑通（2 vCPU / 4 GiB，Geekbench 5.4.1：单核 502 / 多核 772）。
-完整流程见 `scripts/gamedroid-geekbench.script`，三件事缺一不可：
+```powershell
+.\tools\m0\benchmark.ps1 -Crosvm $Crosvm -GameDroid $GameDroid `
+    -Archive $ImageZip -Fingerprint $GuestFingerprint -Apk $GeekbenchApk `
+    -GameDroidPrepared $GameDroidPrepared -CrosvmPrepared $CrosvmPrepared `
+    -CrosvmDiskSpec $CompositeDiskTextProto -CompositeDiskProto $CompositeDiskProto `
+    -Protoc $Protoc -HostAddress $HostLanAddress -CalibratedTsc
+```
 
-1. **解锁屏幕**：镜像启动后停在锁屏，不 swipe 解锁的话应用能到 `ResumedActivity`，
-   但截图永远是锁屏；
-2. **把 `buried_eth2` 改回 `eth2` 并拉起**，让 Android 的 EthernetTracker 接管并跑
-   DHCP；
-3. **用 `net204.py` 让连通性验证通过**，`Capabilities` 里出现 `VALIDATED` 之后
-   Geekbench 才会开始跑分。验证地址用 `settings put global captive_portal_http_url`
-   指到宿主上的 204 服务，再把 `eth2` 重新拉起触发一次验证。
+`-Archive` 对应实际客机镜像。历史的 `16644040` 与下载锁文件里的 `16968706` 是两个构建。
+`-HostAddress` 是 gameDroid NAT 可达的宿主 IPv4。脚本为 gameDroid 提供本地 HTTP 204
+验证服务。两边都以客机窗口焦点确认解锁，以客机 UI 确认 Geekbench 结果页。每轮保留
+脚本输出、结果截图和 `benchmark.json`。Windows OCR 从截图读出单核、多核和 `Invalid`
+提示。截图无法读分或 Geekbench 判定计时异常时，该轮不进入基线。批次的 `inputs.json` 记录归档、VMM、APK 和可写初始
+磁盘的 SHA-256。默认交替运行各三轮。`-CalibratedTsc` 让本轮 crosvm 提供校准过的
+TSC 频率 CPUID leaf，便于复现 2026-11-26 的计时器对照。
 
-脚本的 `install` 步骤把 APK 从第二块盘拷出来并 `pm install`，`am start -n` 打开
-`com.primatelabs.geekbench5/com.primatelabs.geekbench.HomeActivity`，之后 `tap`
-接受 EULA、点 RUN CPU BENCHMARK，约 4 分钟后结果页出现。
+两个客机脚本在点击 RUN 之前执行 `cmd time_detector set_auto_detection_enabled false`，
+结果页之后取回 `dumpsys time_detector` 的配置与建议历史，以及 `logcat` 里的
+`Set system clock` 行。`benchmark.ps1` 把每轮的 `clock_step_ms` 与
+`auto_detection_enabled` 写进 `benchmark.json`；墙钟跳变超过 1 s，或者自动授时仍然
+开着，该轮判为无效。客机在测量窗口内校时会让 `time()` 前跳，单调时钟不跳，
+Geekbench 据此把本轮标为 `Invalid`；根因与实测见状态文档的“Geekbench 计时器异常的根因”
+一节。
 
-注意：gameDroid 的 `install` 只在当次运行里有效。VM 由 runner 结束时直接停掉，
-下一次启动后 `pm path com.primatelabs.geekbench5` 为空，所以安装、启动、跑分要放在
-同一次运行的脚本里。
-
-### crosvm 侧
-
-共用 userdata 里已经装好 Geekbench 5.4.1，所以不需要再装。步骤见
-`scripts/crosvm-geekbench.script`：等开机 → `waitinput` 探到 ttyS0 输入可用 →
-`netshell` 拉起 TCP 反连 shell → 解锁（`keyevent 224`、`wm dismiss-keyguard`、
-`keyevent 82`、上滑）→ `am start -W` → `input tap` 点 RUN CPU BENCHMARK →
-等约 150 s 取结果页截图。
-
-2026-11-25 的结果：三次运行，单核 978 / 1017 / 959、多核 1890 / 1871 / 1827（2 vCPU /
-4 GiB），中位数 **单核 978 / 多核 1871**。结果页
-[第一次](../../docs/status/2026-11-25-geekbench5-crosvm.png)、
-[第二次](../../docs/status/2026-11-25-geekbench5-crosvm-2.png)、
-[第三次](../../docs/status/2026-11-25-geekbench5-crosvm-3.png)。
-第 3 次跑分窗口里宿主总 CPU 28–47%（中位 36%）。客机网络由 slirp 给到 `10.0.2.4/24`，
-Geekbench 的 CPU 部分离线，不依赖连通性验证。解锁要先把屏幕真正点亮（`input keyevent
-224` 之后等 2–3 s 再 `wm dismiss-keyguard` 与上滑），并用 `dumpsys window` 确认焦点到
-桌面；屏幕没亮完就滑动会把 `am start` 起在锁屏后面，最终截到的是锁屏。
 
 ## 当前结果
 
@@ -160,7 +158,7 @@ Geekbench 的 CPU 部分离线，不依赖连通性验证。解锁要先把屏�
 - 两个 VMM 都完成启动（crosvm 28.5 s、gameDroid 25.5 s；本轮重测 crosvm 34–76 s），
   稳定空闲 CPU 7.16% 与 7.58% 单核（crosvm 需要 `vmm/crosvm/0003-input-error-loop.patch`）。
 - crosvm 的 VM exit 已采到：修掉统计打印的死锁（`0005`）后，用
-  `run-direct.ps1 -ControlSocket ... -ExitStats -StopAfterIdleSeconds 60` 启动，再让
+  `run-direct.ps1 -ExitStats -StopAfterIdleSeconds 60` 启动，再让
   `crosvm stop` 干净退出，`main_stdout.log` 里有 Port IO / MMIO / Vm Exits 三张表。
   141.6 s 窗口（启动 + 60 s 空闲）Io 737,813 / MMIO 91,135 / CPUID 1,531。
 - crosvm 的 ttyS0 命令通道：`0009` 让设备侧的一条阻塞重叠读线程独占命名管道，删掉了
@@ -179,12 +177,3 @@ Geekbench 的 CPU 部分离线，不依赖连通性验证。解锁要先把屏�
   home resumed 约 38 s（框架层判定）；gameDroid 为 boot 46.6 s + Settings
   `am start -W` 3.1 s。crosvm 的 GPU 窗口在宿主上仍是隐藏的 1×1，"可操作"还不是窗口
   层面的事实。
-
-
-
-
-
-
-
-
-

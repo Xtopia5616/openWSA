@@ -25,13 +25,13 @@ OpenWSA 的 crosvm Windows 分支说明。源码在独立仓库，许可证 BSD-
 | 补丁 | 原因 |
 |---|---|
 | `0001-qcow-backing-format.patch` | Cuttlefish 的 qcow2 overlay 没有 backing format 扩展；缺省时自动探测 backing 类型，而不是拒绝镜像 |
-| `0003-input-error-loop.patch` | virtio-input 的事件源在管道断开后一直可读、读取一直失败，worker 空转并把错误刷进日志（5 分钟 1.8 GB，吃掉一个核）；出错时把事件源从 wait context 移除 |
+| `0003-input-error-loop.patch` | Windows virtio-input 用通道的读就绪事件等待数据。暂时无数据时继续监听，永久读错误时移除事件源，避免空转与错误日志刷屏。 |
 | `0005-windows-exit-stats-deadlock.patch` | `BusStatistics::merged` 在同一个结构体字面量里对同一个 mutex 加锁两次，`--exit-stats` 打印到 `Statistics Collected:` 就死锁，crosvm 退不出去；改成一次加锁取齐字段 |
 | `0006-windows-net-queue-start.patch` | Windows 的 vhost-user net 后端把 `workers.get(idx).is_some()` 当成"已有队列处理者"来判断，而 `workers` 是定长数组、该表达式恒为真；于是每个队列第一次启动都会去停一个不存在的 worker，net 设备进程退出、broker 把整个 VM 带走。改成检查元素本身（Linux 实现本来就是这样） |
+| `0007-windows-gpu-display-show-window.patch` | windowed 窗口以 `size2(1, 1)` 且不带 `WS_VISIBLE` 创建，负责调整尺寸与显示的 `WindowManager` 在开源树里是 `NoopWindowManager`（`show()` 没有调用者）。补丁在 WndProc 线程的 `Surface::new` 里按 `DisplayProperties` 算客户区，`get_adjusted_window_rect` 之后 `set_pos(..., SWP_NOACTIVATE \| SWP_NOZORDER \| SWP_SHOWWINDOW)`，scanout 0 的窗口因此可见 |
+| `0008-windows-gpu-display-dib-present.patch` | 补齐 Windows 2D 的 `framebuffer()` 和 `flip()`。GPU worker 写后缓冲并交换完成的帧，窗口线程用 `WM_PAINT` / `StretchDIBits` 呈现，缩放和触控共用等比区域。0008 还把 0007 的 `show_window_for_display` 改成可缩放窗口并加 `SWP_FRAMECHANGED`，所以单独应用 0007 时窗口仍是固定尺寸 |
 | `0009-windows-serial-input.patch` | Windows 的 8250 串口宿主到客机输入：`arch/src/serial/sys/windows.rs` 原来用一条 20 ms 轮询的同步 `ReadFile` 读重叠管道，实测整行会丢；它与设备侧的读者抢同一个管道实例，一行命令会被拆进两条队列。补丁删掉那条轮询读者，改由 `devices/src/serial/sys/windows.rs` 里的阻塞重叠读线程独占读取，按字节送进 UART。`--serial` 不再需要 `stdin=true`（该参数会关掉 `arch` 的读者，现在会关掉唯一读者） |
 
-| `0007-windows-gpu-display-show-window.patch` | windowed 窗口以 `size2(1, 1)` 且不带 `WS_VISIBLE` 创建，负责调整尺寸与显示的 `WindowManager` 在开源树里是 `NoopWindowManager`（`show()` 没有调用者）。补丁在 WndProc 线程的 `Surface::new` 里按 `DisplayProperties` 算客户区，`get_adjusted_window_rect` 之后 `set_pos(..., SWP_NOACTIVATE \| SWP_NOZORDER \| SWP_SHOWWINDOW)`，scanout 0 的窗口因此可见 |
-| `0008-windows-gpu-display-dib-present.patch` | Windows 的 `SurfaceWin` 没有实现 `framebuffer()`，2D 帧缓冲到不了宿主窗口（每帧 `ResourceFlush: ErrUnspec`）。补丁在 WndProc 线程建 `CreateDIBSection`，`HostDisplayWrapper` 加 `Cpu` 变体，worker 侧 `framebuffer()` 直接返回 DIB 内存、`flip()` 投递消息由 WndProc 线程 `StretchDIBits` 呈现；`virtio_gpu.rs` 不改，2D copy 路径自动生效 |
 这些补丁只用于 M0 实验，每个问题都应作为独立修复回馈上游或替换成正式实现。
 
 ## 启动
@@ -172,7 +172,7 @@ set_mouse_mode / flip_to），`VirtioGpuScanout::flush` 每帧在 `virtio_gpu.rs
 | 补丁 | 内容 |
 |---|---|
 | `0007-windows-gpu-display-show-window.patch` | WndProc 线程的 `Surface::new` 里按 `DisplayProperties` 算客户区，`get_adjusted_window_rect` 之后 `set_pos(..., SWP_NOACTIVATE \| SWP_NOZORDER \| SWP_SHOWWINDOW)` |
-| `0008-windows-gpu-display-dib-present.patch` | WndProc 线程 `CreateDIBSection`（32bpp、top-down、stride=4w），`HostDisplayWrapper` 加 `Cpu` 变体；worker 侧 `framebuffer()` 直接返回 DIB 内存，`flip()` 用原子标志合并后投递消息，WndProc 线程 `StretchDIBits` 到窗口 DC；`WM_PAINT` 从 DIB 重绘，`WM_ERASEBKGND` 返回 1 防闪 |
+| `0008-windows-gpu-display-dib-present.patch` | 两个 32bpp top-down 缓冲分别由 GPU worker 和窗口线程使用。交换后合并重绘通知，投递失败会复位标志。等比缩放后，鼠标通过相同区域映射到客机坐标。0007 的窗口在这一步改为可缩放（`WS_OVERLAPPEDWINDOW`、`SWP_FRAMECHANGED`）。 |
 
 实测（同一镜像、同一启动命令，`.m0/logs/vis1*` 与 `.m0/logs/dib2`；截图
 [2026-11-25-window-crosvm-lockscreen.png](../../docs/status/2026-11-25-window-crosvm-lockscreen.png)）：
@@ -183,20 +183,10 @@ set_mouse_mode / flip_to），`VirtioGpuScanout::flush` 每帧在 `virtio_gpu.rs
 | `ResourceFlush: ErrUnspec` | 持续 | 持续 | **0 次** |
 | `PrintWindow` | 没有可打印窗口 | 720×1080，全黑 | 720×1080，亮度 57.7、202 色，内容是 Android 锁屏（时间、电量、壁纸，画面随时间刷新） |
 
-代价与限制：每帧 720×1080×4 ≈ 2.97 MiB，60 Hz 约 186 MB/s，路径是 `rutabaga` 的
-`transfer_read`（guest 内存 → DIB）加 GDI `StretchDIBits`（DIB → 窗口 DC），没有 Rust 侧
-中间缓冲；带窗口的显示进程在 2 vCPU 上采样到约 60% 单核（含 `backend=2d` 的软件路径）。
-GDI/USER 句柄在 60 s 采样里没有增长。单 DIB、无 vsync，快速动画可能撕裂；窗口按客机
-720×1080 建，宿主屏 960 高时底部 120 px 在屏外，还没做缩放/居中；分辨率热切换与长稳
-测试没有做。
-
-输入：窗口的键鼠消息在 `MouseMode::Touchscreen` 下会被 `mouse_input_manager` 翻成
-multi-touch 事件（`EventDeviceKind::Touchscreen`），前提是客机侧有 `--input multi-touch`
-建出的触摸设备——日志里能看到 `Importing Event device (Touchscreen)`。这一轮用
-PostMessage 向窗口投递 WM_LBUTTONDOWN/WM_MOUSEMOVE/WM_LBUTTONUP 上滑手势，本机是非
-交互桌面会话（桌面级抓屏全黑、SetForegroundWindow 不生效），客机侧没有反应，所以
-"宿主窗口输入进 guest"仍算未验证；自动化目前走客机内的 `input tap` / `input swipe`
-（TCP shell）。
+2D 呈现使用两个独立的像素缓冲。GPU worker 写完一帧后在互斥锁下交换前后缓冲，
+窗口线程在 `WM_PAINT` 中用 `StretchDIBits` 读取已提交的帧。调整窗口时会计算
+等比居中的客户区，鼠标触控使用相同的区域。黑边点击不开始触控，拖动到边界后仍能结束手势。
+启动时加 `-WindowTouch` 以在本轮启用多点触控设备。
 
 ### 退出统计
 
@@ -204,10 +194,9 @@ PostMessage 向窗口投递 WM_LBUTTONDOWN/WM_MOUSEMOVE/WM_LBUTTONUP 上滑手�
 目录的 `main_stdout.log`）。控制套接字在 Windows 上是命名管道：
 
 ```powershell
-.\run-direct.ps1 ... -ControlSocket '\\.\pipe\cf-ctl' -ExitStats `
-    -ConsoleScript ..\..\.m0\console-hold.script -StopAfterIdleSeconds 60 -KeepRunning
-# 或者启动后手工停：
-crosvm.exe stop '\\.\pipe\cf-ctl'
+.\run-direct.ps1 ... -ExitStats -StopAfterIdleSeconds 120 -SampleSeconds 60
+# 交互保留 VM 时，使用 run.json 中给出的本轮 control_pipe
+crosvm.exe stop '<control_pipe>'
 ```
 
 `0005-windows-exit-stats-deadlock.patch` 之前，打印会在 `Statistics Collected:` 之后
@@ -228,9 +217,3 @@ Unknown         5               2.3µs
 ```
 
 不要用 Windows Hyper-V 的 intercept counter 代替：两者统计口径不同。
-
-
-
-
-
-

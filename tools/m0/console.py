@@ -38,11 +38,14 @@ TCP 通道建立后，`run` 与 `capture` 都走它：没有回显、没有内�
 """
 import argparse
 import base64
+import codecs
 import os
 import re
 import socket
 import sys
 import threading
+import uuid
+from pathlib import Path
 import time
 
 KERNEL_LINE = re.compile(r"^\s*\[\s*\d+\.\d+\]")
@@ -56,22 +59,24 @@ class Console:
         self.cursor = 0
         self.lock = threading.Lock()
         self.started = time.monotonic()
-        deadline = time.time() + timeout_s
+        deadline = time.monotonic() + timeout_s
         while True:
             try:
                 self.pipe = open(path, "r+b", buffering=0)
                 break
             except OSError:
-                if time.time() > deadline:
+                if time.monotonic() > deadline:
                     raise SystemExit(f"无法连接到串口管道 {path}")
                 time.sleep(0.05)
         self.log = open(log_path, "a", encoding="utf-8") if log_path else None
-        threading.Thread(target=self._read_loop, daemon=True).start()
+        self.reader = threading.Thread(target=self._read_loop, daemon=True)
+        self.reader.start()
 
     def elapsed(self) -> float:
         return time.monotonic() - self.started
 
     def _read_loop(self) -> None:
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         while True:
             try:
                 chunk = self.pipe.read(4096)
@@ -79,7 +84,7 @@ class Console:
                 return
             if not chunk:
                 return
-            text = chunk.decode("utf-8", "replace")
+            text = decoder.decode(chunk)
             with self.lock:
                 self.text += text
             sys.stdout.write(text)
@@ -94,11 +99,26 @@ class Console:
         self.pipe.write((line + "\n").encode())
         time.sleep(0.2)
 
+    def probe_boot(self, timeout: float) -> bool:
+        """Check the guest property even when printk is quiet."""
+        token = "OWBOOT" + uuid.uuid4().hex[:8]
+        half = len(token) // 2
+        command = f'[ "$(getprop sys.boot_completed)" = 1 ] && echo {token[:half]}""{token[half:]}'
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self.lock:
+                self.cursor = len(self.text)
+            self.send(command)
+            if self.wait_line(token, min(2, max(0, deadline - time.monotonic()))) >= 0:
+                print("\n[console] guest sys.boot_completed=1", flush=True)
+                return True
+        return False
+
     def wait_line(self, token: str, timeout: float) -> int:
         """等一条只含 token 的输出行，返回它的起始偏移；超时返回 -1。"""
-        rx = re.compile(r"(?m)^[^\S\r\n]*" + re.escape(token) + r"[^\S\r\n]*\r?$")
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        rx = re.compile(r"(?m)^[^\S\r\n]*" + re.escape(token) + r"[^\S\r\n]*\r*\n")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             with self.lock:
                 m = rx.search(self.text, self.cursor)
                 if m:
@@ -109,8 +129,8 @@ class Console:
 
     def wait_for(self, pattern: str, timeout: float) -> bool:
         rx = re.compile(pattern, re.MULTILINE)
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             with self.lock:
                 if rx.search(self.text, self.cursor):
                     return True
@@ -137,13 +157,13 @@ class NetShell:
         script = f"{{ {command}\n}} </dev/null 2>&1; printf '\\n%s%s__\\n' '{marker}' \"$?\"\n"
         self.sock.sendall(script.encode())
         rx = re.compile(rb"\n" + re.escape(marker.encode()) + rb"(\d+)__\n")
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout
         while True:
             m = rx.search(self.buf)
             if m:
                 out, self.buf = self.buf[: m.start()], self.buf[m.end():]
                 return m.group(1) == b"0", out.decode("utf-8", "replace")
-            remaining = deadline - time.time()
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False, self.buf.decode("utf-8", "replace")
             self.sock.settimeout(min(remaining, 5.0))
@@ -166,13 +186,13 @@ class PipeShell:
     """
 
     def __init__(self, path: str, timeout_s: float = 120.0):
-        deadline = time.time() + timeout_s
+        deadline = time.monotonic() + timeout_s
         while True:
             try:
                 self.pipe = open(path, "r+b", buffering=0)
                 break
             except OSError:
-                if time.time() > deadline:
+                if time.monotonic() > deadline:
                     raise SystemExit(f"无法连接到通信管道 {path}")
                 time.sleep(0.1)
         self.buf = b""
@@ -198,14 +218,14 @@ class PipeShell:
         script = f"{{ {command}\n}} </dev/null 2>&1; printf '\\n%s%s__\\n' '{marker}' \"$?\"\n"
         self.pipe.write(script.encode())
         rx = re.compile(rb"\n" + re.escape(marker.encode()) + rb"(\d+)__\n")
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout
         while True:
             with self.lock:
                 m = rx.search(self.buf)
                 if m:
                     out, self.buf = self.buf[: m.start()], self.buf[m.end():]
                     return m.group(1) == b"0", out.decode("utf-8", "replace")
-            if time.time() > deadline:
+            if time.monotonic() > deadline:
                 with self.lock:
                     out, self.buf = self.buf, b""
                 return False, "[超时] " + out.decode("utf-8", "replace")
@@ -225,7 +245,7 @@ def start_pipeshell(path: str, timeout: float = 60.0) -> PipeShell | None:
         print(f"[console] hvc shell 已连上（{path}）：{out.strip()}", flush=True)
         return shell
     print(f"[console] hvc shell 测试命令失败：{out!r}", flush=True)
-    return shell
+    return None
 
 
 def default_host_ip() -> str:
@@ -261,8 +281,8 @@ def start_netshell(con: "Console", host_ip: str, timeout: float = 240.0) -> NetS
         " sleep 2; done' >/dev/null 2>&1 &"
     )
     print(f"[console] netshell：监听 {host_ip}:{port}，等客机反连", flush=True)
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         con.send("")
         con.send(bootstrap)
         listener.settimeout(45)
@@ -351,7 +371,8 @@ def decode_base64(output: str) -> bytes:
     return base64.b64decode(payload, validate=True)
 
 
-def execute(con: Console, line: str, default_timeout: float) -> tuple[bool, bool]:
+def execute(con: Console, line: str, default_timeout: float,
+            shell_pipe: str | None = None, artifacts: Path | None = None) -> tuple[bool, bool]:
     global _shell
     line = line.strip()
     if not line or line.startswith("#"):
@@ -378,19 +399,19 @@ def execute(con: Console, line: str, default_timeout: float) -> tuple[bool, bool
         print(f"\n[console] {'TCP shell 就绪' if _shell else 'TCP shell 失败'}", flush=True)
         return _shell is not None, False
     if verb == "pipeshell":
-        path = rest.strip() or r"\\.\pipe\cf-sh"
+        path = rest.strip() or shell_pipe or r"\\.\pipe\cf-sh"
         _shell = start_pipeshell(path)
         print(f"\n[console] {'hvc shell 就绪' if _shell else 'hvc shell 失败'}", flush=True)
         return _shell is not None, False
     if verb == "waitinput":
         limit = float(rest or 180)
-        deadline = time.time() + limit
+        deadline = time.monotonic() + limit
         n = 0
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             n += 1
             token = f"OWIN{n}"
             con.send(f"echo {token}")
-            if con.wait_for(token, 8):
+            if con.wait_line(token, min(8, max(0, deadline - time.monotonic()))) >= 0:
                 print(f"\n[console] ttyS0 输入可用（第 {n} 次探测，t={con.elapsed():.1f}s）", flush=True)
                 return True, False
             time.sleep(2)
@@ -414,6 +435,8 @@ def execute(con: Console, line: str, default_timeout: float) -> tuple[bool, bool
         except Exception as e:  # noqa: BLE001 - 失败时把原文留在日志里更利于排查
             print(f"[console] base64 解码失败：{e}", flush=True)
             return False, False
+        if artifacts:
+            path = artifacts / Path(path).name
         with open(path, "wb") as f:
             f.write(data)
         print(f"[console] 写入 {path}（{len(data)} 字节）", flush=True)
@@ -421,18 +444,19 @@ def execute(con: Console, line: str, default_timeout: float) -> tuple[bool, bool
     if verb == "until":
         seconds, _, tail = rest.partition(" ")
         pattern, _, command = tail.partition(" ")
-        deadline = time.time() + float(seconds)
+        deadline = time.monotonic() + float(seconds)
         attempt = 0
         while True:
             attempt += 1
-            ok, output = run_any(con, command, max(default_timeout, 180.0))
-            if re.search(pattern, output):
+            remaining = max(0.1, deadline - time.monotonic())
+            ok, output = run_any(con, command, min(default_timeout, remaining))
+            if ok and re.search(pattern, output):
                 print(f"\n[console] until 第 {attempt} 次命中 {pattern!r}：\n{output}", flush=True)
                 return True, False
-            if time.time() >= deadline:
+            if time.monotonic() >= deadline:
                 print(f"\n[console] until 超时：{pattern!r}（最后一次输出）\n{output}", flush=True)
                 return False, False
-            time.sleep(5)
+            time.sleep(min(5, max(0, deadline - time.monotonic())))
     if verb in ("wait", "sleep"):
         time.sleep(float(rest))
         return True, False
@@ -457,16 +481,27 @@ def main() -> int:
     ap.add_argument("script", nargs="?")
     ap.add_argument("--log")
     ap.add_argument("--watch")
+    ap.add_argument("--monitor", action="store_true")
+    ap.add_argument("--boot-probe", type=float)
+    ap.add_argument("--shell-pipe")
+    ap.add_argument("--artifacts", type=Path)
     ap.add_argument("--timeout", type=float, default=120.0)
     args = ap.parse_args()
 
-    con = Console(args.pipe, args.log)
+    started = time.monotonic()
+    con = Console(args.pipe, args.log, args.boot_probe or 300)
+    if args.boot_probe and not con.probe_boot(max(0, args.boot_probe - (time.monotonic() - started))):
+        print("[console] 客机启动属性探测超时", file=sys.stderr)
+        return 1
+    if args.monitor:
+        con.reader.join()
+        return 0
     failed = 0
 
     if args.script:
         with open(args.script, encoding="utf-8") as f:
             for line in f:
-                ok, stop = execute(con, line, args.timeout)
+                ok, stop = execute(con, line, args.timeout, args.shell_pipe, args.artifacts)
                 if not ok:
                     failed += 1
                 if stop:
@@ -484,7 +519,7 @@ def main() -> int:
                         if not line:
                             break
                         offset = f.tell()
-                        ok, stop = execute(con, line, args.timeout)
+                        ok, stop = execute(con, line, args.timeout, args.shell_pipe, args.artifacts)
                         if not ok:
                             failed += 1
                         if stop:
