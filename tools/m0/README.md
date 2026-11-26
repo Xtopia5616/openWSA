@@ -16,6 +16,7 @@ M0 的取镜像、构建 crosvm 与采集脚本。所有产物写到仓库外（
 | `measure.ps1` | 启动前台 VMM，采集本轮启动时间、进程树空闲 CPU 与工作集，保存 JSON |
 | `benchmark.ps1` | 重置两套 VMM 的可写磁盘，交替跑 Geekbench 5，保存输入哈希和客机验证结果；跑分前关闭客机自动授时，记录本轮墙钟跳变 |
 | `clock-test.ps1` | 把 `clock-probe.c` 编出的静态探针推进客机，逐 vCPU 采 (TSC, `CLOCK_MONOTONIC`) 并拟合斜率与偏移，输出 `clock.json`；验证 vCPU 之间的计时一致性 |
+| `window-input.ps1` | 往 crosvm 的宿主窗口投递鼠标手势（`PostMessage` 或 `-SendInput`），打印窗口/客户区/工作区尺寸，前后各抓一张 `PrintWindow`；前提是 `run-direct.ps1 -WindowTouch` 且桌面会话可交互 |
 | `clock-probe.c` | 跨 vCPU 时钟探针的源码；`clock-test.ps1 -Build` 用 WSL 的 gcc 静态编译后推进客机 |
 | `host-clock.ps1` | 采样宿主时钟与网络时间的偏差、`W32Time` 的服务状态与启动类型，输出 JSON；`benchmark.ps1` 在每批开头调用一次，结果写进 `inputs.json` 的 `host_clock` |
 | `check-geekbench-result.ps1` | 用 Windows OCR 从结果截图读出单核、多核与 `Invalid` 提示，输出 JSON；PNG 与 gameDroid 的 PPM 都支持 |

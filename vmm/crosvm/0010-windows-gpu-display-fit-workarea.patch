@@ -1,0 +1,94 @@
+diff --git a/gpu_display/src/gpu_display_win/surface.rs b/gpu_display/src/gpu_display_win/surface.rs
+--- a/gpu_display/src/gpu_display_win/surface.rs
++++ b/gpu_display/src/gpu_display_win/surface.rs
+@@ -34,13 +34,16 @@ use winapi::shared::minwindef::LPARAM;
+ use winapi::shared::minwindef::LRESULT;
+ use winapi::shared::minwindef::TRUE;
+ use winapi::shared::minwindef::WPARAM;
++use winapi::shared::windef::RECT;
+ use winapi::um::winuser::ValidateRect;
+ use winapi::um::winuser::GWL_EXSTYLE;
+ use winapi::um::winuser::GWL_STYLE;
+ use winapi::um::winuser::SWP_FRAMECHANGED;
+ use winapi::um::winuser::SWP_NOACTIVATE;
+ use winapi::um::winuser::SWP_NOZORDER;
++use winapi::um::winuser::SPI_GETWORKAREA;
+ use winapi::um::winuser::SWP_SHOWWINDOW;
++use winapi::um::winuser::SystemParametersInfoW;
+ use winapi::um::winuser::VK_F4;
+ use winapi::um::winuser::VK_MENU;
+ use winapi::um::winuser::WM_CLOSE;
+@@ -138,6 +141,63 @@ impl From<&DisplayParameters> for DisplayProperties {
+     }
+ }
+ 
++/// Shrinks the requested client size so that the whole window fits the monitor work area,
++/// keeping the display aspect ratio, and centers it there.
++///
++/// The guest display is 720x1080 while this machine's work area is 1536x912, so showing the
++/// window at the requested size clips the bottom of the screen and leaves the guest's input
++/// mapping pointing outside the visible area.
++fn fit_window_to_work_area(
++    window: &GuiWindow,
++    client_size: Size2D<i32, HostWindowSpace>,
++    dw_style: u32,
++    dw_ex_style: u32,
++) -> Result<Rect> {
++    static CONTEXT_MESSAGE: &str = "When fitting the display window to the work area";
++
++    let rect_for = |size: Size2D<i32, HostWindowSpace>| {
++        window.get_adjusted_window_rect(&Rect::new(point2(0, 0), size), dw_style, dw_ex_style)
++    };
++
++    let requested = rect_for(client_size)?;
++    let mut work: RECT = unsafe { std::mem::zeroed() };
++    // SAFETY: `work` is a valid out pointer for SPI_GETWORKAREA, which only writes the rectangle.
++    let ok = unsafe {
++        SystemParametersInfoW(
++            SPI_GETWORKAREA,
++            0,
++            &mut work as *mut RECT as *mut std::ffi::c_void,
++            0,
++        )
++    };
++    if ok == 0 {
++        return Ok(requested);
++    }
++
++    let work_width = (work.right - work.left).max(1);
++    let work_height = (work.bottom - work.top).max(1);
++    let frame_width = (requested.size.width - client_size.width).max(0);
++    let frame_height = (requested.size.height - client_size.height).max(0);
++    let max_client_width = (work_width - frame_width).max(1);
++    let max_client_height = (work_height - frame_height).max(1);
++
++    let mut fitted = client_size;
++    if client_size.width > max_client_width || client_size.height > max_client_height {
++        let scale = f64::min(
++            f64::from(max_client_width) / f64::from(client_size.width),
++            f64::from(max_client_height) / f64::from(client_size.height),
++        );
++        fitted = size2(
++            ((f64::from(client_size.width) * scale).floor() as i32).max(1),
++            ((f64::from(client_size.height) * scale).floor() as i32).max(1),
++        );
++    }
++
++    let fitted_rect = rect_for(fitted)?;
++    let x = work.left + (work_width - fitted_rect.size.width) / 2;
++    let y = work.top + (work_height - fitted_rect.size.height) / 2;
++    Ok(Rect::new(point2(x, y), fitted_rect.size))
++}
+ /// Resizes `window` so that its client area matches the requested display size and
+ /// makes it visible on the host.
+ ///
+@@ -171,8 +231,7 @@ fn show_window_for_display(
+         dw_style
+     };
+     let dw_ex_style = window.get_attribute(GWL_EXSTYLE).context(CONTEXT_MESSAGE)? as u32;
+-    let window_rect = window
+-        .get_adjusted_window_rect(&Rect::new(point2(0, 0), client_size), dw_style, dw_ex_style)
++    let window_rect = fit_window_to_work_area(window, client_size, dw_style, dw_ex_style)
+         .context(CONTEXT_MESSAGE)?;
+ 
+     info!(
