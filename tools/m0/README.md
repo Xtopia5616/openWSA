@@ -15,6 +15,8 @@ M0 的取镜像、构建 crosvm 与采集脚本。所有产物写到仓库外（
 | `console.py` | 驱动 crosvm 的客机 console shell，并在客机里拉起可靠通道（TCP 反连 shell 或 `/dev/hvc5` 上的 shell）：逐条命令、取回输出、取回二进制（截图）、记录时间点 |
 | `measure.ps1` | 启动前台 VMM，采集本轮启动时间、进程树空闲 CPU 与工作集，保存 JSON |
 | `benchmark.ps1` | 重置两套 VMM 的可写磁盘，交替跑 Geekbench 5，保存输入哈希和客机验证结果；跑分前关闭客机自动授时，记录本轮墙钟跳变 |
+| `clock-test.ps1` | 把 `clock-probe.c` 编出的静态探针推进客机，逐 vCPU 采 (TSC, `CLOCK_MONOTONIC`) 并拟合斜率与偏移，输出 `clock.json`；验证 vCPU 之间的计时一致性 |
+| `clock-probe.c` | 跨 vCPU 时钟探针的源码；`clock-test.ps1 -Build` 用 WSL 的 gcc 静态编译后推进客机 |
 | `host-clock.ps1` | 采样宿主时钟与网络时间的偏差、`W32Time` 的服务状态与启动类型，输出 JSON；`benchmark.ps1` 在每批开头调用一次，结果写进 `inputs.json` 的 `host_clock` |
 | `check-geekbench-result.ps1` | 用 Windows OCR 从结果截图读出单核、多核与 `Invalid` 提示，输出 JSON；PNG 与 gameDroid 的 PPM 都支持 |
 | `measurement.ps1` | `measure.ps1` 与 `benchmark.ps1` 共用的进程启动、日志跟踪、CPU 采样和退出统计函数，由脚本 dot-source，不单独运行 |
@@ -162,6 +164,21 @@ Geekbench 据此把本轮标为 `Invalid`；根因与实测见状态文档的“
 13.83 s 降到 0.06 s 以内，服务状态 Leap 0、层次 3。
 
 
+## 跨 vCPU 时钟
+
+`clock-test.ps1` 用 WSL 里的 gcc 把 `clock-probe.c` 编译成静态二进制，按 48 KB 一段把
+base64 推进客机的 `/data/local/tmp`，校验 SHA-256 后执行：
+
+```powershell
+.\tools\m0\clock-test.ps1 -Build
+```
+
+2026-11-26 的结果（2 vCPU、`clocksource=tsc`、自动授时开启）：两个 vCPU 的计时速率差
+≤0.04 ppm，同一 TSC 时刻的读数差 ≤0.4 µs（首轮 0.15–0.31 µs，次轮 0.04–0.05 µs），
+相隔 10 s 的两轮之间偏移变化 ≤0.3 µs。测的是 `CLOCK_MONOTONIC` 在 vCPU 之间的一致性，
+合成定时器与 APIC 定时器不在范围内。批次目录里的 `clock.json` 记录探针哈希、客机
+`auto_time` 与 `clocksource`、逐轮采样数与拟合结果。
+
 ## 当前结果
 
 见 [`docs/status/2026-11-25-m0-baseline.md`](../../docs/status/2026-11-25-m0-baseline.md)：
@@ -184,9 +201,9 @@ Geekbench 据此把本轮标为 `Invalid`；根因与实测见状态文档的“
 - crosvm 的 Geekbench 5 已采到三次：单核 978 / 1017 / 959、多核 1890 / 1871 / 1827
   （2 vCPU / 4 GiB），中位数 978 / 1871。走 `scripts/crosvm-geekbench.script`：ttyS0
   只做一行引导，命令与截图都走 TCP 反连 shell；第 3 次记了宿主负载。
-- 多核时钟为有条件达成：没有独立的跨 vCPU 时钟测试，现有证据是 Geekbench 5 的有效性，
-  前提是跑分前关闭客机自动授时；宿主时钟已于 2026-11-26 恢复同步，`host-clock.ps1`
-  复测偏差 0.06 s 以内。
+- 多核时钟已达成：`clock-test.ps1` 在 2 vCPU、自动授时开启时测得两个 vCPU 的速率差
+  ≤0.04 ppm、同一 TSC 时刻读数差 ≤0.4 µs、10 s 内漂移 ≤0.3 µs；宿主时钟已同步，
+  `host-clock.ps1` 复测偏差 0.06 s 以内。
 - 冷启动到可操作已采：crosvm 用 logcat（virtio-console num=3，`logcat-host.py`）打点，
   home resumed 约 38 s（框架层判定）；gameDroid 为 boot 46.6 s + Settings
   `am start -W` 3.1 s。crosvm 的 GPU 窗口在宿主上仍是隐藏的 1×1，"可操作"还不是窗口
