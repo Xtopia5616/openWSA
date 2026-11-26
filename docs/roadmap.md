@@ -13,7 +13,7 @@
 
 | 编号 | 目标 | 完成标准 | 状态 |
 |---|---|---|---|
-| M0 | 启动基线与对照 | crosvm 与 gameDroid 的 VMM 各自在 WHP 上启动预编译的 Cuttlefish x86_64_only 镜像，多核时钟稳定；记录启动时间、Geekbench、VM exit 次数、空闲 CPU 占用 | 进行中（两个 VMM 都完成启动：crosvm 28.5 s / gameDroid 25.5 s，本轮重测 crosvm 34–76 s；稳定空闲 CPU：crosvm 7.16% 单核 / gameDroid 7.58% 单核；VM exit 已采到 crosvm 的：Io 737,813 / MMIO 91,135 / CPUID 1,531（141.6 s 窗口），gameDroid 无等价统计；两个 VMM 的 Geekbench 5 都已采到：crosvm 三次中位数单核 978 / 多核 1871（959–1017 / 1827–1890），gameDroid 单核 502 / 多核 772（2 vCPU / 4 GiB，一次）；crosvm 的客机网络修通（slirp DHCP `10.0.2.4/24`，需要 `0006` 与 `no_timer_check`），命令通道走 TCP 反连 shell，串口输入由 `0009` 提供、不再需要 `stdin=true`，客机内 UI 自动化已固定成 `tools/m0/scripts/crosvm-geekbench.script`；还差 gameDroid 侧的重复测量与宿主窗口的缩放/输入） |
+| M0 | 启动基线与对照 | crosvm 与 gameDroid 的 VMM 各自在 WHP 上启动预编译的 Cuttlefish x86_64_only 镜像，多核时钟稳定；记录启动时间、Geekbench、VM exit 次数、空闲 CPU 占用 | 进行中（多核时钟为有条件达成：现有证据是 Geekbench 5 的有效性，前提是跑分前关闭客机自动授时；没有独立的跨 vCPU 时钟测试，宿主 `W32Time` 停止、时钟落后网络时间约 13.8 s。两个 VMM 都完成启动：crosvm 28.5 s / gameDroid 25.5 s，本轮重测 crosvm 34–76 s；稳定空闲 CPU：crosvm 7.16% 单核 / gameDroid 7.58% 单核；VM exit 已采到 crosvm 的：Io 737,813 / MMIO 91,135 / CPUID 1,531（141.6 s 窗口），gameDroid 无等价统计；两个 VMM 的 Geekbench 5 都已采到：crosvm 三次中位数单核 978 / 多核 1871（959–1017 / 1827–1890），gameDroid 单核 502 / 多核 772（2 vCPU / 4 GiB，一次）；crosvm 的客机网络修通（slirp DHCP `10.0.2.4/24`，需要 `0006` 与 `no_timer_check`），命令通道走 TCP 反连 shell，串口输入由 `0009` 提供、不再需要 `stdin=true`，客机内 UI 自动化已固定成 `tools/m0/scripts/crosvm-geekbench.script`；还差 gameDroid 侧的重复测量与宿主窗口的缩放/输入） |
 | M1 | 真实 GPU 与底座决策 | gfxstream 在 NVIDIA、AMD、Intel 三类显卡上跑通 Vulkan 与 GLES；与 AVD、Google Play Games PC 对比跑分；按四项标准选定底座；评估多窗口方案与渲染器隔离 | 未开始 |
 | M2 | 自建镜像流水线 | 自动构建 AOSP 17：自编内核（Hyper-V 支持、无滴答、气球）、Digitalis、microG 补丁、系统裁剪、桌面窗口模式 | 未开始 |
 | M3 | 应用日常可用 | 单窗口下 Windows 输入法、音频与麦克风、网络、剪贴板、文件共享、APK 安装、应用模式动态内存；多窗口方案定案 | 未开始 |
@@ -31,7 +31,8 @@ M0 的判断标准是同一份基线数据，不是功能数量。两个 VMM 用
 - [x] 启动器脚手架与 `doctor` 在参考机器上通过（2026-11-25，记录见 [status/2026-11-25-environment.md](status/2026-11-25-environment.md)）
 - [x] 获取 Google 预编译的 Cuttlefish `aosp_cf_x86_64_only_phone` 镜像，固定构建 16968706 与校验和（见 [status/2026-11-25-m0-baseline.md](status/2026-11-25-m0-baseline.md)）
 - [x] 构建 crosvm 的 Windows 版本（WHP 后端，BSD-3-Clause 分支，构建脚本与补丁见 `tools/m0/` 与 `vmm/crosvm/`）
-- [x] 在 WHP 上启动该镜像，确认多核与时钟稳定：gameDroid 的 bvmm 已完成；crosvm 补齐 sensors 的两条宿主通道（`/dev/hvc18` control、`/dev/hvc19` data）后也到 `sys.boot_completed=1`（2026-11-25，见 [status/2026-11-25-m0-baseline.md](status/2026-11-25-m0-baseline.md)）
+- [x] 在 WHP 上启动该镜像：gameDroid 的 bvmm 已完成；crosvm 补齐 sensors 的两条宿主通道（`/dev/hvc18` control、`/dev/hvc19` data）后也到 `sys.boot_completed=1`（2026-11-25，见 [status/2026-11-25-m0-baseline.md](status/2026-11-25-m0-baseline.md)）
+- [ ] 多核时钟稳定：**有条件达成**——现有证据是 Geekbench 5 的有效性（客机墙钟与单调钟在测量窗口内保持同步），前提是跑分前关闭客机自动授时；没有独立的跨 vCPU 时钟测试，宿主 `W32Time` 停止、时钟落后网络时间约 13.8 s。缺宿主时钟同步与一次跨 vCPU 时钟测试，见 [status/2026-11-25-m0-baseline.md](status/2026-11-25-m0-baseline.md)
 - [x] 用 gameDroid 的 VMM 启动同一构建的镜像，2 vCPU / 4 GiB 下 `sys.boot_completed=1` 用时 31.5 s（同一方法重测为 25.5 s，见 [status/2026-11-25-m0-baseline.md](status/2026-11-25-m0-baseline.md)）
 - [x] 采集 crosvm 的 VM exit 次数：修掉统计打印里的死锁后，用控制套接字让 crosvm 干净退出即可打印；141.6 s 窗口（启动 + 60 s 空闲）Io 737,813 / MMIO 91,135 / CPUID 1,531（2026-11-25，补丁 `vmm/crosvm/0005-windows-exit-stats-deadlock.patch`，见 [status/2026-11-25-m0-baseline.md](status/2026-11-25-m0-baseline.md)）
 - [x] 采集 gameDroid 的 Geekbench：2 vCPU / 4 GiB 下 Geekbench 5.4.1 单核 502、多核 772（2026-11-25；需要先上滑解锁屏幕、把网卡改回 `eth2` 拿到 DHCP，再用宿主上的 204 服务让连通性验证通过，结果页见 [status/2026-11-25-geekbench5-gamedroid.png](status/2026-11-25-geekbench5-gamedroid.png)）

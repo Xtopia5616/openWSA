@@ -15,6 +15,7 @@ M0 的取镜像、构建 crosvm 与采集脚本。所有产物写到仓库外（
 | `console.py` | 驱动 crosvm 的客机 console shell，并在客机里拉起可靠通道（TCP 反连 shell 或 `/dev/hvc5` 上的 shell）：逐条命令、取回输出、取回二进制（截图）、记录时间点 |
 | `measure.ps1` | 启动前台 VMM，采集本轮启动时间、进程树空闲 CPU 与工作集，保存 JSON |
 | `benchmark.ps1` | 重置两套 VMM 的可写磁盘，交替跑 Geekbench 5，保存输入哈希和客机验证结果；跑分前关闭客机自动授时，记录本轮墙钟跳变 |
+| `host-clock.ps1` | 采样宿主时钟与网络时间的偏差、`W32Time` 的服务状态与启动类型，输出 JSON；`benchmark.ps1` 在每批开头调用一次，结果写进 `inputs.json` 的 `host_clock` |
 | `check-geekbench-result.ps1` | 用 Windows OCR 从结果截图读出单核、多核与 `Invalid` 提示，输出 JSON；PNG 与 gameDroid 的 PPM 都支持 |
 | `measurement.ps1` | `measure.ps1` 与 `benchmark.ps1` 共用的进程启动、日志跟踪、CPU 采样和退出统计函数，由脚本 dot-source，不单独运行 |
 | `logcat-host.py` | 把 crosvm 的 logcat 命名管道（virtio-console num=3）落盘，每行带宿主侧相对时间；配合 `run-direct.ps1 -LogcatPipe` 使用 |
@@ -150,6 +151,15 @@ TSC 频率 CPUID leaf，便于复现 2026-11-26 的计时器对照。
 Geekbench 据此把本轮标为 `Invalid`；根因与实测见状态文档的“Geekbench 计时器异常的根因”
 一节。
 
+跑分有两项测量前提：客机自动授时关闭，宿主时钟已同步。宿主的偏差经虚拟 RTC 原样带进
+客机，客机只要在测量窗口内校时，本轮就作废。两项前提都在材料里记录：客机侧是
+`benchmark.json` 的 `auto_detection_enabled` 与 `clock_step_ms`，宿主侧是 `inputs.json`
+的 `host_clock`。`host-clock.ps1` 用 `w32tm /stripchart` 采 NTP，站点 `Date` 头复核量级；
+默认时间源是 pool.ntp.org 与 ntp.aliyun.com，本机到 time.windows.com 的 UDP 123 会超时。
+偏差超过 1 s 时 `benchmark.ps1` 只告警，因为关闭自动授时后该轮仍然可用，但偏差要跟着
+材料一起走。恢复宿主同步需要管理员：`Set-Service W32Time -StartupType Automatic`、
+`Start-Service W32Time`、`w32tm /resync`。
+
 
 ## 当前结果
 
@@ -173,6 +183,9 @@ Geekbench 据此把本轮标为 `Invalid`；根因与实测见状态文档的“
 - crosvm 的 Geekbench 5 已采到三次：单核 978 / 1017 / 959、多核 1890 / 1871 / 1827
   （2 vCPU / 4 GiB），中位数 978 / 1871。走 `scripts/crosvm-geekbench.script`：ttyS0
   只做一行引导，命令与截图都走 TCP 反连 shell；第 3 次记了宿主负载。
+- 多核时钟为有条件达成：没有独立的跨 vCPU 时钟测试，现有证据是 Geekbench 5 的有效性，
+  前提是跑分前关闭客机自动授时；宿主 `W32Time` 停止、时钟落后网络时间约 13.8 s
+  （`host-clock.ps1` 于 2026-11-26 采样）。
 - 冷启动到可操作已采：crosvm 用 logcat（virtio-console num=3，`logcat-host.py`）打点，
   home resumed 约 38 s（框架层判定）；gameDroid 为 boot 46.6 s + Settings
   `am start -W` 3.1 s。crosvm 的 GPU 窗口在宿主上仍是隐藏的 1×1，"可操作"还不是窗口

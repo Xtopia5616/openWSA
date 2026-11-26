@@ -8,6 +8,8 @@
     CrosvmDiskSpec 是 CompositeDisk 文本 proto，组件路径须为绝对路径。
     HostAddress 是 gameDroid NAT 可访问的本机 IPv4 地址。
     跑分前关闭客机自动授时；每轮记录客机墙钟跳变，跳变超过 1 s 或授时没有关闭时该轮无效。
+    批次开头用 host-clock.ps1 采样宿主时钟偏差与 W32Time 状态，写进 inputs.json 的
+    host_clock；偏差超过容差时告警，不改变本轮是否计入。
 #>
 [CmdletBinding()]
 param(
@@ -26,6 +28,7 @@ param(
     [ValidateRange(1,30)][int]$Repeats = 3,
     [ValidateSet('crosvm','gamedroid')][string[]]$VmmOrder = @('crosvm','gamedroid'),
     [switch]$CalibratedTsc,
+    [switch]$SkipHostClock,
     [string]$LogDir = '.m0/logs/geekbench'
 )
 
@@ -65,6 +68,18 @@ $hashes = [ordered]@{}
 foreach ($name in ($components.Keys | Sort-Object)) {
     $hashes[$name] = (Get-FileHash -LiteralPath $components[$name]).Hash
 }
+$hostClock = $null
+if (-not $SkipHostClock) {
+    try {
+        $hostClock = & (Join-Path $PSScriptRoot 'host-clock.ps1') -Samples 2 | ConvertFrom-Json
+    } catch {
+        Write-Warning "宿主时钟采样失败：$($_.Exception.Message)"
+    }
+}
+if ($hostClock -and $null -ne $hostClock.offset_seconds -and -not $hostClock.within_tolerance) {
+    Write-Warning ("宿主时钟与网络时间相差 {0} s，超过 {1} s 容差；客机自动授时已关闭，这一轮照常计入，偏差随 inputs.json 保留。" -f
+        $hostClock.offset_seconds, $hostClock.tolerance_seconds)
+}
 $manifest = [ordered]@{
     archive = (Get-Item -LiteralPath $Archive).Name
     archive_sha256 = (Get-FileHash -LiteralPath $Archive).Hash
@@ -73,6 +88,7 @@ $manifest = [ordered]@{
     crosvm_sha256 = (Get-FileHash -LiteralPath $Crosvm).Hash
     gamedroid_sha256 = (Get-FileHash -LiteralPath $GameDroid).Hash
     initial_writable_sha256 = $hashes
+    host_clock = $hostClock
     crosvm_calibrated_tsc = [bool]$CalibratedTsc
     cpus = 2
     memory_mib = 4096
