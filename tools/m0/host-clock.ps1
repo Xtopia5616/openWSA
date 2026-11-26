@@ -113,7 +113,7 @@ if ($offsetSamples.Count -gt 0) {
     within_tolerance = if ($null -eq $offset) { $null } else { [math]::Abs([double]$offset) -le $ToleranceSeconds }
     ntp = $ntp
     http_date = $http
-    remediation = 'Start-Service W32Time; w32tm /resync（需要管理员权限）'
+    remediation = 'Start-Service W32Time; w32tm /resync；默认时间源不可达时用 w32tm /config /manualpeerlist:"ntp.aliyun.com,0x9" /syncfromflags:manual /update（需要管理员权限）'
 } | ConvertTo-Json -Depth 5 | ForEach-Object {
     if ($OutFile) { Set-Content -LiteralPath $OutFile -Value $_ }
     $_

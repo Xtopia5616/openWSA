@@ -158,7 +158,8 @@ Geekbench 据此把本轮标为 `Invalid`；根因与实测见状态文档的“
 默认时间源是 pool.ntp.org 与 ntp.aliyun.com，本机到 time.windows.com 的 UDP 123 会超时。
 偏差超过 1 s 时 `benchmark.ps1` 只告警，因为关闭自动授时后该轮仍然可用，但偏差要跟着
 材料一起走。恢复宿主同步需要管理员：`Set-Service W32Time -StartupType Automatic`、
-`Start-Service W32Time`、`w32tm /resync`。
+`Start-Service W32Time`、`w32tm /resync`。本机在 2026-11-26 10:44 执行过一次，偏差从
+13.83 s 降到 0.06 s 以内，服务状态 Leap 0、层次 3。
 
 
 ## 当前结果
@@ -184,8 +185,8 @@ Geekbench 据此把本轮标为 `Invalid`；根因与实测见状态文档的“
   （2 vCPU / 4 GiB），中位数 978 / 1871。走 `scripts/crosvm-geekbench.script`：ttyS0
   只做一行引导，命令与截图都走 TCP 反连 shell；第 3 次记了宿主负载。
 - 多核时钟为有条件达成：没有独立的跨 vCPU 时钟测试，现有证据是 Geekbench 5 的有效性，
-  前提是跑分前关闭客机自动授时；宿主 `W32Time` 停止、时钟落后网络时间约 13.8 s
-  （`host-clock.ps1` 于 2026-11-26 采样）。
+  前提是跑分前关闭客机自动授时；宿主时钟已于 2026-11-26 恢复同步，`host-clock.ps1`
+  复测偏差 0.06 s 以内。
 - 冷启动到可操作已采：crosvm 用 logcat（virtio-console num=3，`logcat-host.py`）打点，
   home resumed 约 38 s（框架层判定）；gameDroid 为 boot 46.6 s + Settings
   `am start -W` 3.1 s。crosvm 的 GPU 窗口在宿主上仍是隐藏的 1×1，"可操作"还不是窗口
