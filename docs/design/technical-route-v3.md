@@ -15,7 +15,7 @@
 | 系统镜像 | 自建 AOSP 构建，参考 Cuttlefish 和 gameDroid，按性能需要深度定制 |
 | 32 位应用 | 不支持，镜像只含 64 位（x86_64_only） |
 | ARM 翻译 | 默认集成开源的 Digitalis（arm64 → x86_64）；libndk_translation 由用户自行提取，作为可选兼容包 |
-| VMM 底座 | 首选 crosvm；M0 同时跑 gameDroid 的 VMM 作对照，M1 结束后按数据定案 |
+| VMM 底座 | 已定案 crosvm；M0 用 gameDroid 的 VMM 作对照，M1 按四项标准定案（[ADR-0002](../adr/0002-vmm-base-selection.md)） |
 | 内存 | 两种模式：应用模式动态归还内存，游戏模式固定内存并全量预映射 |
 | Play Integrity | 不尝试通过，也不做绕过（理由见第 8 节） |
 | 应用自带的模拟器检测 | 只提供机型外观配置，不隐藏虚拟机特征，不对抗检测（见 4.2 节） |
@@ -108,13 +108,13 @@ WHP 的特点是：VM exit 默认会从 Hypervisor 一路回到用户态的 VMM 
 
 | 候选 | 优点 | 不足 |
 |---|---|---|
-| **crosvm（首选）** | 原生支持 Cuttlefish 和 gfxstream；Rust；Google 在 Windows 产品中使用 | 上述 WHP 优化是否已具备，以及 Windows 上 gfxstream 是否可用，都没有公开证据 |
-| gameDroid 的 VMM（M0 对照） | 已在 Windows 上跑通游戏；输入映射与它天然配套 | 面向游戏和预编译镜像设计，能否承载自建镜像、多窗口和动态内存待评估；维护节奏取决于上游 |
+| **crosvm（已定案）** | 原生支持 Cuttlefish 和 gfxstream；Rust；Google Play Games on PC 的开发版也使用 crosvm | 第 2.2 节的 WHP 优化仍需逐项实现；gfxstream、多 scanout、气球和受限 GPU 进程已在参考机验证 |
+| gameDroid 的 VMM（M0 对照） | 已在 Windows 上跑通游戏；输入映射与它天然配套 | 面向游戏和预编译镜像设计；固定单 scanout，未实现气球；维护节奏取决于上游 |
 | OpenVMM（微软开源） | WHP 集成最深，Hyper-V 特性由 Hypervisor 直接处理；支持 virtio 和 VMBus | 没有 virtio-gpu，要自己移植 gfxstream（rutabaga_gfx）；有第三方报告其 vsock、virtio-net 与旧内核存在兼容问题 |
 | tinyvmm | 小巧，WHP 低开销技巧齐全，适合当参考实现 | 个人项目，不适合当底座 |
 | AEMU | Windows + WHPX + gfxstream 已成熟 | QEMU 老分支，庞大，只认 goldfish 镜像，难以优化 |
 
-路线：M0 用 crosvm 和 gameDroid 的 VMM 各启动同一个镜像，记录同一组基线数据。M1 结束时做底座决策，比较四项：GPU 是否跑通、CPU 与 GPU 跑分、代码是否便于加入 2.2 节的优化、能否支持多 scanout 和气球设备。之后把 2.2 节的优化逐项落地，每项单独测收益，能回馈上游的就回馈。如果两者在 Windows 上的 gfxstream 都不可用，再评估“OpenVMM + 移植 gfxstream”，最后的退路是 AEMU。
+路线：M0 用 crosvm 和 gameDroid 的 VMM 各启动同一个镜像，记录同一组基线数据。M1 已按四项标准定案 crosvm：GPU 是否跑通、CPU 与 GPU 跑分、代码是否便于加入 2.2 节的优化、能否支持多 scanout 和气球设备，结果见 [ADR-0002](../adr/0002-vmm-base-selection.md)。之后把 2.2 节的优化逐项落地，每项单独测收益，能回馈上游的就回馈。“OpenVMM + 移植 gfxstream”与 AEMU 仍是后备，不因定案启动。
 
 ### 2.4 内存：两种模式
 
@@ -305,7 +305,7 @@ M0 和 M1 决定整条路线能否成立，建议先只做这两项，同时并�
 | 平台 | Windows | Linux + Windows | 只做 Windows，集成更深 |
 | 镜像 | 闭源定制 | Google 预编译镜像 | 自建，深度定制内核和系统 |
 | ARM 翻译 | 内置，闭源 | 仅用户自选的闭源库 | 默认开源 Digitalis，闭源库可选 |
-| 虚拟化优化 | 未公开 | 自研 VMM | M1 后选定底座，再做 WHP 低开销优化 |
+| 虚拟化优化 | 未公开 | 自研 VMM | 已定案 crosvm，再做 WHP 低开销优化 |
 | 内存 | 固定 | 固定 | 应用模式动态归还，游戏模式固定 |
 | 桌面集成 | 无 | 无 | 每应用窗口、输入法、通知、剪贴板等 |
 | Play Integrity | 有虚拟完整性 | 无 | 无 |

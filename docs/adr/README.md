@@ -5,7 +5,7 @@
 | 编号 | 决策 | 状态 |
 |---|---|---|
 | [ADR-0001](0001-windows-11-x86_64.md) | 宿主平台限定为 Windows 11 x86_64 | 已接受 |
-| [ADR-0002](0002-vmm-base-selection.md) | VMM 底座 crosvm 首选，M0 对照，M1 定案 | 已接受，候选待 M1 定案 |
+| [ADR-0002](0002-vmm-base-selection.md) | VMM 底座定为 crosvm | 已接受 |
 | [ADR-0003](0003-aosp-image-x86_64-only.md) | 自建 AOSP 17 镜像，x86_64_only | 已接受 |
 | [ADR-0004](0004-arm-translation-digitalis.md) | ARM 翻译默认 Digitalis，libndk 由用户自备 | 已接受 |
 | [ADR-0005](0005-memory-modes.md) | 应用模式动态归还，游戏模式固定配额 | 已接受，归还效果待验证 |

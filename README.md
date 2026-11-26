@@ -15,7 +15,7 @@ OpenWSA 让安卓应用在 Windows 11 上以接近原生的性能运行：每个
 | 系统镜像 | 自建 AOSP 17，设备树派生自 Cuttlefish 的 `aosp_cf_x86_64_only_phone` |
 | 32 位应用 | 不支持，镜像为 x86_64_only |
 | ARM 翻译 | 默认 Digitalis；libndk_translation 由用户自行提取，作为可选兼容包 |
-| VMM 底座 | 首选 crosvm；M0 与 gameDroid 的 VMM 对照，M1 定案 |
+| VMM 底座 | 已定案 crosvm（[ADR-0002](docs/adr/0002-vmm-base-selection.md)） |
 | 内存 | 应用模式动态归还，游戏模式固定配额并全量预映射 |
 | Play Integrity | 不尝试通过，不绕过 |
 | 模拟器检测 | 只提供机型外观配置，不隐藏虚拟机特征 |
@@ -53,7 +53,7 @@ OpenWSA 让安卓应用在 Windows 11 上以接近原生的性能运行：每个
 | 架构决策记录 | 9 项，见 [docs/adr/README.md](docs/adr/README.md) |
 | 启动器脚手架与 `openwsa doctor` | 已完成，2026-11-25 |
 | M0：crosvm 与 gameDroid VMM 的 WHP 基线 | 进行中：两个 VMM 都完成启动（crosvm 28.5 s / gameDroid 25.5 s，本轮重测 crosvm 34–76 s），稳定空闲 CPU 7.16% / 7.58% 单核；多核时钟已达成（跨 vCPU 测试：速率差 ≤0.04 ppm、读数差 ≤0.4 µs；Geekbench 以关闭客机自动授时为前提；宿主时钟已同步，见状态文档）；crosvm 的 VM exit 已可采（Io 737,813 / MMIO 91,135 / CPUID 1,531，141.6 s 窗口，需要 `vmm/crosvm/0005-windows-exit-stats-deadlock.patch`）；两个 VMM 的 Geekbench 5 都已采到：crosvm 三次中位数单核 978 / 多核 1871（959–1017 / 1827–1890），gameDroid 单核 502 / 多核 772（2 vCPU / 4 GiB，同一 APK 与镜像）；crosvm 的客机网络已修通（`0006` 修掉 Windows net 队列启动的 bug，slirp DHCP `10.0.2.4/24`），命令通道改走 TCP 反连 shell，ttyS0 输入由 `vmm/crosvm/0009-windows-serial-input.patch` 提供、不再需要 `stdin=true`，客机内 UI 自动化固定成 `tools/m0/scripts/crosvm-geekbench.script`；冷启动到可操作已用客机 logcat 打点（crosvm home resumed ≈38 s，gameDroid boot + Settings 3.1 s，框架层判定）；窗口几何与输入已打通（`0010` 按工作区缩放居中，`-WindowTouch` 后手势能进客机）；还差一轮同方法的交替 Geekbench 复测，见 [status/2026-11-25-m0-baseline.md](docs/status/2026-11-25-m0-baseline.md) |
-| M1：gfxstream 与 VMM 底座定案 | 进行中。Intel 上两种 VMM 通过 Vulkan 与 GLES，已有 AVD 和原生 Windows 的 GLES 对照。crosvm 已验证 scanout 热插拔、受限 GPU 子进程和 WHP 回报页复用。参考机之外的显卡不再列入 M1 完成条件，改由 [GPU 兼容性矩阵](docs/gpu-compatibility.md)跟踪。见 [M1 VMM 评估](docs/status/2026-11-26-m1-vmm.md) |
+| M1：gfxstream 与 VMM 底座定案 | 进行中，仅剩 Google Play Games PC 对照。Intel 上两种 VMM 通过 Vulkan 与 GLES，已有 AVD 和原生 Windows 的 GLES 对照。crosvm 已验证 scanout 热插拔、受限 GPU 子进程和 WHP 回报页复用；四项标准已满足，[ADR-0002](docs/adr/0002-vmm-base-selection.md) 已定案 crosvm。参考机之外的显卡不再列入 M1 完成条件，改由 [GPU 兼容性矩阵](docs/gpu-compatibility.md)跟踪。见 [M1 VMM 评估](docs/status/2026-11-26-m1-vmm.md) |
 
 参考机器（Intel Arc 核显、WHP 已启用）的探测结果记录在 [docs/status/2026-11-25-environment.md](docs/status/2026-11-25-environment.md)。这台机器也是显卡适配的验收基线，其他显卡的结果记录在 [GPU 兼容性矩阵](docs/gpu-compatibility.md)。
 
