@@ -31,6 +31,7 @@ OpenWSA 的 crosvm Windows 分支说明。源码在独立仓库，许可证 BSD-
 | `0007-windows-gpu-display-show-window.patch` | windowed 窗口以 `size2(1, 1)` 且不带 `WS_VISIBLE` 创建，负责调整尺寸与显示的 `WindowManager` 在开源树里是 `NoopWindowManager`（`show()` 没有调用者）。补丁在 WndProc 线程的 `Surface::new` 里按 `DisplayProperties` 算客户区，`get_adjusted_window_rect` 之后 `set_pos(..., SWP_NOACTIVATE \| SWP_NOZORDER \| SWP_SHOWWINDOW)`，scanout 0 的窗口因此可见 |
 | `0008-windows-gpu-display-dib-present.patch` | 补齐 Windows 2D 的 `framebuffer()` 和 `flip()`。GPU worker 写后缓冲并交换完成的帧，窗口线程用 `WM_PAINT` / `StretchDIBits` 呈现，缩放和触控共用等比区域。0008 还把 0007 的 `show_window_for_display` 改成可缩放窗口并加 `SWP_FRAMECHANGED`，所以单独应用 0007 时窗口仍是固定尺寸 |
 | `0009-windows-serial-input.patch` | Windows 的 8250 串口宿主到客机输入：`arch/src/serial/sys/windows.rs` 原来用一条 20 ms 轮询的同步 `ReadFile` 读重叠管道，实测整行会丢；它与设备侧的读者抢同一个管道实例，一行命令会被拆进两条队列。补丁删掉那条轮询读者，改由 `devices/src/serial/sys/windows.rs` 里的阻塞重叠读线程独占读取，按字节送进 UART。`--serial` 不再需要 `stdin=true`（该参数会关掉 `arch` 的读者，现在会关掉唯一读者） |
+| `0011-windows-firmware-block-devices.patch` | Windows vhost-user 块设备传递 `--block` 的 PCI 地址。BIOS 启动时，前端按块后端默认的 256 项声明队列容量，U-Boot 可探测三块磁盘 |
 
 这些补丁只用于 M0 实验，每个问题都应作为独立修复回馈上游或替换成正式实现。
 
@@ -45,14 +46,15 @@ OpenWSA 的 crosvm Windows 分支说明。源码在独立仓库，许可证 BSD-
 
 ```powershell
 .\run-cuttlefish.ps1 -Crosvm ..\..\.m0\src\crosvm\target\release\crosvm.exe `
-    -InstanceDir D:\cf\cuttlefish\instances\cvd-1 -LogDir D:\cf\logs
+    -InstanceDir D:\cf\cuttlefish\instances\cvd-1 -LogDir D:\cf\logs `
+    -DisableSandbox -ReadOnlyDisks
 ```
 
-已知问题：U-Boot 启动时找不到 `virtio 1` 上的 `uboot_env` 分区，报
-`No supplementary environment`，随后
-`verified_boot_android virtio 0#misc` 报 `Failed to get blk device with dev_num: 1`。
-Linux 上的 crosvm 没有这个问题，说明设备编号在 WHP 路径上与 Cuttlefish 的
-启动脚本不一致。这条路径在 M0 中未打通。
+Linux 的 Cuttlefish 按 OS 盘、持久盘、SD 卡的顺序挂载。应用 `0011` 后，WHP 上的
+U-Boot 也能枚举三块磁盘。分区诊断确认 `virtio 0` 有 `misc`、`virtio 1` 有
+`uboot_env`、`virtio 2` 是 SD 卡。原版固件已进入 Android Verified Boot，
+随后因当前启动器未接 Cuttlefish 的 OEM lock 控制台而重置。
+`-ReadOnlyDisks` 用于复查该阶段，会只读挂载三个块设备并复制 pflash 到日志目录。
 
 ### 直连内核（M0 实际使用的启动方式）
 

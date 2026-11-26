@@ -8,8 +8,8 @@
     virtio-blk 和两路串口。Windows 下 crosvm 需要 run-mp；直连内核的路径不在
     这个脚本里。
 
-    已知问题见 README：U-Boot 找不到 virtio 1 上的 uboot_env，这条路径在 M0
-    中没有完成 Android 启动。脚本保留下来是为了继续排查和对照。
+    使用 0011 补丁构建的 crosvm 可在 virtio 1 上读取 uboot_env。当前 AVB
+    还需要 Cuttlefish 的 OEM lock 宿主服务。
 
 .PARAMETER Crosvm
     crosvm.exe 路径。
@@ -23,6 +23,9 @@
 .PARAMETER LogDir
     输出目录。
 
+.PARAMETER ReadOnlyDisks
+    只读挂载三块 virtio-blk，并在日志目录使用 pflash 的副本。
+
 .PARAMETER Seconds
     运行多少秒后强制结束；0 表示一直运行到进程退出。
 #>
@@ -34,7 +37,8 @@ param(
     [string]$LogDir = (Join-Path (Get-Location) 'crosvm-logs'),
     [int]$Cpus = 2,
     [int]$MemoryMiB = 4096,
-    [int]$Seconds = 60,
+    [ValidateRange(0,2147483)][int]$Seconds = 60,
+    [switch]$ReadOnlyDisks,
     [switch]$DisableSandbox,
     [switch]$ExitStats
 )
@@ -46,16 +50,26 @@ if (-not $Bootloader) {
 }
 $Bootloader = (Resolve-Path $Bootloader).Path
 New-Item -ItemType Directory -Force $LogDir | Out-Null
+$LogDir = (Resolve-Path -LiteralPath $LogDir).Path
+$pflash = Join-Path $InstanceDir 'pflash.img'
+$blockOptions = ''
+if ($ReadOnlyDisks) {
+    $copy = Join-Path $LogDir "pflash-$([guid]::NewGuid().ToString('N')).img"
+    Copy-Item -LiteralPath $pflash -Destination $copy
+    $pflash = $copy
+    # The Windows backend cannot mark a file sparse through a read-only handle.
+    $blockOptions = ',ro=true,sparse=false'
+}
 
 $args = @(
     '--log-level', 'INFO', 'run-mp',
     '--logs-directory', $LogDir,
     '--cpus', "$Cpus", '--mem', "$MemoryMiB",
     '--bios', $Bootloader,
-    '--pflash', "path=$(Join-Path $InstanceDir 'pflash.img')",
-    '--block', "path=$(Join-Path $InstanceDir 'overlay.img'),pci-address=00:13.0",
-    '--block', "path=$(Join-Path $InstanceDir 'persistent_composite.img'),pci-address=00:14.0",
-    '--block', "path=$(Join-Path $InstanceDir 'sdcard.img'),pci-address=00:15.0",
+    '--pflash', "path=$pflash",
+    '--block', "path=$(Join-Path $InstanceDir 'overlay.img'),pci-address=00:13.0$blockOptions",
+    '--block', "path=$(Join-Path $InstanceDir 'persistent_composite.img'),pci-address=00:14.0$blockOptions",
+    '--block', "path=$(Join-Path $InstanceDir 'sdcard.img'),pci-address=00:15.0$blockOptions",
     '--serial', "hardware=virtio-console,num=1,type=file,path=$(Join-Path $LogDir 'console.log'),console=true",
     '--serial', "hardware=serial,num=1,type=file,path=$(Join-Path $LogDir 'early.log'),earlycon=true"
 )
@@ -69,8 +83,7 @@ foreach ($a in $args) { [void]$psi.ArgumentList.Add($a) }
 $process = [System.Diagnostics.Process]::Start($psi)
 Write-Host "crosvm pid $($process.Id)，日志 $LogDir"
 
-if ($Seconds -gt 0) {
-    Start-Sleep -Seconds $Seconds
+if ($Seconds -gt 0 -and -not $process.WaitForExit($Seconds * 1000)) {
     & taskkill.exe /PID $process.Id /T /F 2>$null | Out-Null
     Write-Host "已结束（$Seconds 秒）"
 } else {

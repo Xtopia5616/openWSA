@@ -1,0 +1,59 @@
+diff --git a/devices/device_virtio_block/src/asynchronous.rs b/devices/device_virtio_block/src/asynchronous.rs
+index d89981fcf..2d058a17f 100644
+--- a/devices/device_virtio_block/src/asynchronous.rs
++++ b/devices/device_virtio_block/src/asynchronous.rs
+@@ -91,7 +91,7 @@ use crate::interrupt_coalescer::InterruptCoalescer;
+ use crate::sys::*;
+ use crate::DiskOption;
+ 
+-const DEFAULT_QUEUE_SIZE: u16 = 256;
++pub const DEFAULT_QUEUE_SIZE: u16 = 256;
+ const DEFAULT_NUM_QUEUES: u16 = 16;
+ 
+ const SECTOR_SHIFT: u8 = 9;
+diff --git a/src/sys/windows.rs b/src/sys/windows.rs
+index 75844fb2c..10caa4aa5 100644
+--- a/src/sys/windows.rs
++++ b/src/sys/windows.rs
+@@ -250,15 +250,19 @@ type DeviceResult<T = VirtioDeviceStub> = Result<T>;
+ fn create_vhost_user_block_device(
+     cfg: &Config,
+     connection: Connection,
++    pci_address: Option<devices::PciAddress>,
+     vm_evt_wrtube: SendTube,
+ ) -> DeviceResult {
++    // Firmware allocates the advertised ring up front for each disk.
++    let max_queue_size = matches!(cfg.executable_path, Some(Executable::Bios(_)))
++        .then_some(device_virtio_block::asynchronous::DEFAULT_QUEUE_SIZE);
+     let dev = virtio::VhostUserFrontend::new(
+         virtio::DeviceType::Block,
+         virtio::base_features(cfg.protection_type),
+         connection,
+         vm_evt_wrtube,
+-        None,
+-        None,
++        max_queue_size,
++        pci_address,
+         /* is_remote_backend= */ true,
+     )
+     .exit_context(
+@@ -436,12 +440,17 @@ fn create_virtio_devices(
+         cfg.block_vhost_user_tube.len(),
+         cfg.disks_auto_vhost_user.len()
+     );
+-    for _disk in &cfg.disks_auto_vhost_user {
++    for disk in &cfg.disks_auto_vhost_user {
+         let disk_device_tube = cfg.block_vhost_user_tube.remove(0);
+         let connection = Connection::from(disk_device_tube);
+         devs.push((
+             "block",
+-            create_vhost_user_block_device(cfg, connection, vm_evt_wrtube.try_clone()?)?,
++            create_vhost_user_block_device(
++                cfg,
++                connection,
++                disk.pci_address,
++                vm_evt_wrtube.try_clone()?,
++            )?,
+         ));
+     }
+ 

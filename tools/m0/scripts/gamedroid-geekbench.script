@@ -1,5 +1,5 @@
 # Use the same pre-seeded userdata and already accepted EULA as crosvm.
-# The runner substitutes HOST and PORT with the address of the host's HTTP 204 endpoint.
+# The runner expands the network setup after automatic time detection is disabled.
 #
 # 跑分期间客机应用网络时间会让墙钟前跳，而 Geekbench 的参考计时取自 time()，本轮就会
 # 被标为 Invalid。点击 RUN 之前关闭自动授时，结果页之后取回时钟状态。
@@ -7,20 +7,13 @@ shell getprop ro.build.fingerprint
 shell su 0 sha256sum "$(pm path com.primatelabs.geekbench5 | cut -d: -f2)"
 shell su 0 settings put global stay_on_while_plugged_in 7; input keyevent 224
 wait 4
-shell wm dismiss-keyguard; input keyevent 82
-swipe 360 1100 360 300 400
-wait 4
-shell dumpsys window | grep mCurrentFocus | grep -q com.android.launcher3 && echo M0_""UNLOCKED
-expect M0_UNLOCKED 10
+# 上滑解锁偶发失败：慢启动时桌面还没接管焦点就检查，会错过一次。同一手势重试几次，
+# 已知在桌面时重试只会打开应用抽屉，不影响后面的 am start。
+shell for i in 1 2 3 4; do wm dismiss-keyguard; input keyevent 82; input swipe 360 1100 360 300 400; sleep 4; dumpsys window | grep mCurrentFocus | grep -q com.android.launcher3 && echo M0_""UNLOCKED && break; done
+expect M0_UNLOCKED 40
 shell su 0 cmd time_detector set_auto_detection_enabled false
 shell settings get global auto_time
-shell su 0 ip link set buried_eth2 down; su 0 ip link set buried_eth2 name eth2; su 0 ip link set eth2 up
-wait 12
-shell su 0 settings put global captive_portal_http_url http://HOST:PORT/generate_204; su 0 settings put global captive_portal_https_url http://HOST:PORT/generate_204; su 0 settings put global captive_portal_mode 1
-shell su 0 ip link set eth2 down; sleep 2; su 0 ip link set eth2 up
-wait 22
-shell dumpsys connectivity | grep -q VALIDATED && echo M0_""VALIDATED
-expect M0_VALIDATED 30
+# M0_NETWORK_SETUP
 shell am start -W -n com.primatelabs.geekbench5/com.primatelabs.geekbench.HomeActivity
 wait 6
 shell dumpsys window | grep mCurrentFocus | grep -q com.primatelabs.geekbench.HomeActivity && echo M0_""HOME

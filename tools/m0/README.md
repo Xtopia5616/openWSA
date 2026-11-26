@@ -24,7 +24,8 @@ M0 的取镜像、构建 crosvm 与采集脚本。所有产物写到仓库外（
 | `logcat-host.py` | 把 crosvm 的 logcat 命名管道（virtio-console num=3）落盘，每行带宿主侧相对时间；配合 `run-direct.ps1 -LogcatPipe` 使用 |
 | `logcat-timeline.py` | 从 logcat 落盘文件里挑出冷启动关键点：开屏、FallbackHome 首次显示、`sys.boot_completed=1`、home resumed |
 | `net204.py` | 对任何路径返回 204 的 HTTP 服务；把 `captive_portal_http_url` 指过去，让 Android 的连通性验证通过（gameDroid 的 NAT 上默认探测只到 `PARTIAL_CONNECTIVITY`） |
-| `scripts/gamedroid-geekbench.script` | gameDroid 的 Geekbench 5 客机步骤，包含解锁、关闭自动授时、网络验证、运行 CPU 测试和结果页确认 |
+| `check-gamedroid-network.ps1` | 启动实验客机，检查 eth2 DHCP、Android 连通性验证和公网 TCP |
+| `scripts/gamedroid-geekbench.script` | gameDroid 的 Geekbench 5 客机步骤，包含解锁、关闭自动授时、运行 CPU 测试和结果页确认 |
 | `scripts/crosvm-boot.script` | crosvm 上开可靠命令通道：等开机、探到 ttyS0 输入可用、一行引导拉起 TCP 反连 shell |
 | `scripts/crosvm-geekbench.script` | crosvm 的 Geekbench 5 客机步骤，包含解锁、关闭自动授时、运行 CPU 测试和结果页确认 |
 | `cuttlefish.lock.json` | 镜像构建号、大小与 SHA-256；M0 数据只对同一构建可比 |
@@ -123,6 +124,25 @@ crosvm 用 `run-direct.ps1 -ExitStats -StopAfterIdleSeconds 120 -SampleSeconds 6
 `-QuietSerial`。启动 I/O 对照用同样的磁盘初始副本和 `-StopAtBoot`，统计范围含
 启动标记到有序退出之间的活动。稳定空闲 CPU 另用同样的稳定等待和采样窗口重跑。
 
+## 客机网络
+
+crosvm 的 `console.py` 在执行 `netshell` 时检测 `buried_eth0`，将其恢复为
+`eth0` 并拉起接口，让 Android 的 EthernetTracker 启动 DHCP。客机脚本可以直接用
+`netshell` 建立反连通道。
+
+gameDroid 的跑分与独立网络检查共用 `scripts/gamedroid-network.script`。宿主起
+HTTP 204 服务，客机配置验证 URL、恢复 `buried_eth2` → `eth2`，等待 IPv4
+和 eth2 的 `VALIDATED` 状态。单独检查时，在仓库根目录执行：
+
+```powershell
+.\tools\m0\check-gamedroid-network.ps1 -GameDroid $GameDroid `
+    -Prepared $GameDroidPreparedCopy -HostAddress $HostLanAddress
+```
+
+`-Prepared` 使用实验副本，包含 `os.layout` 声明的可写组件。
+公网检查从客机直连 `1.1.1.1:80`，请求 `/cdn-cgi/trace`，确认返回 301 和对应的
+HTTPS 跳转地址。每轮保留客机 IPv4、路由和 HTTP 响应头。
+
 ## Geekbench
 
 使用 Geekbench 5.4.1（`com.primatelabs.geekbench5`，APK SHA-256
@@ -144,7 +164,9 @@ crosvm 用 `run-direct.ps1 -ExitStats -StopAfterIdleSeconds 120 -SampleSeconds 6
 脚本输出、结果截图和 `benchmark.json`。Windows OCR 从截图读出单核、多核和 `Invalid`
 提示。截图无法读分或 Geekbench 判定计时异常时，该轮不进入基线。批次的 `inputs.json` 记录归档、VMM、APK 和可写初始
 磁盘的 SHA-256。默认交替运行各三轮。`-CalibratedTsc` 让本轮 crosvm 提供校准过的
-TSC 频率 CPUID leaf，便于复现 2026-11-26 的计时器对照。
+TSC 频率 CPUID leaf，便于复现 2026-11-26 的计时器对照。crosvm 的启动观察窗口是
+180 s（宿主负载高时启动可达 90 s 以上）；gameDroid 的上滑解锁在同一手势上最多重试
+4 次，避免慢启动时错过一次焦点检查。
 
 两个客机脚本在点击 RUN 之前执行 `cmd time_detector set_auto_detection_enabled false`，
 结果页之后取回 `dumpsys time_detector` 的配置与建议历史，以及 `logcat` 里的
@@ -193,15 +215,16 @@ base64 推进客机的 `/data/local/tmp`，校验 SHA-256 后执行：
 - crosvm 的 ttyS0 命令通道：`0009` 让设备侧的一条阻塞重叠读线程独占命名管道，删掉了
   `arch` 里那条 20 ms 轮询读者，`--serial` 不再需要 `stdin=true`。实测开机后按 1 s
   间隔连发 6 行全部执行（`.m0/logs/ser4`），可以直接驱动客机里的测量脚本。
-- gameDroid 的 Geekbench 5 已采到：单核 502 / 多核 772（2 vCPU / 4 GiB）。跑通需要
-  先上滑解锁屏幕、把 `buried_eth2` 改回 `eth2` 拿到 DHCP，再用宿主上的 204 服务
-  （`net204.py` + `captive_portal_http_url`）让连通性验证通过。
+- 两个 VMM 的 Geekbench 5 已按同一方法交替复测（2026-11-26，两批各 6 轮）：crosvm 6 轮有效、中位单核 942 / 多核 1777（926–1137 / 1739–1861），gameDroid 5 轮有效、中位单核 893 / 多核 1844（868–943 / 1808–1960），两者基本持平。此前 gameDroid 的单次 502 / 772 没有复现，按离群样本处理。证据见
+  [`docs/status/2026-11-25-m0-baseline.md`](../../docs/status/2026-11-25-m0-baseline.md) 的“2026-11-26 最终交替复测”一节。
+- gameDroid 的 Geekbench 5 跑通需要先上滑解锁屏幕、把 `buried_eth2` 改回 `eth2` 拿到 DHCP，再用宿主上的 204 服务（`net204.py` + `captive_portal_http_url`）让连通性验证通过；这些步骤已并入 `scripts/gamedroid-geekbench.script` 与 `gamedroid-network.ps1`。
 - crosvm 的客机网络已修通：`0006` 修掉 Windows vhost-user net 队列启动的单行 bug 后，
   slirp 的 DHCP 给出 `10.0.2.4/24`；需要 `no_timer_check`，并把 `buried_eth0` 改回
   `eth0` 才能被 EthernetTracker 接管。
-- crosvm 的 Geekbench 5 已采到三次：单核 978 / 1017 / 959、多核 1890 / 1871 / 1827
-  （2 vCPU / 4 GiB），中位数 978 / 1871。走 `scripts/crosvm-geekbench.script`：ttyS0
-  只做一行引导，命令与截图都走 TCP 反连 shell；第 3 次记了宿主负载。
+- crosvm 的 Geekbench 5 最早在 2026-11-25 采到三次：单核 978 / 1017 / 959、多核
+  1890 / 1871 / 1827（2 vCPU / 4 GiB），中位数 978 / 1871；2026-11-26 的交替复测
+  已用新数据替代这三个单点，见上一条。通路是 `scripts/crosvm-geekbench.script`：
+  ttyS0 只做一行引导，命令与截图都走 TCP 反连 shell。
 - 多核时钟已达成：`clock-test.ps1` 在 2 vCPU、自动授时开启时测得两个 vCPU 的速率差
   ≤0.04 ppm、同一 TSC 时刻读数差 ≤0.4 µs、10 s 内漂移 ≤0.3 µs；宿主时钟已同步，
   `host-clock.ps1` 复测偏差 0.06 s 以内。

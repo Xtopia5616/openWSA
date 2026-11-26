@@ -33,7 +33,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'measurement.ps1')
+. (Join-Path $PSScriptRoot 'gamedroid-network.ps1')
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $Crosvm = (Resolve-Path -LiteralPath $Crosvm).Path
 $GameDroid = (Resolve-Path -LiteralPath $GameDroid).Path
@@ -138,7 +138,7 @@ $server = $null
 $failed = 0
 try {
     if ('gamedroid' -in $VmmOrder) {
-        $server = Start-M0Process 'python' @((Join-Path $PSScriptRoot 'net204.py'), '--bind', $HostAddress.IPAddressToString, '--port', "$PortalPort") (Join-Path $batch 'portal') -Hidden
+        $server = Start-M0GameDroidPortal $HostAddress $PortalPort $batch
     }
     for ($round = 1; $round -le $Repeats; $round++) {
         foreach ($vmm in $VmmOrder) {
@@ -160,7 +160,7 @@ try {
                         Crosvm = $Crosvm; Kernel = Join-Path $CrosvmPrepared 'kernel'
                         Initrd = Join-Path $CrosvmPrepared 'initrd-ttyS0.img'
                         CmdlineFile = Join-Path $CrosvmPrepared 'cmdline-net.txt'
-                        Disk = $disk; LogDir = $directory.FullName; Seconds = 120
+                        Disk = $disk; LogDir = $directory.FullName; Seconds = 180
                         ConsoleScript = Join-Path $PSScriptRoot 'scripts/crosvm-geekbench.script'
                         ConsoleTimeoutSeconds = 750; WindowTouch = $true; CalibratedTsc = [bool]$CalibratedTsc
                     }
@@ -178,8 +178,7 @@ try {
                 } else {
                     if ($server.HasExited) { throw 'HTTP 204 服务已退出' }
                     $scriptPath = Join-Path $directory.FullName 'geekbench.script'
-                    $scriptText = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'scripts/gamedroid-geekbench.script') -Raw
-                    $scriptText.Replace('http://HOST:PORT', "http://$($HostAddress.IPAddressToString):$PortalPort") | Set-Content -LiteralPath $scriptPath
+                    New-M0GameDroidScript $scriptPath $HostAddress $PortalPort (Join-Path $PSScriptRoot 'scripts/gamedroid-geekbench.script')
                     $prefix = Join-Path $directory.FullName 'gamedroid'
                     $console = "$prefix.out.log"
                     $reader = New-M0LogReader $console

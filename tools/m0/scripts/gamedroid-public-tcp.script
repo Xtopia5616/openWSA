@@ -1,0 +1,7 @@
+# A direct IPv4 request bypasses DNS and the local 204 URL.
+wait 2
+# M0_NETWORK_SETUP
+shell route=$(ip route get 1.1.1.1) && echo "$route" && echo "$route" | grep -q ' dev eth2 ' && echo M0_""PUBLIC_ROUTE
+expect M0_PUBLIC_ROUTE 10
+shell { printf 'GET /cdn-cgi/trace HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n'; sleep 3; } | timeout 12 nc 1.1.1.1 80 > /data/local/tmp/m0-public-http; grep -iE '^HTTP/|^Server:|^Location:|^CF-RAY:' /data/local/tmp/m0-public-http; grep -q '^HTTP/1.[01] 301 ' /data/local/tmp/m0-public-http && grep -iq '^location: https://1\.1\.1\.1/cdn-cgi/trace' /data/local/tmp/m0-public-http && echo M0_""PUBLIC_TCP; rm -f /data/local/tmp/m0-public-http
+expect M0_PUBLIC_TCP 15

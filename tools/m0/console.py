@@ -275,8 +275,9 @@ def start_netshell(con: "Console", host_ip: str, timeout: float = 240.0) -> NetS
     port = listener.getsockname()[1]
     # 整段放后台：ttyS0 上的 console shell 立刻回到提示符，重发这一行也无害。
     bootstrap = (
-        "su 0 sh -c 'setenforce 0; ip link set buried_eth0 name eth0 2>/dev/null;"
-        " ip link set eth0 up; f=/data/local/tmp/owsh.fifo; rm -f $f; mkfifo $f;"
+        "su 0 sh -c 'setenforce 0; if ip link show buried_eth0 >/dev/null 2>&1; then"
+        " ip link set buried_eth0 down && ip link set buried_eth0 name eth0 || exit 1; fi;"
+        " ip link set eth0 up || exit 1; f=/data/local/tmp/owsh.fifo; rm -f $f; mkfifo $f;"
         f" for i in $(seq 240); do cat $f | sh 2>&1 | nc {host_ip} {port} > $f;"
         " sleep 2; done' >/dev/null 2>&1 &"
     )
