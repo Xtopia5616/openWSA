@@ -2,13 +2,16 @@ diff --git a/devices/src/virtio/input/event_source.rs b/devices/src/virtio/input
 index d0ceb66f4..daed87ac2 100644
 --- a/devices/src/virtio/input/event_source.rs
 +++ b/devices/src/virtio/input/event_source.rs
-@@ -10,4 +10,5 @@ use base::warn;
+@@ -9,6 +9,7 @@ use std::io::Write;
+ use base::warn;
  use base::AsRawDescriptor;
  use base::RawDescriptor;
 +use base::ReadNotifier;
  use linux_input_sys::constants::*;
  use linux_input_sys::input_event;
-@@ -27,4 +28,11 @@ use super::Result;
+ use linux_input_sys::virtio_input_event;
+@@ -26,6 +27,13 @@ use super::Result;
+ /// node would, except that it handles virtio_input_event instead of input_event structures.
  /// It's necessary to call receive_events() before events are available for read.
  pub trait EventSource: AsRawDescriptor {
 +    fn read_notifier(&self) -> &dyn AsRawDescriptor
@@ -20,7 +23,9 @@ index d0ceb66f4..daed87ac2 100644
 +
      /// Perform any necessary initialization before receiving and sending events from/to the source.
      fn init(&mut self) -> Result<()> {
-@@ -72,4 +80,9 @@ where
+         Ok(())
+@@ -71,6 +79,11 @@ where
+             .source
              .read(&mut self.read_buffer[self.read_idx..])
              .map_err(InputError::EventsReadError)?;
 +        if read == 0 {
@@ -29,8 +34,10 @@ index d0ceb66f4..daed87ac2 100644
 +            )));
 +        }
          let buff_size = read + self.read_idx;
-
-@@ -165,6 +178,10 @@ impl<T: AsRawDescriptor> AsRawDescriptor for SocketEventSource<T> {
+ 
+         for evt_slice in self.read_buffer[..buff_size].chunks_exact(E::SIZE) {
+@@ -164,8 +177,12 @@ impl<T: AsRawDescriptor> AsRawDescriptor for SocketEventSource<T> {
+ 
  impl<T> EventSource for SocketEventSource<T>
  where
 -    T: Read + Write + AsRawDescriptor,
@@ -42,28 +49,65 @@ index d0ceb66f4..daed87ac2 100644
 +
      fn init(&mut self) -> Result<()> {
          Ok(())
+     }
 diff --git a/devices/src/virtio/input/mod.rs b/devices/src/virtio/input/mod.rs
-index 8e805e38a..14975302c 100644
+index 8e805e38a..bcdf71df6 100644
 --- a/devices/src/virtio/input/mod.rs
 +++ b/devices/src/virtio/input/mod.rs
-@@ -26,4 +26,5 @@ use base::Event;
+@@ -25,6 +25,7 @@ use base::AsRawDescriptor;
+ use base::Event;
  use base::EventToken;
  use base::RawDescriptor;
 +use base::ReadNotifier;
  use base::WaitContext;
  use base::WorkerThread;
-@@ -469,5 +470,5 @@ impl<T: EventSource> Worker<T> {
+ use data_model::Le16;
+@@ -468,7 +469,10 @@ impl<T: EventSource> Worker<T> {
+         let wait_ctx: WaitContext<Token> = match WaitContext::build_with(&[
              (self.event_queue.event(), Token::EventQAvailable),
              (self.status_queue.event(), Token::StatusQAvailable),
 -            (&self.event_source, Token::InputEventsAvailable),
-+            (self.event_source.read_notifier(), Token::InputEventsAvailable),
++            (
++                self.event_source.read_notifier(),
++                Token::InputEventsAvailable,
++            ),
              (&kill_evt, Token::Kill),
          ]) {
-@@ -510,4 +511,14 @@ impl<T: EventSource> Worker<T> {
+             Ok(wait_ctx) => wait_ctx,
+@@ -478,6 +482,12 @@ impl<T: EventSource> Worker<T> {
+             }
+         };
+ 
++        // The wait context only reports the source as readable while its notifier is set. A single
++        // empty read can follow a spurious wakeup, but a run of them means the notifier stays set
++        // without data; without a bound, the loop would spin without ever logging anything.
++        const MAX_EMPTY_READS: u32 = 16;
++        let mut empty_reads: u32 = 0;
++
+         'wait: loop {
+             let wait_events = match wait_ctx.wait() {
+                 Ok(wait_events) => wait_events,
+@@ -509,8 +519,36 @@ impl<T: EventSource> Worker<T> {
+                         }
                      }
                      Token::InputEventsAvailable => match self.event_source.receive_events() {
 +                        Err(InputError::EventsReadError(ref err))
-+                            if matches!(err.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock) => {}
++                            if matches!(
++                                err.kind(),
++                                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
++                            ) =>
++                        {
++                            empty_reads = empty_reads.saturating_add(1);
++                            if empty_reads == MAX_EMPTY_READS {
++                                warn!(
++                                    "input event source for '{}' stayed readable without data; no longer waiting on it",
++                                    self.name
++                                );
++                                if let Err(e) = wait_ctx.delete(self.event_source.read_notifier()) {
++                                    error!("failed removing input event source: {}", e);
++                                }
++                            }
++                        }
 +                        // A permanently failed source stays readable. Remove its notifier so
 +                        // the input worker can continue servicing queue and kill events.
 +                        Err(InputError::EventsReadError(ref err)) => {
@@ -73,74 +117,101 @@ index 8e805e38a..14975302c 100644
 +                            }
 +                        }
                          Err(e) => error!("error receiving events: {}", e),
-                         Ok(_cnt) => eventq_needs_interrupt |= self.send_events(),
-@@ -523,5 +534,5 @@ impl<T: EventSource> Worker<T> {
+-                        Ok(_cnt) => eventq_needs_interrupt |= self.send_events(),
++                        Ok(_cnt) => {
++                            empty_reads = 0;
++                            eventq_needs_interrupt |= self.send_events();
++                        }
+                     },
+                     Token::Kill => {
+                         let _ = kill_evt.wait();
+@@ -522,7 +560,7 @@ impl<T: EventSource> Worker<T> {
+             for event in wait_events.iter().filter(|e| e.is_hungup) {
                  if let Token::InputEventsAvailable = event.token {
                      warn!("input event source for '{}' disconnected", self.name);
 -                    let _ = wait_ctx.delete(&self.event_source);
 +                    let _ = wait_ctx.delete(self.event_source.read_notifier());
                  }
              }
-@@ -730,5 +741,5 @@ pub fn new_single_touch<T>(
+ 
+@@ -729,7 +767,7 @@ pub fn new_single_touch<T>(
+     virtio_features: u64,
  ) -> Result<Input<SocketEventSource<T>>>
  where
 -    T: Read + Write + AsRawDescriptor + Send + 'static,
 +    T: Read + Write + AsRawDescriptor + ReadNotifier + Send + 'static,
  {
      Ok(Input::new(
-@@ -749,5 +760,5 @@ pub fn new_multi_touch<T>(
+         defaults::new_single_touch_config(idx, width, height, name),
+@@ -748,7 +786,7 @@ pub fn new_multi_touch<T>(
+     virtio_features: u64,
  ) -> Result<Input<SocketEventSource<T>>>
  where
 -    T: Read + Write + AsRawDescriptor + Send + 'static,
 +    T: Read + Write + AsRawDescriptor + ReadNotifier + Send + 'static,
  {
      Ok(Input::new(
-@@ -769,5 +780,5 @@ pub fn new_trackpad<T>(
+         defaults::new_multi_touch_config(idx, width, height, name),
+@@ -768,7 +806,7 @@ pub fn new_trackpad<T>(
+     virtio_features: u64,
  ) -> Result<Input<SocketEventSource<T>>>
  where
 -    T: Read + Write + AsRawDescriptor + Send + 'static,
 +    T: Read + Write + AsRawDescriptor + ReadNotifier + Send + 'static,
  {
      Ok(Input::new(
-@@ -789,5 +800,5 @@ pub fn new_multitouch_trackpad<T>(
+         defaults::new_trackpad_config(idx, width, height, name),
+@@ -788,7 +826,7 @@ pub fn new_multitouch_trackpad<T>(
+     virtio_features: u64,
  ) -> Result<Input<SocketEventSource<T>>>
  where
 -    T: Read + Write + AsRawDescriptor + Send + 'static,
 +    T: Read + Write + AsRawDescriptor + ReadNotifier + Send + 'static,
  {
      Ok(Input::new(
-@@ -805,5 +816,5 @@ pub fn new_mouse<T>(
+         defaults::new_multitouch_trackpad_config(idx, width, height, name),
+@@ -804,7 +842,7 @@ pub fn new_mouse<T>(
+     virtio_features: u64,
  ) -> Result<Input<SocketEventSource<T>>>
  where
 -    T: Read + Write + AsRawDescriptor + Send + 'static,
 +    T: Read + Write + AsRawDescriptor + ReadNotifier + Send + 'static,
  {
      Ok(Input::new(
-@@ -821,5 +832,5 @@ pub fn new_keyboard<T>(
+         defaults::new_mouse_config(idx),
+@@ -820,7 +858,7 @@ pub fn new_keyboard<T>(
+     virtio_features: u64,
  ) -> Result<Input<SocketEventSource<T>>>
  where
 -    T: Read + Write + AsRawDescriptor + Send + 'static,
 +    T: Read + Write + AsRawDescriptor + ReadNotifier + Send + 'static,
  {
      Ok(Input::new(
-@@ -837,5 +848,5 @@ pub fn new_switches<T>(
+         defaults::new_keyboard_config(idx),
+@@ -836,7 +874,7 @@ pub fn new_switches<T>(
+     virtio_features: u64,
  ) -> Result<Input<SocketEventSource<T>>>
  where
 -    T: Read + Write + AsRawDescriptor + Send + 'static,
 +    T: Read + Write + AsRawDescriptor + ReadNotifier + Send + 'static,
  {
      Ok(Input::new(
-@@ -853,5 +864,5 @@ pub fn new_rotary<T>(
+         defaults::new_switches_config(idx),
+@@ -852,7 +890,7 @@ pub fn new_rotary<T>(
+     virtio_features: u64,
  ) -> Result<Input<SocketEventSource<T>>>
  where
 -    T: Read + Write + AsRawDescriptor + Send + 'static,
 +    T: Read + Write + AsRawDescriptor + ReadNotifier + Send + 'static,
  {
      Ok(Input::new(
-@@ -870,5 +881,5 @@ pub fn new_custom<T>(
+         defaults::new_rotary_config(idx),
+@@ -869,7 +907,7 @@ pub fn new_custom<T>(
+     virtio_features: u64,
  ) -> Result<Input<SocketEventSource<T>>>
  where
 -    T: Read + Write + AsRawDescriptor + Send + 'static,
 +    T: Read + Write + AsRawDescriptor + ReadNotifier + Send + 'static,
  {
      let config = parse_input_config_file(&input_config_path, idx)?;
+ 

@@ -32,7 +32,7 @@ index 5e1f411ac..ded8aca4f 100644
      }
  }
  
-+/// M0/Step A: resizes `window` so that its client area matches the requested display size and
++/// Resizes `window` so that its client area matches the requested display size and
 +/// makes it visible on the host.
 +///
 +/// The windows are created hidden with a 1x1 client area (see `create_windows()` in
@@ -87,7 +87,7 @@ index 5e1f411ac..ded8aca4f 100644
          );
  
 +        let display_properties: DisplayProperties = display_params.into();
-+        // M0/Step A: the HWND was created hidden at 1x1 and nothing else ever adjusts it. Show and
++        // The HWND was created hidden at 1x1 and nothing else ever adjusts it. Show and
 +        // resize it here (on the WndProc thread) before measuring the client area below.
 +        if !display_properties.start_hidden {
 +            if let Err(e) = show_window_for_display(window, &display_properties) {

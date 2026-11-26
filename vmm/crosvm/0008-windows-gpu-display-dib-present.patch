@@ -199,7 +199,7 @@ index 381a29aa4..a087b8672 100644
 @@ -2,6 +2,7 @@
  // Use of this source code is governed by a BSD-style license that can be
  // found in the LICENSE file.
-
+ 
 +mod cpu_display;
  mod keyboard_input_manager;
  mod math_util;
@@ -233,7 +233,7 @@ index 381a29aa4..a087b8672 100644
              .post_display_command(DisplaySendToWndProc::CreateSurface {
                  scanout_id,
                  function: Box::new(move |window, display_event_dispatcher| {
-+                    // M0/Step B: for the 2D backend there is no Vulkan host display, so create the
++                    // For the 2D backend there is no Vulkan host display, so create the
 +                    // CPU-side DIB that the GPU worker fills and this thread blits to the window.
 +                    let (display_width, display_height) =
 +                        display_params_clone.get_virtual_display_size();
@@ -254,14 +254,14 @@ index 381a29aa4..a087b8672 100644
                          host_display_sender
 @@ -182,7 +194,10 @@ impl DisplayWin {
                      };
-
+ 
                      #[cfg(not(feature = "vulkan_display"))]
 -                    let host_display = Arc::new(Mutex::new(HostDisplayWrapper::Uninitialized));
 +                    let host_display = Arc::new(Mutex::new(HostDisplayWrapper::Cpu(
 +                        cpu_display::CpuDisplay::new(display_width, display_height)
 +                            .with_context(|| "create CPU display buffer")?,
 +                    )));
-
+ 
                      Surface::new(
                          surface_id,
 @@ -309,7 +324,13 @@ impl DisplayT for DisplayWin {
@@ -304,7 +304,7 @@ index 381a29aa4..a087b8672 100644
 @@ -433,6 +458,34 @@ impl GpuDisplaySurface for SurfaceWin {
          }
      }
-
+ 
 +    fn framebuffer(&mut self) -> Option<GpuDisplayFramebuffer<'_>> {
 +        if self.back_buffer.is_empty() {
 +            return None;
@@ -353,7 +353,7 @@ index 44a08df42..a85319aee 100644
 @@ -61,6 +61,7 @@ use winapi::um::winuser::SM_XVIRTUALSCREEN;
  use winapi::um::winuser::SM_YVIRTUALSCREEN;
  use winapi::um::winuser::WHEEL_DELTA;
-
+ 
 +use super::cpu_display::Viewport;
  use super::math_util::Rect;
  use super::math_util::RectExtension;
@@ -375,7 +375,7 @@ index 44a08df42..a85319aee 100644
 +            primary_touch_down: false,
          }
      }
-
+ 
 @@ -283,6 +288,26 @@ impl MouseInputManager {
          &self,
          pos: Point2D<i32, HostWindowSpace>,
@@ -431,7 +431,7 @@ index 44a08df42..a85319aee 100644
 @@ -467,6 +501,10 @@ impl MouseInputManager {
          );
      }
-
+ 
 +    pub(crate) fn set_viewport(&mut self, viewport: Viewport) {
 +        self.viewport = Some(viewport);
 +    }
@@ -461,7 +461,7 @@ index ded8aca4f..a134c4a36 100644
 +use winapi::um::winuser::WM_PAINT;
 +use winapi::um::winuser::WS_OVERLAPPEDWINDOW;
 +use winapi::um::winuser::WS_POPUP;
-
+ 
 +use super::cpu_display::CpuDisplay;
  use super::keyboard_input_manager::KeyboardInputManager;
  use super::math_util::Rect;
@@ -514,7 +514,7 @@ index ded8aca4f..a134c4a36 100644
          .context(CONTEXT_MESSAGE)
  }
 @@ -209,7 +221,8 @@ impl Surface {
-         // M0/Step A: the HWND was created hidden at 1x1 and nothing else ever adjusts it. Show and
+         // The HWND was created hidden at 1x1 and nothing else ever adjusts it. Show and
          // resize it here (on the WndProc thread) before measuring the client area below.
          if !display_properties.start_hidden {
 -            if let Err(e) = show_window_for_display(window, &display_properties) {
@@ -548,8 +548,8 @@ index ded8aca4f..a134c4a36 100644
 @@ -335,6 +355,33 @@ impl Surface {
          }
      }
-
-+    /// M0/Step B: a new frame was copied into the CPU display buffer by the GPU worker thread.
+ 
++    /// A new frame was copied into the CPU display buffer by the GPU worker thread.
 +    /// Blit it to the window. Runs on the WndProc thread.
 +    pub(crate) fn on_flip(&mut self, window: &GuiWindow) {
 +        // SAFETY: `window` outlives the call, and we are on the WndProc thread that owns the HWND.
@@ -560,7 +560,7 @@ index ded8aca4f..a134c4a36 100644
 +        }
 +    }
 +
-+    /// M0/Step B: repaint handler for `WM_PAINT` (window uncovered, restored from minimized, ...).
++    /// Repaint handler for `WM_PAINT` (window uncovered, restored from minimized, ...).
 +    fn paint(&mut self, window: &GuiWindow) {
 +        // SAFETY: `window` outlives the call, and we are on the WndProc thread that owns the HWND.
 +        let hwnd = unsafe { window.handle() };
@@ -583,7 +583,7 @@ index ded8aca4f..a134c4a36 100644
              return ret;
          }
 
-+        // M0/Step B: repaint the window from the CPU display buffer instead of letting the system
++        // Repaint the window from the CPU display buffer instead of letting the system
 +        // use the (black) class background brush.
 +        if let WindowMessage::Other(packet) = &message {
 +            match packet.msg {
@@ -632,7 +632,7 @@ index 5359a927d..e8ddd0211 100644
 +        }
 +    }
 +
-+    /// M0/Step B: blit the new frame to the window that is displaying `surface_id`. A flip can race
++    /// Blit the new frame to the window that is displaying `surface_id`. A flip can race
 +    /// with `ReleaseSurface` (the GPU worker posts both from different code paths), so a missing
 +    /// surface is benign.
 +    fn flip(&mut self, surface_id: u32) {
@@ -645,7 +645,7 @@ index 5359a927d..e8ddd0211 100644
 +            None => {}
          }
      }
-
+ 
 diff --git a/gpu_display/src/gpu_display_win/window_message_processor.rs b/gpu_display/src/gpu_display_win/window_message_processor.rs
 index 21da77317..69233c216 100644
 --- a/gpu_display/src/gpu_display_win/window_message_processor.rs
@@ -654,23 +654,22 @@ index 21da77317..69233c216 100644
          surface_id: u32,
          mouse_mode: MouseMode,
      },
-+    /// M0/Step B: the GPU worker thread copied a new frame into the CPU display buffer; the
++    /// The GPU worker thread copied a new frame into the CPU display buffer; the
 +    /// WndProc thread (owner of the window) should blit it to the screen.
 +    Flip {
 +        surface_id: u32,
 +    },
  }
-
+ 
  /// This struct wraps a `GuiWindow` that is currently not associated with any `Surface`.
-@@ -217,6 +222,13 @@ impl WindowMessageProcessor {
+@@ -217,6 +222,12 @@ impl WindowMessageProcessor {
          );
      }
 
-+    /// M0/Step B: blit the latest frame of the CPU display buffer to the window. Runs on the WndProc
++    /// Blit the latest frame of the CPU display buffer to the window. Runs on the WndProc
 +    /// thread, which owns the window handle.
 +    pub fn flip(&mut self) {
-+        self.surface
-+            .on_flip(&self.window_resources.window);
++        self.surface.on_flip(&self.window_resources.window);
 +    }
 +
      #[allow(clippy::if_same_then_else)]

@@ -1,4 +1,3 @@
-#requires -Version 7.0
 <#
 .SYNOPSIS
     用 crosvm 的 WHP 后端直接启动 Cuttlefish 的内核，并补齐镜像依赖的宿主通道。
@@ -35,11 +34,23 @@
 .PARAMETER Disk
     composite disk 描述文件（crosvm create_composite 生成）。
 
+.PARAMETER Crosvm
+    crosvm 可执行文件，默认 ./crosvm.exe；也可以给 PATH 里的命令名。
+
 .PARAMETER LogDir
-    每轮独立日志目录的父目录。
+    每轮独立日志目录的父目录，默认当前目录下的 crosvm-logs。
+
+.PARAMETER SensorsHost
+    sensors 宿主进程脚本，默认 <仓库>/tools/m0/sensors-host.py。
 
 .PARAMETER ExtraBlock
     额外挂载的块设备镜像，可重复。
+
+.PARAMETER Cpus
+    客机 vCPU 数，默认 2。
+
+.PARAMETER MemoryMiB
+    客机内存（MiB），默认 4096。
 
 .PARAMETER ConsoleScript
     交给 tools/m0/console.py 的指令文件；给了就在控制台上驱动 console shell。
@@ -53,12 +64,39 @@
     指令执行。配合 `-ConsoleScript` 做"启动后交互式实验"，不必为每一步重启 VM；
     文件里写 `quit` 结束。
 
+.PARAMETER ConsoleTimeoutSeconds
+    等待控制台脚本结束的时限，默认 1800 秒。
+
+.PARAMETER BootProbe
+    用 console.py 的 boot probe 读启动标记：直接匹配控制台输出里的
+    `[console] guest sys.boot_completed=1`，不再从 console-input.log 里探测。
+    配合 -QuietSerial 做串口 A/B。
+
+.PARAMETER QuietSerial
+    精简 ttyS0 输出：从 cmdline 去掉 loglevel/ignore_loglevel/quiet/debug，
+    再固定 console=ttyS0 loglevel=4；隐含 -BootProbe。只支持 ttyS0。
+
+.PARAMETER StopAtBoot
+    看到启动标记就停止，不跑控制台脚本；统计范围是从启动到这次干净退出。
+    用于启动 I/O 对照。
+
 .PARAMETER StopAfterIdleSeconds
     看到 sys.boot_completed=1 后再空闲这么多秒，然后用 -ControlSocket 调
     `crosvm stop` 让 VM 干净退出；配合 -ExitStats 打印 VM exit 统计。
 
+.PARAMETER SampleSeconds
+    看到启动标记后再采样这么多秒的稳定空闲（进程树 CPU 与工作集）。采样轮不能带
+    控制台脚本或 -ConsoleWatch；结果写进 run.json 的 measurement，采样完自动停止。
+
+.PARAMETER StopTimeoutSeconds
+    `crosvm stop` 与 VMM 退出的时限，默认 120 秒。
+
 .PARAMETER ControlSocket
     控制管道前缀，每轮附加唯一后缀（命名管道），例如 \\.\pipe\cf-ctl。
+
+.PARAMETER LogcatPipe
+    logcat 命名管道前缀（virtio-console num=3，客机里是 /dev/hvc2），每轮附加唯一
+    后缀；给了就启动 tools/m0/logcat-host.py 把日志落盘。
 
 .PARAMETER ShellPipe
     数据用的 virtio-console 命名管道（num=6，客机里是 /dev/hvc5）。ttyS0 的 8250
@@ -67,16 +105,27 @@
     要取客机画面，用 `capture <文件> screencap -p`。
 
 .PARAMETER InputDevice
-    额外的 `--input` 参数。
+    额外的 `--input` 参数，可重复。
 
 .PARAMETER WindowTouch
     添加一条本轮独立的多点触控设备，将 Windows 窗口鼠标映射到客机显示。
+
+.PARAMETER LogLevel
+    crosvm 日志级别，默认 INFO。
 
 .PARAMETER Seconds
     观察 sys.boot_completed=1 的时限。0 跳过启动观察，可配合 -KeepRunning。
 
 .PARAMETER CalibratedTsc
     把宿主校准过的 TSC 频率通过 CPUID leaf 0x15 提供给客机，用于计时对照。
+
+.PARAMETER KeepRunning
+    启动观察结束后保留 VM，不自动停止。不能与 -StopAtBoot、-StopAfterIdleSeconds
+    或 -SampleSeconds 一起使用。
+
+.PARAMETER ExitStats
+    给 crosvm 传 --exit-stats，并在干净退出后从 main_stdout.log 解析 VM exit 表；
+    给了这个开关但缺少统计表就判本轮失败。
 
 .EXAMPLE
     python tools/m0/initrd-bootconfig.py --in .m0/prepared/initrd.img `
@@ -86,6 +135,7 @@
         -CmdlineFile .m0/prepared/cmdline.txt -Disk .m0/gd.cdisk `
         -ConsoleScript tools/m0/scripts/boot-check.cmd
 #>
+#requires -Version 7.0
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Kernel,

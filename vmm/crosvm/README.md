@@ -25,7 +25,7 @@ OpenWSA 的 crosvm Windows 分支说明。源码在独立仓库，许可证 BSD-
 | 补丁 | 原因 |
 |---|---|
 | `0001-qcow-backing-format.patch` | Cuttlefish 的 qcow2 overlay 没有 backing format 扩展；缺省时自动探测 backing 类型，而不是拒绝镜像 |
-| `0003-input-error-loop.patch` | Windows virtio-input 用通道的读就绪事件等待数据。暂时无数据时继续监听，永久读错误时移除事件源，避免空转与错误日志刷屏。 |
+| `0003-input-error-loop.patch` | Windows virtio-input 用通道的读就绪事件等待数据。暂时无数据时继续监听；读端关闭（`read` 返回 0）或读就绪后连续空读时移除事件源，避免空转与错误日志刷屏。 |
 | `0005-windows-exit-stats-deadlock.patch` | `BusStatistics::merged` 在同一个结构体字面量里对同一个 mutex 加锁两次，`--exit-stats` 打印到 `Statistics Collected:` 就死锁，crosvm 退不出去；改成一次加锁取齐字段 |
 | `0006-windows-net-queue-start.patch` | Windows 的 vhost-user net 后端把 `workers.get(idx).is_some()` 当成"已有队列处理者"来判断，而 `workers` 是定长数组、该表达式恒为真；于是每个队列第一次启动都会去停一个不存在的 worker，net 设备进程退出、broker 把整个 VM 带走。改成检查元素本身（Linux 实现本来就是这样） |
 | `0007-windows-gpu-display-show-window.patch` | windowed 窗口以 `size2(1, 1)` 且不带 `WS_VISIBLE` 创建，负责调整尺寸与显示的 `WindowManager` 在开源树里是 `NoopWindowManager`（`show()` 没有调用者）。补丁在 WndProc 线程的 `Surface::new` 里按 `DisplayProperties` 算客户区，`get_adjusted_window_rect` 之后 `set_pos(..., SWP_NOACTIVATE \| SWP_NOZORDER \| SWP_SHOWWINDOW)`，scanout 0 的窗口因此可见 |
@@ -100,6 +100,36 @@ python ..\..\tools\m0\sensors-host.py \\.\pipe\cf-sensors-control \\.\pipe\cf-se
 窗口里，进程树空闲 CPU 为 7.16% 单核（0.45% 整机，16 逻辑核），峰值工作集 3,616 MiB；
 这个数要带 `0003-input-error-loop.patch`，否则 virtio-input 的错误循环会把它抬到 100%
 以上（5 分钟写 1.8 GB 日志）。
+
+`run-direct.ps1` 的全部参数都在 comment-based help 里（`Get-Help .\run-direct.ps1 -Full`），
+常用参数如下：
+
+| 参数 | 作用 |
+|---|---|
+| `-Kernel`、`-Initrd`、`-CmdlineFile`、`-Disk` | 直连内核启动所需的四个输入 |
+| `-Crosvm` | crosvm 可执行文件，默认 `./crosvm.exe` |
+| `-LogDir` | 每轮日志目录的父目录，默认 `./crosvm-logs` |
+| `-SensorsHost` | sensors 宿主脚本，默认 `tools/m0/sensors-host.py` |
+| `-ExtraBlock` | 额外块设备，可重复 |
+| `-Cpus`、`-MemoryMiB` | vCPU 数与内存，默认 2 / 4096 MiB |
+| `-Seconds` | 等待 `sys.boot_completed=1` 的时限，0 跳过观察 |
+| `-ConsolePort` | `ttyS0`（默认）或 `hvc0` |
+| `-ConsoleScript`、`-ConsoleWatch` | 交给 `console.py` 的指令文件、跑完后继续收指令的文件 |
+| `-StopAfterIdleSeconds` | 启动标记后再空闲多久自动 `crosvm stop` |
+| `-SampleSeconds` | 启动标记后采样稳定空闲的秒数，采样轮不能带控制台脚本或交互 |
+| `-ConsoleTimeoutSeconds`、`-StopTimeoutSeconds` | 控制台脚本、停止与退出的时限 |
+| `-BootProbe` | 用 `console.py` 的 boot probe 直接匹配启动标记 |
+| `-QuietSerial` | 精简 ttyS0 输出并隐含 `-BootProbe`，用于串口 A/B |
+| `-StopAtBoot` | 看到启动标记即停，统计只覆盖启动阶段 |
+| `-CalibratedTsc` | 通过 CPUID leaf 0x15 提供宿主校准的 TSC 频率 |
+| `-ControlSocket` | 控制管道前缀，每轮加唯一后缀 |
+| `-LogcatPipe` | logcat 管道前缀（hvc2 / num=3），给了就落盘 |
+| `-ShellPipe` | 数据用 virtio-console 管道（num=6），配 `console.py` 的 `pipeshell` |
+| `-InputDevice` | 额外的 `--input` 参数，可重复 |
+| `-WindowTouch` | 加一条多点触控设备并把窗口鼠标映射到客机 |
+| `-LogLevel` | crosvm 日志级别，默认 `INFO` |
+| `-KeepRunning` | 观察结束后保留 VM，不能与自动停止或采样同用 |
+| `-ExitStats` | 传 `--exit-stats` 并在退出后解析 VM exit 表 |
 
 ### 客机网络
 
@@ -187,6 +217,14 @@ set_mouse_mode / flip_to），`VirtioGpuScanout::flush` 每帧在 `virtio_gpu.rs
 窗口线程在 `WM_PAINT` 中用 `StretchDIBits` 读取已提交的帧。调整窗口时会计算
 等比居中的客户区，鼠标触控使用相同的区域。黑边点击不开始触控，拖动到边界后仍能结束手势。
 启动时加 `-WindowTouch` 以在本轮启用多点触控设备。
+
+代价与限制：上表与本段的数字来自单 DIB 的 0008 版本（`.m0/logs/dib2`，60 s 采样）：
+每帧 720×1080×4 ≈ 2.97 MiB，60 Hz 约 186 MB/s；路径是 `rutabaga` 的 `transfer_read`
+（客机内存 → DIB）加 GDI `StretchDIBits`（DIB → 窗口 DC），没有 Rust 侧中间缓冲；
+带窗口的显示进程在 2 vCPU 上约 60% 单核（含 `backend=2d` 的软件路径），GDI/USER 句柄
+在 60 s 里没有增长。0008 改成双缓冲后 `flip()` 多一次整帧 `Vec` 交换（O(1)，不是拷贝），
+窗口线程仍用 `StretchDIBits` 呈现，但上面三项还没有在双缓冲版本上复测，只能当量级参考。
+两个版本都没有 vsync，快速动画可能撕裂；分辨率热切换与长稳测试没有做。
 
 ### 退出统计
 
