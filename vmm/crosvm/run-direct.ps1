@@ -110,6 +110,27 @@
 .PARAMETER WindowTouch
     添加一条本轮独立的多点触控设备，将 Windows 窗口鼠标映射到客机显示。
 
+.PARAMETER DisplayPreset
+    Phone（默认，720×1600 / 320 DPI）、Compact（432×960 / 192 DPI）、
+    HighRes（864×1920 / 384 DPI）或 Legacy（720×1080，沿用镜像密度）。
+
+.PARAMETER DisplayDpi
+    在预设分辨率下单独设置 Android DPI。启动脚本将密度写入本轮 Cuttlefish
+    initrd 副本中的 androidboot.lcd_density。Legacy 未指定本参数时沿用原镜像。
+
+.PARAMETER GpuMode
+    2d（默认）或 gfxstream-guest-angle。后者需要带 gfxstream 的 crosvm，
+    以及使用 ranchu Vulkan 和 ANGLE 的 initrd。
+
+.PARAMETER SeparateGpuProcess
+    用 Windows broker 启动独立的 vhost-user GPU 进程。
+
+.PARAMETER EnableSandbox
+    使用启用了 sandbox 特性的 crosvm，按 Windows broker 的策略启动子进程。
+
+.PARAMETER BalloonPageReporting
+    用带 0018 补丁的 crosvm 打开 virtio-balloon 空闲页回报供实验。
+
 .PARAMETER LogLevel
     crosvm 日志级别，默认 INFO。
 
@@ -165,6 +186,12 @@ param(
     [string]$ShellPipe,
     [string[]]$InputDevice = @(),
     [switch]$WindowTouch,
+    [ValidateSet('Phone', 'Compact', 'HighRes', 'Legacy')][string]$DisplayPreset = 'Phone',
+    [ValidateRange(72,1000)][int]$DisplayDpi,
+    [ValidateSet('2d', 'gfxstream-guest-angle')][string]$GpuMode = '2d',
+    [switch]$SeparateGpuProcess,
+    [switch]$EnableSandbox,
+    [switch]$BalloonPageReporting,
     [ValidateSet('TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR')][string]$LogLevel = 'INFO',
     [switch]$KeepRunning,
     [switch]$ExitStats
@@ -191,6 +218,9 @@ if ($QuietSerial) {
 if (($StopAtBoot -or $BootProbe -or $SampleSeconds -gt 0 -or $StopAfterIdleSeconds -gt 0) -and $Seconds -eq 0) {
     throw '启动探测、采样和自动停止需要有限的启动时限'
 }
+if ($SeparateGpuProcess -and $GpuMode -ne 'gfxstream-guest-angle') {
+    throw '-SeparateGpuProcess 需要 -GpuMode gfxstream-guest-angle'
+}
 if ($ConsoleWatch) { $ConsoleWatch = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ConsoleWatch) }
 if ($ConsoleScript) { $ConsoleScript = (Resolve-Path -LiteralPath $ConsoleScript).Path }
 $crosvmCommand = $Crosvm
@@ -205,6 +235,22 @@ $consolePipe = Get-RunPipe '\\.\pipe\cf-console'
 $ControlSocket = Get-RunPipe ($ControlSocket ? $ControlSocket : '\\.\pipe\cf-ctl')
 if ($LogcatPipe) { $LogcatPipe = Get-RunPipe $LogcatPipe }
 if ($ShellPipe) { $ShellPipe = Get-RunPipe $ShellPipe }
+
+$displayWidth, $displayHeight, $presetDpi = switch ($DisplayPreset) {
+    'Phone'   { 720, 1600, 320 }
+    'Compact' { 432, 960, 192 }
+    'HighRes' { 864, 1920, 384 }
+    'Legacy'  { 720, 1080, 280 }
+}
+$densityOverride = $PSBoundParameters.ContainsKey('DisplayDpi')
+if (-not $densityOverride) { $DisplayDpi = $presetDpi }
+if ($DisplayPreset -ne 'Legacy' -or $densityOverride) {
+    $displayInitrd = Join-Path $logDirFull 'initrd-display-dpi.img'
+    $bootconfigTool = Join-Path $repo 'tools/m0/initrd-bootconfig.py'
+    & python -X utf8 $bootconfigTool --in $Initrd --out $displayInitrd --set "androidboot.lcd_density=$DisplayDpi"
+    if ($LASTEXITCODE -ne 0) { throw '无法设置客机显示 DPI：请使用带 lcd_density bootconfig 的 Cuttlefish initrd。保留原镜像密度可用 -DisplayPreset Legacy，省略 -DisplayDpi。' }
+    $Initrd = $displayInitrd
+}
 $logcatTool = Join-Path $repo 'tools/m0/logcat-host.py'
 Write-Host "日志目录 $logDirFull"
 Write-Host "控制管道 $ControlSocket"
@@ -222,18 +268,29 @@ if ($ConsolePort -eq 'hvc0') {
     $params = "$params console=ttyS0 earlycon=uart8250,io,0x3f8"
 }
 
+$gpu = 'backend=2d'
+if ($GpuMode -eq 'gfxstream-guest-angle') {
+    # Guest ANGLE 不使用宿主 GLES，Win32 窗口由 gfxstream 的 Vulkan swapchain 呈现。
+    $gpu = 'backend=gfxstream,context-types=gfxstream-vulkan:gfxstream-composer,egl=false,gles=false,glx=false,vulkan=true,wsi=vulkan,surfaceless=true'
+}
 $arguments = @(
     '--log-level', $LogLevel, 'run-mp', '--logs-directory', $logDirFull,
-    '--cpus', "$Cpus", '--mem', "$MemoryMiB", '--disable-sandbox',
+    '--cpus', "$Cpus", '--mem', "$MemoryMiB",
     '--vsock', 'cid=3', '--host-guid', 'openwsa',
-    '--gpu', 'backend=2d,displays=[[mode=windowed[720,1280],dpi=[280,280],refresh-rate=60]]'
+    '--gpu', "$gpu,displays=[[mode=windowed[$displayWidth,$displayHeight],dpi=[$DisplayDpi,$DisplayDpi],refresh-rate=60]]"
 )
+if (-not $EnableSandbox) { $arguments += '--disable-sandbox' }
+if ($SeparateGpuProcess) {
+    $gpuPipe = Get-RunPipe '\\.\pipe\cf-gpu'
+    $arguments += @('--vhost-user', "type=gpu,socket=$gpuPipe")
+}
+if ($BalloonPageReporting) { $arguments += '--balloon-page-reporting' }
 if ($ExitStats) { $arguments += '--exit-stats' }
 if ($CalibratedTsc) { $arguments += '--force-calibrated-tsc-leaf' }
 if ($ControlSocket) { $arguments += @('-s', $ControlSocket) }
 if ($WindowTouch) {
     $touchPipe = Get-RunPipe '\\.\pipe\cf-touch'
-    $arguments += @('--input', "multi-touch[path=$touchPipe,width=720,height=1080]")
+    $arguments += @('--input', "multi-touch[path=$touchPipe,width=$displayWidth,height=$displayHeight]")
 }
 foreach ($device in $InputDevice) { $arguments += @('--input', $device) }
 $arguments += @($Kernel, '-i', $Initrd, '-p', $params, '--block', "path=$Disk")
@@ -293,6 +350,16 @@ $result = [ordered]@{
     control_pipe = $ControlSocket
     shell_pipe = $ShellPipe
     logcat_pipe = $LogcatPipe
+    cpus = $Cpus
+    memory_mib = $MemoryMiB
+    gpu_mode = $GpuMode
+    display_preset = $DisplayPreset
+    display_width = $displayWidth
+    display_height = $displayHeight
+    display_dpi = $DisplayDpi
+    separate_gpu_process = [bool]$SeparateGpuProcess
+    sandbox_requested = [bool]$EnableSandbox
+    balloon_page_reporting = [bool]$BalloonPageReporting
     quiet_serial = [bool]$QuietSerial
     calibrated_tsc = [bool]$CalibratedTsc
     measurement = $null

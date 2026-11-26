@@ -1,0 +1,109 @@
+diff --git a/devices/src/virtio/vhost_user_backend/gpu/sys/windows.rs b/devices/src/virtio/vhost_user_backend/gpu/sys/windows.rs
+index 8cb507dd3..1e0e83349 100644
+--- a/devices/src/virtio/vhost_user_backend/gpu/sys/windows.rs
++++ b/devices/src/virtio/vhost_user_backend/gpu/sys/windows.rs
+@@ -234,7 +234,10 @@ pub struct WindowProcedureThreadSplitConfig {
+     pub vmm_config: WindowProcedureThreadVmmConfig,
+ }
+ 
+-pub fn run_gpu_device(opts: Options) -> anyhow::Result<()> {
++pub fn run_gpu_device(
++    opts: Options,
++    lower_token: impl FnOnce() -> anyhow::Result<()>,
++) -> anyhow::Result<()> {
+     cros_tracing::init();
+ 
+     let raw_transport_tube = opts.bootstrap as RawDescriptor;
+@@ -254,13 +257,7 @@ pub fn run_gpu_device(opts: Options) -> anyhow::Result<()> {
+         .recv()
+         .context("failed to parse GPU backend config from bootstrap tube")?;
+ 
+-    // TODO(b/213170185): Uncomment once sandbox is upstreamed.
+-    // if sandbox::is_sandbox_target() {
+-    //     sandbox::TargetServices::get()
+-    //         .expect("failed to get target services")
+-    //         .unwrap()
+-    //         .lower_token();
+-    // }
++    lower_token()?;
+ 
+     let wndproc_thread = wndproc_thread_builder
+         .start_thread()
+diff --git a/sandbox/build.rs b/sandbox/build.rs
+index adf46b1e9..d48e649da 100644
+--- a/sandbox/build.rs
++++ b/sandbox/build.rs
+@@ -9,6 +9,7 @@ static BINDINGS_FILE: &str = "bindings.rs";
+ 
+ pub fn setup_windows_prebuilts() {
+     println!("cargo:rustc-link-lib=dbghelp");
++    println!("cargo:rustc-link-lib=delayimp");
+     println!("cargo:rustc-link-lib=gdi32");
+     println!("cargo:rustc-link-lib=oleaut32");
+     println!("cargo:rustc-link-lib=setupapi");
+@@ -16,9 +17,8 @@ pub fn setup_windows_prebuilts() {
+     println!("cargo:rustc-link-lib=user32");
+     println!("cargo:rustc-link-lib=winmm");
+ 
+-    if std::env::var("CARGO_CFG_DEBUG_ASSERTIONS").is_ok() {
+-        println!("cargo:rustc-link-lib=ucrtd");
+-    }
++    // The Chromium prebuilt references the debug UCRT in both Rust build profiles.
++    println!("cargo:rustc-link-lib=ucrtd");
+ 
+     println!("cargo:rustc-link-lib=libsandbox");
+ 
+diff --git a/src/crosvm/sys/windows/broker.rs b/src/crosvm/sys/windows/broker.rs
+index be1885e76..c5f11c009 100644
+--- a/src/crosvm/sys/windows/broker.rs
++++ b/src/crosvm/sys/windows/broker.rs
+@@ -187,6 +187,7 @@ fn process_policy(process_type: ProcessType, cfg: &Config) -> sandbox::policy::P
+         ProcessType::Snd => sandbox::policy::SND,
+         ProcessType::Broker => unimplemented!("No broker policy"),
+         ProcessType::Spu => unimplemented!("No SPU policy"),
++        ProcessType::UnknownType => unimplemented!("No policy for an unknown process type"),
+     };
+ 
+     for dll in BLOCKLIST_DLLS.iter() {
+diff --git a/src/main.rs b/src/main.rs
+index 1b2d57b97..278328a27 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -542,7 +542,11 @@ fn start_device(opts: cmdline::DeviceCommand) -> std::result::Result<(), ()> {
+     let result = match opts.command {
+         cmdline::DeviceSubcommand::CrossPlatform(command) => match command {
+             CrossPlatformDevicesCommands::Block(cfg) => run_block_device(cfg),
+-            #[cfg(feature = "gpu")]
++            #[cfg(all(windows, feature = "gpu", feature = "sandbox"))]
++            CrossPlatformDevicesCommands::Gpu(cfg) => run_gpu_device(cfg, sys::sandbox_lower_token),
++            #[cfg(all(windows, feature = "gpu", not(feature = "sandbox")))]
++            CrossPlatformDevicesCommands::Gpu(cfg) => run_gpu_device(cfg, || Ok(())),
++            #[cfg(all(not(windows), feature = "gpu"))]
+             CrossPlatformDevicesCommands::Gpu(cfg) => run_gpu_device(cfg),
+             #[cfg(feature = "net")]
+             CrossPlatformDevicesCommands::Net(cfg) => run_net_device(cfg),
+diff --git a/src/sys/windows/main.rs b/src/sys/windows/main.rs
+index fc7eae949..8d8affa51 100644
+--- a/src/sys/windows/main.rs
++++ b/src/sys/windows/main.rs
+@@ -95,6 +95,7 @@ pub fn sandbox_lower_token() -> Result<()> {
+         .exit_context(Exit::SandboxError, "sandbox operation failed")?
+     {
+         target.lower_token();
++        info!("Lowered sandbox token");
+     }
+     Ok(())
+ }
+diff --git a/src/sys/windows.rs b/src/sys/windows.rs
+index 75844fb2c..25971f9d5 100644
+--- a/src/sys/windows.rs
++++ b/src/sys/windows.rs
+@@ -2646,7 +2655,7 @@ fn run_vm(
+     #[cfg(feature = "sandbox")]
+     if sandbox::is_sandbox_target() {
+         sandbox::TargetServices::get()
+-            .exit_code_from_err("failed to create sandbox")?
++            .exit_context(Exit::SandboxError, "failed to create sandbox")?
+             .expect("Could not create sandbox!")
+             .lower_token();
+     }

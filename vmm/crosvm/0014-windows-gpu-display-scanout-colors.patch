@@ -1,0 +1,231 @@
+diff --git a/devices/src/virtio/gpu/mod.rs b/devices/src/virtio/gpu/mod.rs
+--- a/devices/src/virtio/gpu/mod.rs
++++ b/devices/src/virtio/gpu/mod.rs
+@@ -426,7 +426,7 @@
+                 };
+ 
+                 self.virtio_gpu
+-                    .resource_create_3d(resource_id, resource_create_3d)
++                    .resource_create_2d(resource_id, resource_create_3d)
+             }
+             GpuCommand::ResourceUnref(info) => {
+                 self.virtio_gpu.unref_resource(info.resource_id.to_native())
+diff --git a/devices/src/virtio/gpu/virtio_gpu.rs b/devices/src/virtio/gpu/virtio_gpu.rs
+--- a/devices/src/virtio/gpu/virtio_gpu.rs
++++ b/devices/src/virtio/gpu/virtio_gpu.rs
+@@ -70,6 +70,12 @@
+ use super::protocol::VIRTIO_GPU_BLOB_FLAG_CREATE_GUEST_HANDLE;
+ use super::protocol::VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE;
+ use super::protocol::VIRTIO_GPU_BLOB_MEM_HOST3D;
++#[cfg(windows)]
++use super::protocol::{
++    VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM, VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM,
++    VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM, VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM,
++    VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM, VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM,
++};
+ use super::VirtioScanoutBlobData;
+ use crate::virtio::gpu::edid::DisplayInfo;
+ use crate::virtio::gpu::edid::EdidBytes;
+@@ -103,6 +109,7 @@
+     size: u64,
+     shmem_offset: Option<u64>,
+     scanout_data: Option<VirtioScanoutBlobData>,
++    format_2d: Option<u32>,
+     /// Maps display `surface_id` to `import_id`.
+     display_import: Map<u32, u32>,
+     rutabaga_external_mapping: bool,
+@@ -124,6 +131,8 @@
+     shmem_offset: Option<u64>,
+     scanout_data: Option<VirtioScanoutBlobData>,
+     guest_cpu_mappable: bool,
++    #[serde(default)]
++    format_2d: Option<u32>,
+ }
+ 
+ impl VirtioGpuResource {
+@@ -143,6 +152,7 @@
+             size,
+             shmem_offset: None,
+             scanout_data: None,
++            format_2d: None,
+             display_import: Map::new(),
+             rutabaga_external_mapping: false,
+             guest_cpu_mappable,
+@@ -163,6 +173,7 @@
+             shmem_offset: self.shmem_offset,
+             scanout_data: self.scanout_data,
+             guest_cpu_mappable: self.guest_cpu_mappable,
++            format_2d: self.format_2d,
+         }
+     }
+ 
+@@ -176,7 +187,49 @@
+         );
+         resource.backing_iovecs = s.backing_iovecs;
+         resource.scanout_data = s.scanout_data;
++        resource.format_2d = s.format_2d;
+         resource
++    }
++}
++
++#[cfg(windows)]
++fn convert_scanout_to_bgrx(pixels: &mut [u8], stride: usize, width: usize, format: u32) {
++    let swizzle = match format {
++        VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM | VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM => [2, 1, 0, 3],
++        VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM | VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM => [3, 2, 1, 0],
++        VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM | VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM => [1, 2, 3, 0],
++        _ => return,
++    };
++    if width == 0 {
++        return;
++    }
++    // The framebuffer region includes the padding between rows, but no padding after
++    // the last row. Limit conversion to the pixels written by transfer_read.
++    for row in pixels.chunks_mut(stride) {
++        for pixel in row[..width * 4].chunks_exact_mut(4) {
++            let [b, g, r, x] = swizzle.map(|channel| pixel[channel]);
++            pixel.copy_from_slice(&[b, g, r, x]);
++        }
++    }
++}
++
++#[cfg(all(test, windows))]
++#[test]
++fn convert_scanout_to_bgrx_preserves_padding_and_channel_order() {
++    use super::protocol::VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM;
++
++    for (format, pixel) in [
++        (VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, [3, 2, 1, 4]),
++        (VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM, [1, 2, 3, 4]),
++        (VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM, [1, 2, 3, 4]),
++        (VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM, [4, 1, 2, 3]),
++        (VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM, [4, 1, 2, 3]),
++        (VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM, [4, 3, 2, 1]),
++        (VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM, [4, 3, 2, 1]),
++    ] {
++        let mut rows = [pixel, [255; 4], pixel].concat();
++        convert_scanout_to_bgrx(&mut rows, 8, 1, format);
++        assert_eq!(rows, [3, 2, 1, 4, 255, 255, 255, 255, 3, 2, 1, 4]);
+     }
+ }
+ 
+@@ -439,11 +492,36 @@
+         let mut transfer = Transfer3D::new_2d(0, 0, self.width, self.height, 0);
+         transfer.stride = fb.stride();
+         let fb_slice = fb.as_volatile_slice();
+-        let buf = IoSliceMut::new(
+-            // SAFETY: trivially safe
+-            unsafe { std::slice::from_raw_parts_mut(fb_slice.as_mut_ptr(), fb_slice.size()) },
+-        );
+-        rutabaga.transfer_read(0, resource.resource_id, transfer, Some(buf))?;
++        // SAFETY: The framebuffer is reserved for this transfer until flip publishes it.
++        let pixels =
++            unsafe { std::slice::from_raw_parts_mut(fb_slice.as_mut_ptr(), fb_slice.size()) };
++        rutabaga.transfer_read(
++            0,
++            resource.resource_id,
++            transfer,
++            Some(IoSliceMut::new(pixels)),
++        )?;
++
++        #[cfg(windows)]
++        {
++            // A blob's DRM FourCC describes the scanout's layout. A legacy 2D resource comes
++            // with a virtio format instead. In both cases the GDI DIB expects B, G, R, unused.
++            let format = match resource.scanout_data {
++                Some(data) if matches!(&data.drm_format.to_le_bytes(), b"AB24" | b"XB24") => {
++                    Some(VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM)
++                }
++                Some(_) => None,
++                None => resource.format_2d,
++            };
++            if let Some(format) = format {
++                convert_scanout_to_bgrx(
++                    pixels,
++                    transfer.stride as usize,
++                    self.width as usize,
++                    format,
++                );
++            }
++        }
+ 
+         display.flip(surface_id);
+         Ok(OkNoData)
+@@ -997,22 +1075,33 @@
+         self.rutabaga.poll_descriptor().map(to_safe_descriptor)
+     }
+ 
++    pub fn resource_create_2d(
++        &mut self,
++        resource_id: u32,
++        args: ResourceCreate3D,
++    ) -> VirtioGpuResult {
++        self.create_resource(resource_id, args, Some(args.format))
++    }
++
+     /// Creates a 3D resource with the given properties and resource_id.
+     pub fn resource_create_3d(
+         &mut self,
+         resource_id: u32,
+-        resource_create_3d: ResourceCreate3D,
++        args: ResourceCreate3D,
+     ) -> VirtioGpuResult {
+-        self.rutabaga
+-            .resource_create_3d(resource_id, resource_create_3d)?;
+-
+-        let resource = VirtioGpuResource::new(
+-            resource_id,
+-            resource_create_3d.width,
+-            resource_create_3d.height,
+-            0,
+-            false,
+-        );
++        self.create_resource(resource_id, args, None)
++    }
++
++    fn create_resource(
++        &mut self,
++        resource_id: u32,
++        args: ResourceCreate3D,
++        format_2d: Option<u32>,
++    ) -> VirtioGpuResult {
++        self.rutabaga.resource_create_3d(resource_id, args)?;
++
++        let mut resource = VirtioGpuResource::new(resource_id, args.width, args.height, 0, false);
++        resource.format_2d = format_2d;
+ 
+         // Rely on rutabaga to check for duplicate resource ids.
+         self.resources.insert(resource_id, resource);
+diff --git a/gpu_display/src/gpu_display_win/cpu_display.rs b/gpu_display/src/gpu_display_win/cpu_display.rs
+--- a/gpu_display/src/gpu_display_win/cpu_display.rs
++++ b/gpu_display/src/gpu_display_win/cpu_display.rs
+@@ -10,12 +10,16 @@
+ use winapi::shared::windef::HWND;
+ use winapi::shared::windef::RECT;
+ use winapi::um::wingdi::GetStockObject;
++use winapi::um::wingdi::SetBrushOrgEx;
++use winapi::um::wingdi::SetStretchBltMode;
+ use winapi::um::wingdi::StretchDIBits;
+ use winapi::um::wingdi::BITMAPINFO;
+ use winapi::um::wingdi::BITMAPINFOHEADER;
+ use winapi::um::wingdi::BI_RGB;
+ use winapi::um::wingdi::BLACK_BRUSH;
++use winapi::um::wingdi::COLORONCOLOR;
+ use winapi::um::wingdi::DIB_RGB_COLORS;
++use winapi::um::wingdi::HALFTONE;
+ use winapi::um::wingdi::SRCCOPY;
+ use winapi::um::winuser::BeginPaint;
+ use winapi::um::winuser::EndPaint;
+@@ -161,6 +165,12 @@
+                     biSizeImage: self.front.len() as u32,
+                     ..std::mem::zeroed()
+                 };
++                let scaled = width != self.width as i32 || height != self.height as i32;
++                if scaled && SetStretchBltMode(dc, HALFTONE) != 0 {
++                    SetBrushOrgEx(dc, 0, 0, std::ptr::null_mut());
++                } else {
++                    SetStretchBltMode(dc, COLORONCOLOR);
++                }
+                 StretchDIBits(
+                     dc,
+                     x,

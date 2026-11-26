@@ -32,8 +32,17 @@ OpenWSA 的 crosvm Windows 分支说明。源码在独立仓库，许可证 BSD-
 | `0008-windows-gpu-display-dib-present.patch` | 补齐 Windows 2D 的 `framebuffer()` 和 `flip()`。GPU worker 写后缓冲并交换完成的帧，窗口线程用 `WM_PAINT` / `StretchDIBits` 呈现，缩放和触控共用等比区域。0008 还把 0007 的 `show_window_for_display` 改成可缩放窗口并加 `SWP_FRAMECHANGED`，所以单独应用 0007 时窗口仍是固定尺寸 |
 | `0009-windows-serial-input.patch` | Windows 的 8250 串口宿主到客机输入：`arch/src/serial/sys/windows.rs` 原来用一条 20 ms 轮询的同步 `ReadFile` 读重叠管道，实测整行会丢；它与设备侧的读者抢同一个管道实例，一行命令会被拆进两条队列。补丁删掉那条轮询读者，改由 `devices/src/serial/sys/windows.rs` 里的阻塞重叠读线程独占读取，按字节送进 UART。`--serial` 不再需要 `stdin=true`（该参数会关掉 `arch` 的读者，现在会关掉唯一读者） |
 | `0011-windows-firmware-block-devices.patch` | Windows vhost-user 块设备传递 `--block` 的 PCI 地址。BIOS 启动时，前端按块后端默认的 256 项声明队列容量，U-Boot 可探测三块磁盘 |
+| `0012-windows-virtio-console-disconnect.patch` | logcat 等 virtio-console 的宿主命名管道客户端断开时，由输入线程结束读取并交还管道，避免 `BrokenPipe` 引发 panic 并拖延 VM 退出 |
+| `0013-windows-gpu-display-per-monitor-dpi.patch` | 窗口线程使用 Per-Monitor V2 DPI 感知，按窗口所在显示器的 DPI 和工作区计算初始尺寸，处理 `WM_DPICHANGED` |
+| `0014-windows-gpu-display-scanout-colors.patch` | 按客机资源的像素格式转换 2D 回退帧，修复 GDI 呈现时的红蓝通道互换。窗口画面缩放时使用 GDI `HALFTONE` 滤波 |
+| `0015-windows-gpu-display-adaptive-workarea.patch` | 2D 窗口随跨屏 DPI、显示分辨率和工作区变化重新约束尺寸，画面与触控沿用同一等比区域 |
+| `0016-windows-gpu-display-adaptive-colors.patch` | 按资源元数据识别八种常见 32 位 RGB 像素布局，原生布局直接上屏。1:1 和整数放大保留像素边缘，其余缩放使用 `HALFTONE` |
+| `0017-windows-gpu-display-live-resize.patch` | 2D 客户区改变尺寸时立即重画。放大时保留像素边缘，缩小时继续使用 `HALFTONE` |
+| `0018-whpx-balloon-page-reporting.patch` | 区分空闲页回报和气球充气。WHP 丢弃回报页的内容并保留 GPA 映射，客机收到完成通知后可以直接复用这些页 |
+| `0019-windows-gpu-sandbox.patch` | 修复 Windows 沙箱构建，在独立 GPU worker 创建窗口线程前降低令牌 |
+| `0020-windows-portrait-display-size.patch` | 窗口模式显式请求竖屏时，按竖屏方向应用客机分辨率上限 |
 
-这些补丁只用于 M0 实验，每个问题都应作为独立修复回馈上游或替换成正式实现。
+这些补丁用于 M0 与 M1 实验，每个问题都应作为独立修复回馈上游或替换成正式实现。
 
 ## 启动
 
@@ -128,10 +137,27 @@ python ..\..\tools\m0\sensors-host.py \\.\pipe\cf-sensors-control \\.\pipe\cf-se
 | `-LogcatPipe` | logcat 管道前缀（hvc2 / num=3），给了就落盘 |
 | `-ShellPipe` | 数据用 virtio-console 管道（num=6），配 `console.py` 的 `pipeshell` |
 | `-InputDevice` | 额外的 `--input` 参数，可重复 |
-| `-WindowTouch` | 加一条多点触控设备并把窗口鼠标映射到客机 |
+| `-WindowTouch` | 加一条多点触控设备，使用客机显示的分辨率作为坐标范围 |
+| `-DisplayPreset` | 选择 `Phone`（默认）、`Compact`、`HighRes` 或 `Legacy` |
+| `-DisplayDpi` | 覆盖预设的 Android DPI，更新本轮 Cuttlefish initrd 副本中的 `androidboot.lcd_density` |
 | `-LogLevel` | crosvm 日志级别，默认 `INFO` |
 | `-KeepRunning` | 观察结束后保留 VM，不能与自动停止或采样同用 |
 | `-ExitStats` | 传 `--exit-stats` 并在退出后解析 VM exit 表 |
+
+### 显示预设
+
+手机竖屏预设需要应用 `0020` 后重新构建的 crosvm。
+
+| `-DisplayPreset` | 客机分辨率 | Android DPI | 用途 |
+|---|---:|---:|---|
+| `Phone` | 720×1600 | 320 | 默认手机竖屏，兼顾清晰度和渲染开销 |
+| `Compact` | 432×960 | 192 | 工作区较小，窗口更容易按 1:1 显示 |
+| `HighRes` | 864×1920 | 384 | 工作区足够大时增加渲染细节，每帧像素数为默认的 1.44 倍 |
+| `Legacy` | 720×1080 | 沿用镜像（Cuttlefish 测试镜像为 280） | 旧布局、固定坐标的自动化和跑分对照 |
+
+前三组都是 9:20，Android 布局均为 360×800 dp。分辨率决定每帧像素数，Android DPI 决定应用用多少像素绘制同样大小的界面。只提高 `-DisplayDpi` 会放大应用界面，客机仍输出原来的像素数。
+
+Windows 缩放控制窗口边框、标题栏和窗口在屏幕上的逻辑尺寸。窗口启动时会按所在屏幕的工作区调整。对于 2D 呈现，显示区域与客机尺寸一致时逐像素显示，小于客机尺寸时缩小画面。触控范围使用客机分辨率。
 
 ### 客机网络
 
@@ -217,7 +243,8 @@ set_mouse_mode / flip_to），`VirtioGpuScanout::flush` 每帧在 `virtio_gpu.rs
 
 2D 呈现使用两个独立的像素缓冲。GPU worker 写完一帧后在互斥锁下交换前后缓冲，
 窗口线程在 `WM_PAINT` 中用 `StretchDIBits` 读取已提交的帧。调整窗口时会计算
-等比居中的客户区，鼠标触控使用相同的区域。黑边点击不开始触控，拖动到边界后仍能结束手势。
+等比居中的显示区域并立即重画，鼠标触控使用同一区域。黑边点击不开始触控，拖动到边界后仍能结束手势。
+窗口缩放使用客机当前分辨率的帧，显示区域与客机分辨率一致时可以逐像素呈现。
 启动时加 `-WindowTouch` 以在本轮启用多点触控设备。
 
 代价与限制：上表与本段的数字来自单 DIB 的 0008 版本（`.m0/logs/dib2`，60 s 采样）：

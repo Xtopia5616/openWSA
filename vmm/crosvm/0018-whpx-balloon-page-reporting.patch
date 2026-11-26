@@ -1,0 +1,179 @@
+diff --git a/devices/src/virtio/balloon.rs b/devices/src/virtio/balloon.rs
+index 4dcbdf3ef..2ecc2ab4f 100644
+--- a/devices/src/virtio/balloon.rs
++++ b/devices/src/virtio/balloon.rs
+@@ -847,6 +847,7 @@ fn free_memory(
+     vm_memory_client: &VmMemoryClient,
+     mem: &GuestMemory,
+     ranges: Vec<(GuestAddress, u64)>,
++    reported: bool,
+ ) {
+     // If the memory is locked and device sandboxing is enabled (inferred from
+     // `use_punchhole_locked() == false`), then free the memory directly from the sandboxed
+@@ -865,7 +866,7 @@ fn free_memory(
+         }
+         return;
+     }
+-    if let Err(e) = vm_memory_client.dynamically_free_memory_ranges(ranges) {
++    if let Err(e) = vm_memory_client.dynamically_free_memory_ranges(ranges, reported) {
+         warn!("Failed to dynamically free memory ranges: {e:#}");
+     }
+ }
+@@ -931,7 +932,7 @@ fn run_worker(
+             inflate_queue,
+             EventAsync::new(inflate_queue_evt, &ex).expect("failed to create async event"),
+             release_memory_tube.as_ref(),
+-            |ranges| free_memory(&vm_memory_client, &mem, ranges),
++            |ranges| free_memory(&vm_memory_client, &mem, ranges, /* reported= */ false),
+             stop_rx,
+         );
+         let inflate = inflate.fuse();
+@@ -991,7 +992,7 @@ fn run_worker(
+                 reporting_queue,
+                 EventAsync::new(reporting_queue_evt, &ex).expect("failed to create async event"),
+                 release_memory_tube.as_ref(),
+-                |ranges| free_memory(&vm_memory_client, &mem, ranges),
++                |ranges| free_memory(&vm_memory_client, &mem, ranges, /* reported= */ true),
+                 stop_rx,
+             )
+             .left_future()
+diff --git a/hypervisor/src/lib.rs b/hypervisor/src/lib.rs
+index 0aff8b76a..fa62b3244 100644
+--- a/hypervisor/src/lib.rs
++++ b/hypervisor/src/lib.rs
+@@ -295,6 +295,11 @@ pub trait Vm: Send + Sync {
+     /// Events from virtio-balloon that affect the state for guest memory and host memory.
+     fn handle_balloon_event(&self, event: BalloonEvent) -> Result<()>;
+ 
++    /// Discard a free page range while allowing the guest to use it again immediately.
++    fn handle_balloon_page_report(&self, region: MemRegion) -> Result<()> {
++        self.handle_balloon_event(BalloonEvent::Inflate(region))
++    }
++
+     /// Registers with the hypervisor for crosvm to handle any guest hypercall in the range.
+     fn enable_hypercalls(&self, nr: u64, count: usize) -> Result<()>;
+ 
+diff --git a/hypervisor/src/whpx/vm.rs b/hypervisor/src/whpx/vm.rs
+index 6cc3d9bd2..454d185cc 100644
+--- a/hypervisor/src/whpx/vm.rs
++++ b/hypervisor/src/whpx/vm.rs
+@@ -13,6 +13,7 @@ use std::convert::TryInto;
+ use std::sync::Arc;
+ use std::sync::RwLock;
+ 
++use base::debug;
+ use base::error;
+ use base::info;
+ use base::pagesize;
+@@ -40,6 +41,7 @@ use vm_memory::GuestAddress;
+ use vm_memory::GuestMemory;
+ use winapi::shared::winerror::ERROR_BUSY;
+ use winapi::shared::winerror::ERROR_SUCCESS;
++use winapi::um::memoryapi::DiscardVirtualMemory;
+ use winapi::um::memoryapi::OfferVirtualMemory;
+ use winapi::um::memoryapi::ReclaimVirtualMemory;
+ use winapi::um::memoryapi::VmOfferPriorityBelowNormal;
+@@ -59,6 +61,7 @@ use crate::HypervisorKind;
+ use crate::IoEventAddress;
+ use crate::LapicState;
+ use crate::MemCacheType;
++use crate::MemRegion;
+ use crate::MemSlot;
+ use crate::TriggerMode;
+ use crate::VcpuX86_64;
+@@ -737,6 +740,28 @@ impl Vm for WhpxVm {
+         }
+     }
+ 
++    fn handle_balloon_page_report(&self, region: MemRegion) -> Result<()> {
++        let size = usize::try_from(region.size).map_err(|_| Error::new(EINVAL))?;
++        let page_size = pagesize();
++        if region.guest_address.offset() % page_size as u64 != 0 || size % page_size != 0 {
++            return Err(Error::new(EINVAL));
++        }
++        let host_address = self
++            .guest_mem
++            .get_host_address_range(region.guest_address, size)
++            .map_err(|_| Error::new(EINVAL))?;
++
++        // SAFETY: The aligned range is wholly within a guest RAM mapping.
++        // The driver holds these free pages until the reporting descriptor is returned.
++        // DiscardVirtualMemory leaves the WHPX mapping in place for subsequent guest access.
++        let result = unsafe { DiscardVirtualMemory(host_address.cast_mut().cast(), size) };
++        if result != ERROR_SUCCESS {
++            return Err(Error::new(result));
++        }
++        debug!("Balloon: discarded {size} bytes from free page reporting");
++        Ok(())
++    }
++
+     fn get_guest_phys_addr_bits(&self) -> u8 {
+         // Assume the guest physical address size is the same as the host.
+         host_phys_addr_bits()
+diff --git a/vm_control/src/api.rs b/vm_control/src/api.rs
+index 3248ad20b..98ba1d657 100644
+--- a/vm_control/src/api.rs
++++ b/vm_control/src/api.rs
+@@ -142,9 +142,13 @@ impl VmMemoryClient {
+         }
+     }
+ 
+-    /// Call hypervisor to free the given memory ranges.
+-    pub fn dynamically_free_memory_ranges(&self, ranges: Vec<(GuestAddress, u64)>) -> Result<()> {
+-        self.request_unit(&VmMemoryRequest::DynamicallyFreeMemoryRanges { ranges })
++    /// Release balloon memory. Reported pages can be reused as soon as the descriptor completes.
++    pub fn dynamically_free_memory_ranges(
++        &self,
++        ranges: Vec<(GuestAddress, u64)>,
++        reported: bool,
++    ) -> Result<()> {
++        self.request_unit(&VmMemoryRequest::DynamicallyFreeMemoryRanges { ranges, reported })
+     }
+ 
+     /// Call hypervisor to reclaim a priorly freed memory range.
+diff --git a/vm_control/src/lib.rs b/vm_control/src/lib.rs
+index 56659e675..87ef6ffc7 100644
+--- a/vm_control/src/lib.rs
++++ b/vm_control/src/lib.rs
+@@ -681,7 +681,10 @@ pub enum VmMemoryRequest {
+         num_file_mappings: usize,
+     },
+     /// Call hypervisor to free the given memory range.
+-    DynamicallyFreeMemoryRanges { ranges: Vec<(GuestAddress, u64)> },
++    DynamicallyFreeMemoryRanges {
++        ranges: Vec<(GuestAddress, u64)>,
++        reported: bool,
++    },
+     /// Call hypervisor to reclaim a priorly freed memory range.
+     DynamicallyReclaimMemoryRanges { ranges: Vec<(GuestAddress, u64)> },
+     /// Balloon allocation/deallocation target reached.
+@@ -1092,18 +1095,19 @@ impl VmMemoryRequest {
+                     VmMemoryResponse::Err(error.into())
+                 }
+             },
+-            DynamicallyFreeMemoryRanges { ranges } => {
++            DynamicallyFreeMemoryRanges { ranges, reported } => {
+                 let mut r = VmMemoryResponse::Ok;
+                 for (guest_address, size) in ranges {
+-                    match vm
+-                        .handle_balloon_event(BalloonEvent::Inflate(MemRegion {
+-                            guest_address,
+-                            size,
+-                        }))
+-                        .context(
+-                            "failed to handle the inflate balloon event when freeing memory ranges \
+-                             dynamically",
+-                        ) {
++                    let region = MemRegion {
++                        guest_address,
++                        size,
++                    };
++                    let result = if reported {
++                        vm.handle_balloon_page_report(region)
++                    } else {
++                        vm.handle_balloon_event(BalloonEvent::Inflate(region))
++                    };
++                    match result.context("failed to free a balloon memory range") {
+                         Ok(_) => {}
+                         Err(e) => {
+                             error!("{:?}", e);

@@ -1,0 +1,11 @@
+# Run with -BalloonPageReporting and a writable Cuttlefish 16644040 disk.
+expect ^\[\s*\d+\.\d+\]\s+init:\s+processing\s+action\s+\(sys\.boot_completed=1\)\s+from --timeout 180
+waitinput 90
+netshell
+run su 0 sh -c 'echo 5 > /sys/module/page_reporting/parameters/page_reporting_order'
+run su 0 insmod /system_dlkm/lib/modules/virtio_balloon.ko
+run cat /sys/bus/virtio/drivers/virtio_balloon/virtio*/features
+run su 0 sh -c 'dd if=/dev/zero of=/dev/openwsa-m1-pages bs=1048576 count=64 && rm /dev/openwsa-m1-pages'
+run sleep 10
+run su 0 sh -c 'dd if=/dev/zero of=/dev/openwsa-m1-pages bs=1048576 count=64 && cmp -n 67108864 /dev/openwsa-m1-pages /dev/zero && rm /dev/openwsa-m1-pages' && echo M1_PAGE_REPORTING_REUSE=PASS
+quit

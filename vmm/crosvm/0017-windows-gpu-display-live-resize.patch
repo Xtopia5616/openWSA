@@ -1,0 +1,149 @@
+diff --git a/gpu_display/src/gpu_display_win/cpu_display.rs b/gpu_display/src/gpu_display_win/cpu_display.rs
+index b31946d48..d33979818 100644
+--- a/gpu_display/src/gpu_display_win/cpu_display.rs
++++ b/gpu_display/src/gpu_display_win/cpu_display.rs
+@@ -41,14 +41,8 @@ impl Viewport {
+         x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+     }
+ 
+-    fn is_integer_upscale(self, source_width: i32, source_height: i32) -> bool {
+-        source_width > 0
+-            && source_height > 0
+-            && self.width >= source_width
+-            && self.height >= source_height
+-            && self.width % source_width == 0
+-            && self.height % source_height == 0
+-            && self.width / source_width == self.height / source_height
++    fn is_downscale(self, source_width: i32, source_height: i32) -> bool {
++        self.width < source_width || self.height < source_height
+     }
+ }
+ 
+@@ -175,10 +169,11 @@ impl CpuDisplay {
+                     biSizeImage: self.front.len() as u32,
+                     ..std::mem::zeroed()
+                 };
+-                // Exact pixel duplication stays sharp at 1:1 and integer zoom levels.
+-                if !self
++                // Average pixels only when shrinking. At 1:1 and when enlarging,
++                // preserve the source edges even at a fractional zoom level.
++                if self
+                     .viewport
+-                    .is_integer_upscale(self.width as i32, self.height as i32)
++                    .is_downscale(self.width as i32, self.height as i32)
+                     && SetStretchBltMode(dc, HALFTONE) != 0
+                 {
+                     SetBrushOrgEx(dc, x, y, std::ptr::null_mut());
+@@ -213,19 +208,19 @@ impl CpuDisplay {
+ 
+ #[cfg(test)]
+ #[test]
+-fn integer_zoom_requires_the_same_whole_scale_on_both_axes() {
+-    for (width, height, integer) in [
+-        (720, 1280, true),
+-        (1440, 2560, true),
+-        (540, 960, false),
+-        (1080, 1920, false),
+-        (1440, 3840, false),
++fn only_downscaling_averages_pixels() {
++    for (width, height, downscale) in [
++        (720, 1080, false),
++        (1440, 2160, false),
++        (900, 1350, false),
++        (540, 810, true),
++        (719, 1078, true),
+     ] {
+         let viewport = Viewport {
+             width,
+             height,
+             ..Viewport::default()
+         };
+-        assert_eq!(viewport.is_integer_upscale(720, 1280), integer);
++        assert_eq!(viewport.is_downscale(720, 1080), downscale);
+     }
+ }
+diff --git a/gpu_display/src/gpu_display_win/surface.rs b/gpu_display/src/gpu_display_win/surface.rs
+index 1aa1d4d38..f4b0d00f1 100644
+--- a/gpu_display/src/gpu_display_win/surface.rs
++++ b/gpu_display/src/gpu_display_win/surface.rs
+@@ -505,6 +505,7 @@ impl Surface {
+                     ));
+                     // SAFETY: this callback runs on the owner of the live window.
+                     CpuDisplay::invalidate(unsafe { window.handle() });
++                    return Some(0);
+                 }
+                 return None;
+             }
+diff --git a/gpu_display/src/gpu_display_win/window_message_dispatcher.rs b/gpu_display/src/gpu_display_win/window_message_dispatcher.rs
+index 5917b032c..7dc10bf9f 100644
+--- a/gpu_display/src/gpu_display_win/window_message_dispatcher.rs
++++ b/gpu_display/src/gpu_display_win/window_message_dispatcher.rs
+@@ -297,7 +297,9 @@ impl WindowMessageDispatcher {
+         // Third, check if the message is targeting an in-use GUI window.
+         self.in_use_gui_windows
+             .get_mut(&hwnd)
+-            .map(|processor| processor.process_window_message(packet, &self.keyboard_input_manager))
++            .and_then(|processor| {
++                processor.process_window_message(packet, &self.keyboard_input_manager)
++            })
+     }
+ 
+     // TODO(b/306407787): We won't need this once we have full support for multi-window.
+diff --git a/gpu_display/src/gpu_display_win/window_message_processor.rs b/gpu_display/src/gpu_display_win/window_message_processor.rs
+index dd938b36a..4e477df61 100644
+--- a/gpu_display/src/gpu_display_win/window_message_processor.rs
++++ b/gpu_display/src/gpu_display_win/window_message_processor.rs
+@@ -52,7 +52,6 @@ use winapi::um::winuser::WM_XBUTTONDOWN;
+ use winapi::um::winuser::WM_XBUTTONUP;
+ 
+ use super::keyboard_input_manager::KeyboardInputManager;
+-use super::window::BasicWindow;
+ use super::window::GuiWindow;
+ use super::window::MessagePacket;
+ use super::window_message_dispatcher::DisplayEventDispatcher;
+@@ -196,7 +195,7 @@ impl WindowMessageProcessor {
+         &mut self,
+         packet: &MessagePacket,
+         keyboard_input_manager: &KeyboardInputManager,
+-    ) -> LRESULT {
++    ) -> Option<LRESULT> {
+         // Message handlers may read window states so we should update those states first.
+         let window = &mut self.window_resources.window;
+         window.update_states(packet.msg, packet.w_param);
+@@ -205,9 +204,7 @@ impl WindowMessageProcessor {
+ 
+         let window_message: WindowMessage = packet.into();
+         keyboard_input_manager.handle_window_message(window, &window_message);
+-        self.surface
+-            .handle_window_message(window, window_message)
+-            .unwrap_or_else(|| window.default_process_message(packet))
++        self.surface.handle_window_message(window, window_message)
+     }
+ 
+     pub fn process_general_message(
+diff --git a/gpu_display/src/gpu_display_win/window_procedure_thread.rs b/gpu_display/src/gpu_display_win/window_procedure_thread.rs
+index 57147970f..0ff0f6ec1 100644
+--- a/gpu_display/src/gpu_display_win/window_procedure_thread.rs
++++ b/gpu_display/src/gpu_display_win/window_procedure_thread.rs
+@@ -659,6 +659,13 @@ impl WindowProcedureThread {
+             dispatcher.dispatch_window_message(hwnd, &MessagePacket::new(msg, w_param, l_param))
+         });
+ 
++        if msg == WM_SIZE && handled.is_some() && w_param != SIZE_MINIMIZED as WPARAM {
++            // The CPU display invalidated the new client area. Paint it now so a live resize
++            // does not wait for a queued WM_PAINT while Windows processes more sizing messages.
++            // UpdateWindow sends WM_PAINT synchronously, after the dispatcher borrow has ended.
++            UpdateWindow(hwnd);
++        }
++
+         let finished_move_or_resize = msg == WM_EXITSIZEMOVE;
+         let work_area_changed = msg == WM_DISPLAYCHANGE
+             || (msg == WM_SETTINGCHANGE && w_param == SPI_SETWORKAREA as WPARAM);
+@@ -688,6 +695,7 @@ impl WindowProcedureThread {
+                 }
+             }
+         }
++        // Default processing can re-enter wnd_proc (e.g. WM_WINDOWPOSCHANGED sends WM_SIZE).
+         handled.unwrap_or_else(|| DefWindowProcW(hwnd, msg, w_param, l_param))
+     }
+ 

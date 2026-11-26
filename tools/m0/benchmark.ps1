@@ -162,6 +162,7 @@ try {
                         CmdlineFile = Join-Path $CrosvmPrepared 'cmdline-net.txt'
                         Disk = $disk; LogDir = $directory.FullName; Seconds = 180
                         ConsoleScript = Join-Path $PSScriptRoot 'scripts/crosvm-geekbench.script'
+                        DisplayPreset = 'Legacy'
                         ConsoleTimeoutSeconds = 750; WindowTouch = $true; CalibratedTsc = [bool]$CalibratedTsc
                     }
                     try { & (Join-Path $repo 'vmm/crosvm/run-direct.ps1') @opts | Out-Null } finally {

@@ -1,0 +1,262 @@
+diff --git a/devices/src/virtio/gpu/mod.rs b/devices/src/virtio/gpu/mod.rs
+index 46cb781c5..dc52d61b3 100644
+--- a/devices/src/virtio/gpu/mod.rs
++++ b/devices/src/virtio/gpu/mod.rs
+@@ -127,6 +127,26 @@ pub struct VirtioScanoutBlobData {
+     pub offsets: [u32; 4],
+ }
+ 
++fn scanout_format_to_drm(format: u32) -> Option<DrmFormat> {
++    let [first, second] = match format {
++        VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM => *b"XR",
++        VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM => *b"AR",
++        VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM => *b"AB",
++        #[cfg(windows)]
++        VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM => *b"XB",
++        #[cfg(windows)]
++        VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM => *b"BA",
++        #[cfg(windows)]
++        VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM => *b"BX",
++        #[cfg(windows)]
++        VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM => *b"RA",
++        #[cfg(windows)]
++        VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM => *b"RX",
++        _ => return None,
++    };
++    Some(DrmFormat::new(first, second, b'2', b'4'))
++}
++
+ #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+ enum VirtioGpuRing {
+     Global,
+@@ -640,16 +660,9 @@ impl Frontend {
+                 let mut strides: [u32; 4] = [0; 4];
+                 let mut offsets: [u32; 4] = [0; 4];
+ 
+-                // As of v4.19, virtio-gpu kms only really uses these formats.  If that changes,
+-                // the following may have to change too.
+-                let drm_format = match virtio_gpu_format {
+-                    VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM => DrmFormat::new(b'X', b'R', b'2', b'4'),
+-                    VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM => DrmFormat::new(b'A', b'R', b'2', b'4'),
+-                    VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM => DrmFormat::new(b'A', b'B', b'2', b'4'),
+-                    _ => {
+-                        error!("unrecognized virtio-gpu format {}", virtio_gpu_format);
+-                        return Err(GpuResponse::ErrUnspec);
+-                    }
++                let Some(drm_format) = scanout_format_to_drm(virtio_gpu_format) else {
++                    error!("unrecognized virtio-gpu format {}", virtio_gpu_format);
++                    return Err(GpuResponse::ErrUnspec);
+                 };
+ 
+                 for plane_index in 0..PLANE_INFO_MAX_COUNT {
+diff --git a/devices/src/virtio/gpu/virtio_gpu.rs b/devices/src/virtio/gpu/virtio_gpu.rs
+index c888d40bd..1004fcecb 100644
+--- a/devices/src/virtio/gpu/virtio_gpu.rs
++++ b/devices/src/virtio/gpu/virtio_gpu.rs
+@@ -70,12 +70,6 @@ use super::protocol::VirtioGpuResult;
+ use super::protocol::VIRTIO_GPU_BLOB_FLAG_CREATE_GUEST_HANDLE;
+ use super::protocol::VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE;
+ use super::protocol::VIRTIO_GPU_BLOB_MEM_HOST3D;
+-#[cfg(windows)]
+-use super::protocol::{
+-    VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM, VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM,
+-    VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM, VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM,
+-    VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM, VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM,
+-};
+ use super::VirtioScanoutBlobData;
+ use crate::virtio::gpu::edid::DisplayInfo;
+ use crate::virtio::gpu::edid::EdidBytes;
+@@ -193,20 +187,31 @@ impl VirtioGpuResource {
+ }
+ 
+ #[cfg(windows)]
+-fn convert_scanout_to_bgrx(pixels: &mut [u8], stride: usize, width: usize, format: u32) {
+-    let swizzle = match format {
+-        VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM | VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM => [2, 1, 0, 3],
+-        VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM | VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM => [3, 2, 1, 0],
+-        VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM | VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM => [1, 2, 3, 0],
+-        _ => return,
+-    };
+-    if width == 0 {
++fn scanout_bgrx_swizzle(drm_format: Option<u32>, format_2d: Option<u32>) -> Option<[usize; 4]> {
++    let fourcc = drm_format.or_else(|| {
++        format_2d
++            .and_then(super::scanout_format_to_drm)
++            .map(u32::from)
++    })?;
++    // DRM FourCC names describe the high-to-low bits of a little-endian packed pixel.
++    match &fourcc.to_le_bytes() {
++        b"AB24" | b"XB24" => Some([2, 1, 0, 3]), // R, G, B, A/X
++        b"BA24" | b"BX24" => Some([3, 2, 1, 0]), // A/X, R, G, B
++        b"RA24" | b"RX24" => Some([1, 2, 3, 0]), // A/X, B, G, R
++        _ => None, // AR24/XR24 already match, and unknown layouts are left alone.
++    }
++}
++
++#[cfg(windows)]
++fn convert_scanout_to_bgrx(pixels: &mut [u8], stride: usize, width: usize, swizzle: [usize; 4]) {
++    let row_bytes = width * 4;
++    if row_bytes == 0 {
+         return;
+     }
+     // The framebuffer region includes the padding between rows, but no padding after
+     // the last row. Limit conversion to the pixels written by transfer_read.
+     for row in pixels.chunks_mut(stride) {
+-        for pixel in row[..width * 4].chunks_exact_mut(4) {
++        for pixel in row[..row_bytes].chunks_exact_mut(4) {
+             let [b, g, r, x] = swizzle.map(|channel| pixel[channel]);
+             pixel.copy_from_slice(&[b, g, r, x]);
+         }
+@@ -216,21 +221,41 @@ fn convert_scanout_to_bgrx(pixels: &mut [u8], stride: usize, width: usize, forma
+ #[cfg(all(test, windows))]
+ #[test]
+ fn convert_scanout_to_bgrx_preserves_padding_and_channel_order() {
+-    use super::protocol::VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM;
+-
+-    for (format, pixel) in [
+-        (VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, [3, 2, 1, 4]),
+-        (VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM, [1, 2, 3, 4]),
+-        (VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM, [1, 2, 3, 4]),
+-        (VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM, [4, 1, 2, 3]),
+-        (VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM, [4, 1, 2, 3]),
+-        (VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM, [4, 3, 2, 1]),
+-        (VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM, [4, 3, 2, 1]),
++    use super::protocol::*;
++
++    for (fourcc, format, pixel) in [
++        (b"AR24", VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, [3, 2, 1, 4]),
++        (b"XR24", VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, [3, 2, 1, 4]),
++        (b"AB24", VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM, [1, 2, 3, 4]),
++        (b"XB24", VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM, [1, 2, 3, 4]),
++        (b"BA24", VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM, [4, 1, 2, 3]),
++        (b"BX24", VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM, [4, 1, 2, 3]),
++        (b"RA24", VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM, [4, 3, 2, 1]),
++        (b"RX24", VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM, [4, 3, 2, 1]),
+     ] {
+-        let mut rows = [pixel, [255; 4], pixel].concat();
+-        convert_scanout_to_bgrx(&mut rows, 8, 1, format);
+-        assert_eq!(rows, [3, 2, 1, 4, 255, 255, 255, 255, 3, 2, 1, 4]);
++        let fourcc = u32::from_le_bytes(*fourcc);
++        assert_eq!(
++            super::scanout_format_to_drm(format).map(u32::from),
++            Some(fourcc)
++        );
++        for swizzle in [
++            scanout_bgrx_swizzle(Some(fourcc), None),
++            scanout_bgrx_swizzle(None, Some(format)),
++        ] {
++            let mut rows = [pixel, [255; 4], pixel].concat();
++            if let Some(swizzle) = swizzle {
++                convert_scanout_to_bgrx(&mut rows, 8, 1, swizzle);
++            }
++            assert_eq!(rows, [3, 2, 1, 4, 255, 255, 255, 255, 3, 2, 1, 4]);
++        }
+     }
++    assert_eq!(
++        scanout_bgrx_swizzle(
++            Some(u32::from_le_bytes(*b"NV12")),
++            Some(VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM),
++        ),
++        None
++    );
+ }
+ 
+ struct VirtioGpuScanout {
+@@ -502,25 +527,18 @@ impl VirtioGpuScanout {
+             Some(IoSliceMut::new(pixels)),
+         )?;
+ 
++        // GDI DIBs expect B, G, R, unused. Use each resource's own format metadata.
+         #[cfg(windows)]
+-        {
+-            // A blob's DRM FourCC describes the scanout's layout. A legacy 2D resource comes
+-            // with a virtio format instead. In both cases the GDI DIB expects B, G, R, unused.
+-            let format = match resource.scanout_data {
+-                Some(data) if matches!(&data.drm_format.to_le_bytes(), b"AB24" | b"XB24") => {
+-                    Some(VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM)
+-                }
+-                Some(_) => None,
+-                None => resource.format_2d,
+-            };
+-            if let Some(format) = format {
+-                convert_scanout_to_bgrx(
+-                    pixels,
+-                    transfer.stride as usize,
+-                    self.width as usize,
+-                    format,
+-                );
+-            }
++        if let Some(swizzle) = scanout_bgrx_swizzle(
++            resource.scanout_data.map(|data| data.drm_format),
++            resource.format_2d,
++        ) {
++            convert_scanout_to_bgrx(
++                pixels,
++                transfer.stride as usize,
++                self.width as usize,
++                swizzle,
++            );
+         }
+ 
+         display.flip(surface_id);
+diff --git a/gpu_display/src/gpu_display_win/cpu_display.rs b/gpu_display/src/gpu_display_win/cpu_display.rs
+index efcf422a2..b31946d48 100644
+--- a/gpu_display/src/gpu_display_win/cpu_display.rs
++++ b/gpu_display/src/gpu_display_win/cpu_display.rs
+@@ -40,6 +40,16 @@ impl Viewport {
+     pub fn contains(self, x: i32, y: i32) -> bool {
+         x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+     }
++
++    fn is_integer_upscale(self, source_width: i32, source_height: i32) -> bool {
++        source_width > 0
++            && source_height > 0
++            && self.width >= source_width
++            && self.height >= source_height
++            && self.width % source_width == 0
++            && self.height % source_height == 0
++            && self.width / source_width == self.height / source_height
++    }
+ }
+ 
+ /// Owns the front buffer behind the host display mutex. The GPU worker owns the
+@@ -165,9 +175,13 @@ impl CpuDisplay {
+                     biSizeImage: self.front.len() as u32,
+                     ..std::mem::zeroed()
+                 };
+-                let scaled = width != self.width as i32 || height != self.height as i32;
+-                if scaled && SetStretchBltMode(dc, HALFTONE) != 0 {
+-                    SetBrushOrgEx(dc, 0, 0, std::ptr::null_mut());
++                // Exact pixel duplication stays sharp at 1:1 and integer zoom levels.
++                if !self
++                    .viewport
++                    .is_integer_upscale(self.width as i32, self.height as i32)
++                    && SetStretchBltMode(dc, HALFTONE) != 0
++                {
++                    SetBrushOrgEx(dc, x, y, std::ptr::null_mut());
+                 } else {
+                     SetStretchBltMode(dc, COLORONCOLOR);
+                 }
+@@ -196,3 +210,22 @@ impl CpuDisplay {
+         unsafe { winapi::um::winuser::InvalidateRect(hwnd, null(), 0) };
+     }
+ }
++
++#[cfg(test)]
++#[test]
++fn integer_zoom_requires_the_same_whole_scale_on_both_axes() {
++    for (width, height, integer) in [
++        (720, 1280, true),
++        (1440, 2560, true),
++        (540, 960, false),
++        (1080, 1920, false),
++        (1440, 3840, false),
++    ] {
++        let viewport = Viewport {
++            width,
++            height,
++            ..Viewport::default()
++        };
++        assert_eq!(viewport.is_integer_upscale(720, 1280), integer);
++    }
++}

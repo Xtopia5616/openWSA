@@ -1,0 +1,8 @@
+# 将补齐到 512 字节边界的 guest-gpu-probe 通过 gamedroid-run --apk 挂到第二块盘。
+expect sys.boot_completed=1 180
+wait 3
+shell getprop ro.build.fingerprint
+shell su 0 sh -c 'cat /dev/block/vdb > /data/local/tmp/guest-gpu-probe && chmod 755 /data/local/tmp/guest-gpu-probe' && echo M1_PROBE_''READY
+expect M1_PROBE_READY 15
+shell su 0 timeout 100 /data/local/tmp/guest-gpu-probe gles-bench
+expect GLES_BENCH=PASS 105

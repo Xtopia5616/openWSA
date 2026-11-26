@@ -1,0 +1,62 @@
+diff --git a/vm_control/src/sys/windows/gpu.rs b/vm_control/src/sys/windows/gpu.rs
+index 15c2bbc63..3fe29f451 100644
+--- a/vm_control/src/sys/windows/gpu.rs
++++ b/vm_control/src/sys/windows/gpu.rs
+@@ -50,7 +50,9 @@ impl<T: ProvideDisplayData> DisplayModeTrait for WinDisplayMode<T> {
+ 
+     fn get_virtual_display_size_4k_uhd(&self, is_4k_uhd_enabled: bool) -> (u32, u32) {
+         let (width, height) = self.get_window_size();
+-        let (width, height) = adjust_virtual_display_size(width, height, is_4k_uhd_enabled);
++        let portrait_window = matches!(self, Self::Windowed(..)) && height > width;
++        let (width, height) =
++            adjust_virtual_display_size(width, height, is_4k_uhd_enabled, portrait_window);
+         info!("Guest display size: {}x{}", width, height);
+         (width, height)
+     }
+@@ -82,7 +84,12 @@ impl ProvideDisplayData for DisplayDataProvider {
+     }
+ }
+ 
+-fn adjust_virtual_display_size(width: u32, height: u32, is_4k_uhd_enabled: bool) -> (u32, u32) {
++fn adjust_virtual_display_size(
++    width: u32,
++    height: u32,
++    is_4k_uhd_enabled: bool,
++    portrait_window: bool,
++) -> (u32, u32) {
+     let (max_width, max_height) = if is_4k_uhd_enabled {
+         (
+             DISPLAY_WIDTH_SOFT_MAX_4K_UHD_ENABLED,
+@@ -91,6 +98,12 @@ fn adjust_virtual_display_size(width: u32, height: u32, is_4k_uhd_enabled: bool)
+     } else {
+         (DISPLAY_WIDTH_SOFT_MAX, DISPLAY_HEIGHT_SOFT_MAX)
+     };
++    // A requested portrait window uses the same limits with the axes rotated.
++    let (max_width, max_height) = if portrait_window {
++        (max_height, max_width)
++    } else {
++        (max_width, max_height)
++    };
+     let width = std::cmp::min(width, max_width);
+     let height = std::cmp::min(height, max_height);
+     // Widths that aren't a multiple of 8 break gfxstream: b/156110663.
+@@ -102,6 +115,19 @@ fn adjust_virtual_display_size(width: u32, height: u32, is_4k_uhd_enabled: bool)
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn windowed_portrait_uses_rotated_size_limits() {
++        for (requested, expected) in [
++            ((720, 1600), (720, 1600)),
++            ((864, 1920), (864, 1920)),
++            ((1200, 2400), (1080, 1920)),
++            ((2400, 1200), (1920, 1080)),
++        ] {
++            let mode = WinDisplayMode::<DisplayDataProvider>::Windowed(requested.0, requested.1);
++            assert_eq!(mode.get_virtual_display_size_4k_uhd(false), expected);
++        }
++    }
++
+     #[test]
+     fn borderless_full_screen_virtual_window_width_should_be_multiple_of_8() {
+         struct MockDisplayDataProvider;

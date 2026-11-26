@@ -53,5 +53,5 @@ Vulkan       加载器可用，2 个物理设备
 ## 对 M0 的影响
 
 - WHP 与 Vulkan 两项前提在本机成立，可以直接做 crosvm 与 Cuttlefish 镜像的启动实验。
-- 本机只有 Intel 核显，满足技术路线中“Intel 核显从 M1 起覆盖”的要求；NVIDIA 与 AMD 机器仍需另外准备。
+- 本机只有 Intel 核显，从 M1 起作为适配与回归的基线；NVIDIA 与 AMD 的机器不另行准备，结果由社区按 [GPU 兼容性矩阵](../gpu-compatibility.md)提交（[ADR-0009](../adr/0009-gpu-coverage-baseline.md)）。
 - 下一步是获取 Google 预编译的 Cuttlefish `aosp_cf_x86_64_only_phone` 镜像，构建 crosvm 的 Windows 版本并采集基线。

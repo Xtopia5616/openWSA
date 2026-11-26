@@ -21,6 +21,16 @@
 .PARAMETER ProtocDir
     protoc 安装目录；缺省时下载到 tools/m0/cache/protoc。
 
+.PARAMETER GfxstreamLibDir
+    含 gfxstream_backend.lib 的目录。指定后打开 gfxstream 与 gfxstream_display，
+    并将构建产物放在 -TargetDir（默认 .m1/crosvm）。
+
+.PARAMETER TargetDir
+    Cargo 构建目录。更换 gfxstream 导入库时使用新的目录。
+
+.PARAMETER Sandbox
+    编译 Windows sandbox 特性。默认将产物放在 .m1/crosvm-sandbox。
+
 .EXAMPLE
     ./build-crosvm.ps1
 #>
@@ -29,6 +39,9 @@ param(
     [string]$Source = (Join-Path $PSScriptRoot '../../.m0/crosvm'),
     [string]$Commit = '573d0db04bf77a7ed439d03b2c5619004bffd1c4',
     [string]$ProtocDir,
+    [string]$GfxstreamLibDir,
+    [string]$TargetDir,
+    [switch]$Sandbox,
     [switch]$Force
 )
 
@@ -42,6 +55,24 @@ if (-not $ProtocDir) { $ProtocDir = Join-Path $cache 'protoc' }
 $protocVersion = '21.12'
 $protocSha = '71852A30CF62975358EDFCBBFF93086E8857A079C8E4D6904881AA968D65C7F9'
 $protocZip = Join-Path $cache "protoc-$protocVersion.zip"
+$features = 'all-msvc64,whpx,stats,composite-disk'
+if ($Sandbox) {
+    $features += ',sandbox'
+    if (-not $TargetDir) { $TargetDir = Join-Path $repo '.m1/crosvm-sandbox' }
+}
+if ($GfxstreamLibDir) {
+    $GfxstreamLibDir = (Resolve-Path -LiteralPath $GfxstreamLibDir).Path
+    if (-not (Test-Path -LiteralPath (Join-Path $GfxstreamLibDir 'gfxstream_backend.lib') -PathType Leaf)) {
+        throw "缺少 gfxstream_backend.lib：$GfxstreamLibDir"
+    }
+    $features += ',gfxstream,gfxstream_display'
+    if (-not $TargetDir) { $TargetDir = Join-Path $repo '.m1/crosvm' }
+}
+$cargoArgs = @('build', '--release', '--features', $features)
+if ($TargetDir) {
+    $TargetDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDir)
+    $cargoArgs += @('--target-dir', $TargetDir)
+}
 
 New-Item -ItemType Directory -Force $cache | Out-Null
 
@@ -53,6 +84,7 @@ if (-not (Test-Path (Join-Path $Source '.git'))) {
 }
 
 Push-Location $Source
+$previousGfxstreamPath = $env:GFXSTREAM_PATH_RELEASE
 try {
     $Source = (Get-Location).Path
     git fetch origin $Commit --depth 1
@@ -69,7 +101,8 @@ try {
             continue
         }
         Write-Host "应用补丁：$($patch.Name)"
-        git apply $patch.FullName
+        # Track new patch files so the next forced checkout can reset them too.
+        git apply --intent-to-add $patch.FullName
         if ($LASTEXITCODE -ne 0) { throw "无法应用 $($patch.Name)" }
     }
 
@@ -86,15 +119,18 @@ try {
     }
 
     $env:PATH = "$(Join-Path $ProtocDir 'bin');$env:PATH"
-    Write-Host '构建 crosvm（release，all-msvc64 + whpx + stats + composite-disk）...'
-    cargo build --release --features 'all-msvc64,whpx,stats,composite-disk'
+    if ($GfxstreamLibDir) { $env:GFXSTREAM_PATH_RELEASE = $GfxstreamLibDir }
+    Write-Host "构建 crosvm（release，$features）..."
+    cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) { throw 'cargo build 失败' }
 
-    $binary = Join-Path $Source 'target/release/crosvm.exe'
+    if (-not $TargetDir) { $TargetDir = Join-Path $Source 'target' }
+    $binary = Join-Path $TargetDir 'release/crosvm.exe'
     if (-not (Test-Path $binary)) { throw "没有找到 $binary" }
     Write-Host "完成：$binary"
     $binary
 } finally {
+    if ($GfxstreamLibDir) { $env:GFXSTREAM_PATH_RELEASE = $previousGfxstreamPath }
     Pop-Location
 }
 

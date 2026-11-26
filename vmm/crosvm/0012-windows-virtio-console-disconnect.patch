@@ -1,0 +1,46 @@
+diff --git a/devices/device_virtio_console/src/sys/windows.rs b/devices/device_virtio_console/src/sys/windows.rs
+index 00a8972d1..970a73b0f 100644
+--- a/devices/device_virtio_console/src/sys/windows.rs
++++ b/devices/device_virtio_console/src/sys/windows.rs
+@@ -108,7 +108,9 @@ pub(crate) fn spawn_input_thread(
+         }
+ 
+         match rx.wait_for_client_connection_overlapped_blocking(&kill_evt) {
+-            Err(e) if e.kind() == io::ErrorKind::Interrupted => return rx,
++            Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::BrokenPipe) => {
++                return rx
++            }
+             Err(e) => panic!("failed to wait for client: {e}"),
+             Ok(()) => (),
+         }
+@@ -130,9 +132,16 @@ fn read_input(
+     let mut read_overlapped =
+         named_pipes::OverlappedWrapper::new(true).expect("failed to create OverlappedWrapper");
+     loop {
+-        let size = rx
+-            .get_available_byte_count()
+-            .expect("failed to get available byte count") as usize;
++        let size = match rx.get_available_byte_count() {
++            Ok(size) => size as usize,
++            Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::BrokenPipe) => {
++                break;
++            }
++            Err(e) => {
++                error!("failed to get available console byte count: {e}");
++                break;
++            }
++        };
+         // Clamp to [1, buffer capacity]. Need to read at least one byte so that the read call
+         // blocks until data is available.
+         let size = std::cmp::min(std::cmp::max(size, 1), buffer_max_size);
+@@ -144,8 +153,8 @@ fn read_input(
+                 buffer.lock().extend(&rx_buf[..]);
+                 thread_in_avail_evt.signal().unwrap();
+             }
+-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+-                // Exit event triggered
++            Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::BrokenPipe) => {
++                // The device is stopping or the host pipe client disconnected.
+                 break;
+             }
+             Err(e) => {

@@ -97,6 +97,7 @@ $options = @{
     Disk = $Disk
     LogDir = $LogDir
     ConsolePort = 'ttyS0'
+    DisplayPreset = 'Legacy'
     ConsoleScript = $scriptPath
     Seconds = 420
 }

@@ -1,0 +1,174 @@
+diff --git a/gpu_display/src/gpu_display_win/surface.rs b/gpu_display/src/gpu_display_win/surface.rs
+--- a/gpu_display/src/gpu_display_win/surface.rs
++++ b/gpu_display/src/gpu_display_win/surface.rs
+@@ -34,16 +34,13 @@
+ use winapi::shared::minwindef::LRESULT;
+ use winapi::shared::minwindef::TRUE;
+ use winapi::shared::minwindef::WPARAM;
+-use winapi::shared::windef::RECT;
+ use winapi::um::winuser::ValidateRect;
+ use winapi::um::winuser::GWL_EXSTYLE;
+ use winapi::um::winuser::GWL_STYLE;
+ use winapi::um::winuser::SWP_FRAMECHANGED;
+ use winapi::um::winuser::SWP_NOACTIVATE;
+ use winapi::um::winuser::SWP_NOZORDER;
+-use winapi::um::winuser::SPI_GETWORKAREA;
+ use winapi::um::winuser::SWP_SHOWWINDOW;
+-use winapi::um::winuser::SystemParametersInfoW;
+ use winapi::um::winuser::VK_F4;
+ use winapi::um::winuser::VK_MENU;
+ use winapi::um::winuser::WM_CLOSE;
+@@ -143,39 +140,27 @@
+ 
+ /// Shrinks the requested client size so that the whole window fits the monitor work area,
+ /// keeping the display aspect ratio, and centers it there.
+-///
+-/// The guest display is 720x1080 while this machine's work area is 1536x912, so showing the
+-/// window at the requested size clips the bottom of the screen and leaves the guest's input
+-/// mapping pointing outside the visible area.
+ fn fit_window_to_work_area(
+     window: &GuiWindow,
+     client_size: Size2D<i32, HostWindowSpace>,
+     dw_style: u32,
+     dw_ex_style: u32,
+ ) -> Result<Rect> {
+-    static CONTEXT_MESSAGE: &str = "When fitting the display window to the work area";
+-
+     let rect_for = |size: Size2D<i32, HostWindowSpace>| {
+         window.get_adjusted_window_rect(&Rect::new(point2(0, 0), size), dw_style, dw_ex_style)
+     };
+ 
+     let requested = rect_for(client_size)?;
+-    let mut work: RECT = unsafe { std::mem::zeroed() };
+-    // SAFETY: `work` is a valid out pointer for SPI_GETWORKAREA, which only writes the rectangle.
+-    let ok = unsafe {
+-        SystemParametersInfoW(
+-            SPI_GETWORKAREA,
+-            0,
+-            &mut work as *mut RECT as *mut std::ffi::c_void,
+-            0,
+-        )
++    let work = match window.get_monitor_info() {
++        Ok(monitor) => monitor.work_rect,
++        Err(error) => {
++            warn!("Failed to get the display window's work area: {error:#}");
++            return Ok(requested);
++        }
+     };
+-    if ok == 0 {
+-        return Ok(requested);
+-    }
+-
+-    let work_width = (work.right - work.left).max(1);
+-    let work_height = (work.bottom - work.top).max(1);
++
++    let work_width = work.size.width.max(1);
++    let work_height = work.size.height.max(1);
+     let frame_width = (requested.size.width - client_size.width).max(0);
+     let frame_height = (requested.size.height - client_size.height).max(0);
+     let max_client_width = (work_width - frame_width).max(1);
+@@ -194,21 +179,12 @@
+     }
+ 
+     let fitted_rect = rect_for(fitted)?;
+-    let x = work.left + (work_width - fitted_rect.size.width) / 2;
+-    let y = work.top + (work_height - fitted_rect.size.height) / 2;
++    let x = work.origin.x + (work_width - fitted_rect.size.width) / 2;
++    let y = work.origin.y + (work_height - fitted_rect.size.height) / 2;
+     Ok(Rect::new(point2(x, y), fitted_rect.size))
+ }
+-/// Resizes `window` so that its client area matches the requested display size and
+-/// makes it visible on the host.
+-///
+-/// The windows are created hidden with a 1x1 client area (see `create_windows()` in
+-/// `window_procedure_thread.rs`), and in this tree nothing ever resizes or shows them again,
+-/// because `WindowManager` is a no-op placeholder (see `window_manager.rs`). This function is the
+-/// missing "adjust size and show" step; it must run on the WndProc thread, which owns the HWND.
+-///
+-/// Note that this only makes the window visible: this tree still has no 2D present path (the
+-/// `SurfaceWin` in the GPU worker thread does not implement `framebuffer()`), so the window
+-/// content stays black.
++
++/// Sizes the display window within its monitor's work area and shows it on the WndProc thread.
+ fn show_window_for_display(
+     window: &GuiWindow,
+     display_properties: &DisplayProperties,
+diff --git a/gpu_display/src/gpu_display_win/window.rs b/gpu_display/src/gpu_display_win/window.rs
+--- a/gpu_display/src/gpu_display_win/window.rs
++++ b/gpu_display/src/gpu_display_win/window.rs
+@@ -56,7 +56,7 @@
+ use winapi::um::winuser::DestroyWindow;
+ use winapi::um::winuser::GetActiveWindow;
+ use winapi::um::winuser::GetClientRect;
+-use winapi::um::winuser::GetDpiForSystem;
++use winapi::um::winuser::GetDpiForWindow;
+ use winapi::um::winuser::GetForegroundWindow;
+ use winapi::um::winuser::GetMonitorInfoW;
+ use winapi::um::winuser::GetSystemMetrics;
+@@ -673,7 +673,7 @@
+                 dw_style,
+                 FALSE,
+                 dw_ex_style,
+-                GetDpiForSystem(),
++                GetDpiForWindow(self.hwnd),
+             ) == 0
+             {
+                 syscall_bail!("Failed to call AdjustWindowRectExForDpi()");
+diff --git a/gpu_display/src/gpu_display_win/window_procedure_thread.rs b/gpu_display/src/gpu_display_win/window_procedure_thread.rs
+--- a/gpu_display/src/gpu_display_win/window_procedure_thread.rs
++++ b/gpu_display/src/gpu_display_win/window_procedure_thread.rs
+@@ -45,7 +45,9 @@
+ use winapi::shared::minwindef::LRESULT;
+ use winapi::shared::minwindef::UINT;
+ use winapi::shared::minwindef::WPARAM;
++use winapi::shared::windef::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
+ use winapi::shared::windef::HWND;
++use winapi::shared::windef::RECT;
+ use winapi::um::winbase::INFINITE;
+ use winapi::um::winbase::WAIT_OBJECT_0;
+ use winapi::um::winnt::MAXIMUM_WAIT_OBJECTS;
+@@ -339,6 +341,15 @@
+         close_requested_event: Event,
+     ) {
+         let gpu_main_display_tube = gpu_main_display_tube.map(Rc::new);
++        // SAFETY: This only changes the current thread, before it creates any HWNDs.
++        if unsafe {
++            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_null()
++        } {
++            warn!(
++                "Failed to set display thread DPI awareness: {}",
++                std::io::Error::last_os_error()
++            );
++        }
+         // SAFETY:
+         // Safe because the dispatcher will take care of the lifetime of the `MessageOnlyWindow` and
+         // `GuiWindow` objects.
+@@ -585,6 +596,28 @@
+         w_param: WPARAM,
+         l_param: LPARAM,
+     ) -> LRESULT {
++        if msg == WM_DPICHANGED {
++            // Copy the rectangle Win32 supplies for this call. SetWindowPos can synchronously
++            // deliver WM_SIZE, so apply the rectangle before borrowing the dispatcher.
++            let rect = *(l_param as *const RECT);
++            if SetWindowPos(
++                hwnd,
++                null_mut(),
++                rect.left,
++                rect.top,
++                rect.right - rect.left,
++                rect.bottom - rect.top,
++                SWP_NOACTIVATE | SWP_NOZORDER,
++            ) == 0
++            {
++                warn!(
++                    "Failed to apply the new DPI window bounds: {}",
++                    std::io::Error::last_os_error()
++                );
++            }
++            return 0;
++        }
++
+         let dispatcher_ptr = GetPropW(hwnd, win32_wide_string(DISPATCHER_PROPERTY_NAME).as_ptr())
+             as *mut WindowMessageDispatcher;
+         if let Some(dispatcher) = dispatcher_ptr.as_mut() {

@@ -1,0 +1,319 @@
+diff --git a/gpu_display/src/gpu_display_win/surface.rs b/gpu_display/src/gpu_display_win/surface.rs
+index af15c6137..1aa1d4d38 100644
+--- a/gpu_display/src/gpu_display_win/surface.rs
++++ b/gpu_display/src/gpu_display_win/surface.rs
+@@ -55,6 +55,7 @@ use super::math_util::Rect;
+ use super::math_util::Size2DCheckedCast;
+ use super::mouse_input_manager::MouseInputManager;
+ use super::virtual_display_manager::NoopVirtualDisplayManager as VirtualDisplayManager;
++use super::window::fit_client_size;
+ use super::window::BasicWindow;
+ use super::window::GuiWindow;
+ use super::window_manager::NoopWindowManager as WindowManager;
+@@ -159,29 +160,11 @@ fn fit_window_to_work_area(
+         }
+     };
+ 
+-    let work_width = work.size.width.max(1);
+-    let work_height = work.size.height.max(1);
+-    let frame_width = (requested.size.width - client_size.width).max(0);
+-    let frame_height = (requested.size.height - client_size.height).max(0);
+-    let max_client_width = (work_width - frame_width).max(1);
+-    let max_client_height = (work_height - frame_height).max(1);
+-
+-    let mut fitted = client_size;
+-    if client_size.width > max_client_width || client_size.height > max_client_height {
+-        let scale = f64::min(
+-            f64::from(max_client_width) / f64::from(client_size.width),
+-            f64::from(max_client_height) / f64::from(client_size.height),
+-        );
+-        fitted = size2(
+-            ((f64::from(client_size.width) * scale).floor() as i32).max(1),
+-            ((f64::from(client_size.height) * scale).floor() as i32).max(1),
+-        );
+-    }
+-
+-    let fitted_rect = rect_for(fitted)?;
+-    let x = work.origin.x + (work_width - fitted_rect.size.width) / 2;
+-    let y = work.origin.y + (work_height - fitted_rect.size.height) / 2;
+-    Ok(Rect::new(point2(x, y), fitted_rect.size))
++    let frame_size = requested.size - client_size;
++    let fitted = fit_client_size(client_size, work.size - frame_size) + frame_size;
++    let x = work.origin.x + (work.size.width - fitted.width) / 2;
++    let y = work.origin.y + (work.size.height - fitted.height) / 2;
++    Ok(Rect::new(point2(x, y), fitted))
+ }
+ 
+ /// Sizes the display window within its monitor's work area and shows it on the WndProc thread.
+diff --git a/gpu_display/src/gpu_display_win/window.rs b/gpu_display/src/gpu_display_win/window.rs
+index 0b5c401ae..f9972610b 100644
+--- a/gpu_display/src/gpu_display_win/window.rs
++++ b/gpu_display/src/gpu_display_win/window.rs
+@@ -69,6 +69,7 @@ use winapi::um::winuser::IsWindowVisible;
+ use winapi::um::winuser::IsZoomed;
+ use winapi::um::winuser::LoadCursorW;
+ use winapi::um::winuser::LoadIconW;
++use winapi::um::winuser::MonitorFromRect;
+ use winapi::um::winuser::MonitorFromWindow;
+ use winapi::um::winuser::PostMessageW;
+ use winapi::um::winuser::RegisterRawInputDevices;
+@@ -82,6 +83,7 @@ use winapi::um::winuser::SetWindowPlacement;
+ use winapi::um::winuser::SetWindowPos;
+ use winapi::um::winuser::ShowWindow;
+ use winapi::um::winuser::GWL_EXSTYLE;
++use winapi::um::winuser::GWL_STYLE;
+ use winapi::um::winuser::HWND_MESSAGE;
+ use winapi::um::winuser::MAKEINTRESOURCEW;
+ use winapi::um::winuser::MONITORINFO;
+@@ -120,6 +122,105 @@ use super::HostWindowSpace;
+ // (https://docs.microsoft.com/en-us/previous-versions/windows/desktop/mpc/pixel-density-and-usability)
+ pub(crate) const DEFAULT_HOST_DPI: i32 = 96;
+ 
++pub(super) fn fit_client_size(client: Size, available: Size) -> Size {
++    let (width, height) = (
++        i64::from(client.width.max(1)),
++        i64::from(client.height.max(1)),
++    );
++    let (max_width, max_height) = (
++        i64::from(available.width.max(1)),
++        i64::from(available.height.max(1)),
++    );
++    if width <= max_width && height <= max_height {
++        size2(width as i32, height as i32)
++    } else if max_width * height <= max_height * width {
++        size2(max_width as i32, (height * max_width / width).max(1) as i32)
++    } else {
++        size2(
++            (width * max_height / height).max(1) as i32,
++            max_height as i32,
++        )
++    }
++}
++
++fn bounds_in_work_area(bounds: Rect, work: Rect, frame: Size) -> Rect {
++    let size = fit_client_size(bounds.size - frame, work.size - frame) + frame;
++    let size = size2(
++        size.width.min(work.size.width),
++        size.height.min(work.size.height),
++    );
++    let x = bounds
++        .origin
++        .x
++        .clamp(work.min_x(), work.max_x() - size.width);
++    let y = bounds
++        .origin
++        .y
++        .clamp(work.min_y(), work.max_y() - size.height);
++    Rect::new(point2(x, y), size)
++}
++
++/// Fits a normal window to the monitor containing its proposed bounds.
++///
++/// # Safety
++/// The caller must own the live window and run on its window procedure thread.
++pub(super) unsafe fn fit_window_to_monitor(
++    hwnd: HWND,
++    proposed: RECT,
++    dpi: u32,
++    oversized_only: bool,
++) -> Result<RECT> {
++    // SAFETY: The rectangle lives through the call. DEFAULTTONEAREST returns the closest
++    // monitor even if the rectangle is off-screen.
++    let monitor = unsafe { MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST) };
++    // SAFETY: The handle comes from MonitorFromRect on this thread.
++    let work = unsafe { MonitorInfo::get_monitor_info(monitor)? }
++        .rcWork
++        .to_rect();
++    let bounds = proposed.to_rect();
++    if work.is_empty() || bounds.is_empty() {
++        return Ok(proposed);
++    }
++    if bounds.size.width <= work.size.width && bounds.size.height <= work.size.height {
++        if oversized_only || work.contains_rect(&bounds) {
++            return Ok(proposed);
++        }
++        return Ok(bounds_in_work_area(bounds, work, Size::zero()).to_sys_rect());
++    }
++
++    // SAFETY: The caller provides a live HWND, and the adjustment only writes the local RECT.
++    let frame = unsafe {
++        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
++        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
++        let mut frame: RECT = Default::default();
++        if AdjustWindowRectExForDpi(&mut frame, style, FALSE, ex_style, dpi) == 0 {
++            syscall_bail!("Failed to calculate frame size at the target DPI");
++        }
++        frame.to_rect().size
++    };
++    Ok(bounds_in_work_area(bounds, work, frame).to_sys_rect())
++}
++
++#[cfg(test)]
++#[test]
++fn fitting_window_bounds_preserves_client_ratio_and_respects_negative_origins() {
++    let work = Rect::new(point2(-1280, -100), size2(1280, 680));
++    let frame = size2(20, 40);
++    let bounds = Rect::new(point2(-600, 0), size2(740, 1320));
++    assert_eq!(
++        bounds_in_work_area(bounds, work, frame),
++        Rect::new(point2(-600, -100), size2(380, 680))
++    );
++
++    let bounds = Rect::new(point2(-300, 250), size2(400, 300));
++    assert_eq!(
++        bounds_in_work_area(bounds, work, frame),
++        Rect::new(point2(-400, 250), bounds.size)
++    );
++    let bounds = Rect::new(point2(-500, 250), bounds.size);
++    assert_eq!(bounds_in_work_area(bounds, work, frame), bounds);
++}
++
+ /// Stores a message retrieved from the message pump. We don't include the HWND since it is only
+ /// used for determining the recipient.
+ #[derive(Copy, Clone, Debug)]
+diff --git a/gpu_display/src/gpu_display_win/window_procedure_thread.rs b/gpu_display/src/gpu_display_win/window_procedure_thread.rs
+index 0b1dc39a2..57147970f 100644
+--- a/gpu_display/src/gpu_display_win/window_procedure_thread.rs
++++ b/gpu_display/src/gpu_display_win/window_procedure_thread.rs
+@@ -41,6 +41,7 @@ use win_util::syscall_bail;
+ use win_util::win32_wide_string;
+ use winapi::shared::minwindef::DWORD;
+ use winapi::shared::minwindef::FALSE;
++use winapi::shared::minwindef::LOWORD;
+ use winapi::shared::minwindef::LPARAM;
+ use winapi::shared::minwindef::LRESULT;
+ use winapi::shared::minwindef::UINT;
+@@ -53,6 +54,7 @@ use winapi::um::winbase::WAIT_OBJECT_0;
+ use winapi::um::winnt::MAXIMUM_WAIT_OBJECTS;
+ use winapi::um::winuser::*;
+ 
++use super::window::fit_window_to_monitor;
+ use super::window::get_current_module_handle;
+ use super::window::GuiWindow;
+ use super::window::MessageOnlyWindow;
+@@ -590,44 +592,103 @@ impl WindowProcedureThread {
+         Ok((message_router_window, gui_windows))
+     }
+ 
++    /// # Safety
++    /// The caller must own the live HWND on this thread.
++    unsafe fn is_normal_resizable_window(hwnd: HWND) -> bool {
++        // SAFETY: These queries use the live window without modifying it.
++        unsafe {
++            IsWindowVisible(hwnd) != 0
++                && IsIconic(hwnd) == 0
++                && IsZoomed(hwnd) == 0
++                && GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME != 0
++        }
++    }
++
++    /// # Safety
++    /// The caller must own the live HWND on this thread and hold no dispatcher borrow.
++    unsafe fn apply_window_bounds(hwnd: HWND, rect: RECT) {
++        // SAFETY: SetWindowPos uses the live HWND and can re-enter wnd_proc.
++        if unsafe {
++            SetWindowPos(
++                hwnd,
++                null_mut(),
++                rect.left,
++                rect.top,
++                rect.right - rect.left,
++                rect.bottom - rect.top,
++                SWP_NOACTIVATE | SWP_NOZORDER,
++            )
++        } == 0
++        {
++            warn!(
++                "Failed to apply display window bounds: {}",
++                std::io::Error::last_os_error()
++            );
++        }
++    }
++
+     unsafe extern "system" fn wnd_proc(
+         hwnd: HWND,
+         msg: UINT,
+         w_param: WPARAM,
+         l_param: LPARAM,
+     ) -> LRESULT {
+-        if msg == WM_DPICHANGED {
++        if msg == WM_DPICHANGED && l_param != 0 {
+             // Copy the rectangle Win32 supplies for this call. SetWindowPos can synchronously
+             // deliver WM_SIZE, so apply the rectangle before borrowing the dispatcher.
+             let rect = *(l_param as *const RECT);
+-            if SetWindowPos(
+-                hwnd,
+-                null_mut(),
+-                rect.left,
+-                rect.top,
+-                rect.right - rect.left,
+-                rect.bottom - rect.top,
+-                SWP_NOACTIVATE | SWP_NOZORDER,
+-            ) == 0
+-            {
+-                warn!(
+-                    "Failed to apply the new DPI window bounds: {}",
+-                    std::io::Error::last_os_error()
+-                );
+-            }
++            let rect = if Self::is_normal_resizable_window(hwnd) {
++                let dpi = u32::from(LOWORD(w_param as u32));
++                match fit_window_to_monitor(hwnd, rect, dpi, false) {
++                    Ok(fitted) => fitted,
++                    Err(err) => {
++                        warn!("Failed to fit the display window at the new DPI: {err:#}");
++                        rect
++                    }
++                }
++            } else {
++                rect
++            };
++            Self::apply_window_bounds(hwnd, rect);
+             return 0;
+         }
+ 
+         let dispatcher_ptr = GetPropW(hwnd, win32_wide_string(DISPATCHER_PROPERTY_NAME).as_ptr())
+             as *mut WindowMessageDispatcher;
+-        if let Some(dispatcher) = dispatcher_ptr.as_mut() {
+-            if let Some(ret) =
+-                dispatcher.dispatch_window_message(hwnd, &MessagePacket::new(msg, w_param, l_param))
+-            {
+-                return ret;
++        let handled = dispatcher_ptr.as_mut().and_then(|dispatcher| {
++            dispatcher.dispatch_window_message(hwnd, &MessagePacket::new(msg, w_param, l_param))
++        });
++
++        let finished_move_or_resize = msg == WM_EXITSIZEMOVE;
++        let work_area_changed = msg == WM_DISPLAYCHANGE
++            || (msg == WM_SETTINGCHANGE && w_param == SPI_SETWORKAREA as WPARAM);
++        if (finished_move_or_resize || work_area_changed) && Self::is_normal_resizable_window(hwnd)
++        {
++            // A move between equally scaled monitors doesn't generate WM_DPICHANGED. Check
++            // after the move ends, and leave deliberate partial placement alone if it fits.
++            let mut rect: RECT = Default::default();
++            if GetWindowRect(hwnd, &mut rect) != 0 {
++                match fit_window_to_monitor(
++                    hwnd,
++                    rect,
++                    GetDpiForWindow(hwnd),
++                    finished_move_or_resize,
++                ) {
++                    Ok(fitted)
++                        if (rect.left, rect.top, rect.right, rect.bottom)
++                            != (fitted.left, fitted.top, fitted.right, fitted.bottom) =>
++                    {
++                        // Any mutable dispatcher borrow has ended before SetWindowPos re-enters.
++                        Self::apply_window_bounds(hwnd, fitted);
++                    }
++                    Ok(_) => (),
++                    Err(err) => {
++                        warn!("Failed to fit the display window within the work area: {err:#}")
++                    }
++                }
+             }
+         }
+-        DefWindowProcW(hwnd, msg, w_param, l_param)
++        handled.unwrap_or_else(|| DefWindowProcW(hwnd, msg, w_param, l_param))
+     }
+ 
+     /// U + T decides one window class. For the same combination of U + T, the same window class

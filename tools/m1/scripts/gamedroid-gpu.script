@@ -1,0 +1,13 @@
+# 将补齐到 512 字节边界的 guest-gpu-probe 通过 gamedroid-run --apk 挂到第二块盘。
+expect sys.boot_completed=1 180
+wait 3
+shell getprop ro.build.fingerprint
+shell getprop ro.hardware.vulkan
+shell getprop ro.hardware.egl
+shell su 0 dumpsys SurfaceFlinger | grep -m1 "GLES:"
+shell su 0 sh -c 'cat /dev/block/vdb > /data/local/tmp/guest-gpu-probe && chmod 755 /data/local/tmp/guest-gpu-probe' && echo M1_PROBE_''READY
+expect M1_PROBE_READY 15
+shell su 0 timeout 30 /data/local/tmp/guest-gpu-probe vulkan
+expect VULKAN=PASS 35
+shell su 0 timeout 30 /data/local/tmp/guest-gpu-probe gles
+expect GLES=PASS 35

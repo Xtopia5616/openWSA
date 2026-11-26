@@ -21,6 +21,10 @@ cargo run -p openwsa-launcher -- doctor
 
 涉及 Windows API 的改动要在 Windows 11 上实测，不只是编译通过。`doctor` 只读系统状态，可以放心运行。
 
+## 显卡适配报告
+
+手上有 NVIDIA、AMD 或其他显卡时，最有用的贡献是跑一遍 `tools/m1` 的探针，把结果填进 [GPU 兼容性矩阵](docs/gpu-compatibility.md)：改矩阵里的一行，附 `result.json`、两种 VMM 的日志和一张客机帧截图。这类 PR 不改代码，不必先开 issue；同一型号有多份报告时，以驱动版本与日期较新的为准。`.m1/` 下的原始产物不入库，只提交矩阵指向的少量证据。
+
 ## 提交
 
 - 提交信息用英文，格式为 `area: summary`，例如 `launcher: report Vulkan devices`。

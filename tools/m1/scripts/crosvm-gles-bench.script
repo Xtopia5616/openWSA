@@ -1,0 +1,7 @@
+# 第二块块设备由 run-direct.ps1 -ExtraBlock 传入。
+expect ^\[\s*\d+\.\d+\]\s+init:\s+processing\s+action\s+\(sys\.boot_completed=1\)\s+from --timeout 180
+waitinput 90
+netshell
+run getprop ro.build.fingerprint
+run su 0 sh -c 'cat /dev/block/vdb > /data/local/tmp/guest-gpu-probe && chmod 755 /data/local/tmp/guest-gpu-probe'
+run su 0 timeout 100 /data/local/tmp/guest-gpu-probe gles-bench

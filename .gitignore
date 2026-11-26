@@ -6,6 +6,7 @@
 .vscode/
 *.user
 .m0/
+/.m1/
 /tools/m0/cache/
 /tools/m0/images/
 __pycache__/

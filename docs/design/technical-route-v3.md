@@ -204,7 +204,7 @@ WHP 的特点是：VM exit 默认会从 Hypervisor 一路回到用户态的 VMM 
 
 virtio-gpu 加 gfxstream。Vulkan 调用直接转发，GLES 由客户机内的 ANGLE 转成 Vulkan，宿主端交给厂商的 Windows Vulkan 驱动执行。
 
-显卡支持按厂商分别验证：NVIDIA、AMD 独显和 Intel 核显各至少一台测试机。Intel 核显的 Vulkan 驱动是已知的风险点，M1 就要覆盖。
+显卡支持在参考机（Intel 核显）上验证，作为回归基线；NVIDIA、AMD 独显与其他核显由社区用同一套探针提交，结果记入 [GPU 兼容性矩阵](../gpu-compatibility.md)，不作为里程碑门槛（[ADR-0009](../adr/0009-gpu-coverage-baseline.md)）。参考机核显的 Vulkan 驱动是已知的风险点，M1 就要覆盖。
 
 ### 5.2 显示与多窗口
 
@@ -286,7 +286,7 @@ virtio-gpu 加 gfxstream。Vulkan 调用直接转发，GLES 由客户机内的 A
 | 编号 | 目标 | 完成标准 | 主要风险 |
 |---|---|---|---|
 | M0 | 启动基线与对照 | crosvm 和 gameDroid 的 VMM 各自在 WHP 上启动预编译的 Cuttlefish x86_64_only 镜像，多核时钟稳定；记录启动时间、Geekbench、VM exit 次数、空闲 CPU 占用 | crosvm Windows 构建；时钟 |
-| M1 | 真实 GPU 与底座决策 | gfxstream 在 NVIDIA、AMD、Intel 三类显卡上跑通 Vulkan 和 GLES；与 AVD、Google Play Games PC 对比跑分；按 2.3 节的四项标准选定底座；评估多窗口方案和渲染器隔离 | 两个 VMM 的 gfxstream 都不可用时，转评估 OpenVMM 或 AEMU |
+| M1 | 真实 GPU 与底座决策 | gfxstream 在参考机（Intel 核显）上跑通 Vulkan 和 GLES，其他显卡的社区结果记入 GPU 兼容性矩阵；与 AVD、Google Play Games PC 对比跑分；按 2.3 节的四项标准选定底座；评估多窗口方案和渲染器隔离 | 两个 VMM 的 gfxstream 都不可用时，转评估 OpenVMM 或 AEMU |
 | M2 | 自建镜像流水线 | 自动构建 AOSP 17：自编内核（含 Hyper-V 支持、无滴答、气球）、Digitalis、microG 补丁、系统裁剪、桌面窗口模式 | 构建资源 |
 | M3 | 应用日常可用 | 单窗口下：Windows 输入法、音频与麦克风、网络、剪贴板、文件共享、APK 安装、应用模式的动态内存；多窗口方案定案 | 输入法桥；空闲页回报在 WHP 上是否有效 |
 | M4 | 桌面集成，首发 | 每应用窗口、开始菜单、通知、文件拖放、DPI 适配；VMM 沙箱；安装器（含启用 WHP 的引导）；达到 0.1 节的空闲 CPU 和内存目标 | 多窗口方案的实现量 |
@@ -316,11 +316,11 @@ M0 和 M1 决定整条路线能否成立，建议先只做这两项，同时并�
 - **WHP 优化的实际收益：** 每项优化都对照 0.1 节的目标单独测量，没有收益的不保留。
 - **多窗口与输入法的实现量：** 这两项是首发的关键路径，方案在 M3 前定案，避免返工显示管线。
 - **动态内存在 WHP 上是否有效：** M3 验证；无效时应用模式退回较小的固定内存配额。
-- **显卡驱动差异：** 三家厂商各备一台测试机，Intel 核显从 M1 起覆盖。
+- **显卡驱动差异：** 参考机只有 Intel 核显，NVIDIA、AMD 的驱动差异靠社区报告发现；判定口径不因厂商放宽，未验证的型号在兼容性声明里如实标注。
 - **Digitalis 成熟度：** 提供 libndk 作为可选兜底，同时向上游贡献修复。
 - **反作弊、加固与模拟器检测：** 如实标注，不做规避。
 - **范围与人力：** 首发只承诺 M0 到 M4；M5 之后的顺序按贡献者的兴趣和反馈调整。
-- **构建与测试资源：** 需要 Linux 构建机和带独显、带核显的 Windows 测试机。
+- **构建与测试资源：** 需要 Linux 构建机；Windows 测试以参考机为准，其他显卡的机器由社区提供，不作为排期前提。
 
 ## 参考资料
 

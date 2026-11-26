@@ -12,6 +12,7 @@
 | [ADR-0006](0006-play-integrity.md) | 不实现 Play Integrity 通过或绕过 | 已接受 |
 | [ADR-0007](0007-emulator-detection.md) | 只提供机型外观，不对抗模拟器检测 | 已接受 |
 | [ADR-0008](0008-license-layering.md) | 许可证分层 | 已接受 |
+| [ADR-0009](0009-gpu-coverage-baseline.md) | 显卡适配以参考机为基线，其他厂商由社区提交 | 已接受 |
 
 ## 写一条新 ADR
 

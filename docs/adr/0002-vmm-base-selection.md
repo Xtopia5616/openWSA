@@ -23,6 +23,8 @@ M0 用 crosvm 与 gameDroid 的 VMM 各启动同一个 Cuttlefish 镜像，记�
 
 启动器以独立进程调用 VMM，两者不链接；VMM 接口按可替换设计。
 
+2026-11-26 的 M1 实测支持保留 crosvm 为首选。两边都已在 Intel Arc B390 上通过 gfxstream，crosvm 还实测通过动态 scanout、WHP 空闲页回报后的客机内存复用，以及受限令牌下的独立 GPU 渲染。NVIDIA、AMD 的显卡结果改由社区矩阵跟踪（[ADR-0009](0009-gpu-coverage-baseline.md)），Google Play Games PC 对照仍待验证。见 [M1 VMM 评估](../status/2026-11-26-m1-vmm.md)。
+
 ## 后果
 
 - VMM 是独立进程，必要时可以整体替换，不影响启动器与桌面集成。
