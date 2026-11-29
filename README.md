@@ -4,7 +4,7 @@ OpenWSA 让安卓应用在 Windows 11 上以接近原生的性能运行：每个
 
 项目定位为 Windows Subsystem for Android（WSA）停止服务后的开源继任者。系统镜像自建，虚拟化底座选用可裁剪的 VMM，性能目标为同一台机器上原生 Windows 成绩的 90%（CPU 跑分）与 80%（GPU 跑分）。项目不做商业发行版。OpenWSA 为工作名，正式名称在首个公开版本前确定。
 
-仓库处于 M0：镜像已固定并校验，crosvm 的 Windows 构建可用，crosvm 与 gameDroid 的 VMM 都已在 WHP 上完成同一镜像的启动；启动时间、空闲 CPU、VM exit、冷启动与两个 VMM 的 Geekbench 都已有数据，剩下的是一轮重复测量与宿主窗口显示。
+M0 与 M1 已完成。M1 在 Intel Arc B390 上验证了 gfxstream 的 Vulkan 与 GLES 通路，按四项标准选定 crosvm 为虚拟化底座；参考机的 Google Play Games PC 对照标记为无法启动，不计入完成判定。
 
 ## 已定决策
 
@@ -52,8 +52,9 @@ OpenWSA 让安卓应用在 Windows 11 上以接近原生的性能运行：每个
 | 技术路线（第三版） | 已定稿，见 [docs/design/technical-route-v3.md](docs/design/technical-route-v3.md) |
 | 架构决策记录 | 9 项，见 [docs/adr/README.md](docs/adr/README.md) |
 | 启动器脚手架与 `openwsa doctor` | 已完成，2026-11-25 |
-| M0：crosvm 与 gameDroid VMM 的 WHP 基线 | 进行中：两个 VMM 都完成启动（crosvm 28.5 s / gameDroid 25.5 s，本轮重测 crosvm 34–76 s），稳定空闲 CPU 7.16% / 7.58% 单核；多核时钟已达成（跨 vCPU 测试：速率差 ≤0.04 ppm、读数差 ≤0.4 µs；Geekbench 以关闭客机自动授时为前提；宿主时钟已同步，见状态文档）；crosvm 的 VM exit 已可采（Io 737,813 / MMIO 91,135 / CPUID 1,531，141.6 s 窗口，需要 `vmm/crosvm/0005-windows-exit-stats-deadlock.patch`）；两个 VMM 的 Geekbench 5 都已采到：crosvm 三次中位数单核 978 / 多核 1871（959–1017 / 1827–1890），gameDroid 单核 502 / 多核 772（2 vCPU / 4 GiB，同一 APK 与镜像）；crosvm 的客机网络已修通（`0006` 修掉 Windows net 队列启动的 bug，slirp DHCP `10.0.2.4/24`），命令通道改走 TCP 反连 shell，ttyS0 输入由 `vmm/crosvm/0009-windows-serial-input.patch` 提供、不再需要 `stdin=true`，客机内 UI 自动化固定成 `tools/m0/scripts/crosvm-geekbench.script`；冷启动到可操作已用客机 logcat 打点（crosvm home resumed ≈38 s，gameDroid boot + Settings 3.1 s，框架层判定）；窗口几何与输入已打通（`0010` 按工作区缩放居中，`-WindowTouch` 后手势能进客机）；还差一轮同方法的交替 Geekbench 复测，见 [status/2026-11-25-m0-baseline.md](docs/status/2026-11-25-m0-baseline.md) |
-| M1：gfxstream 与 VMM 底座定案 | 进行中，仅剩 Google Play Games PC 对照。Intel 上两种 VMM 通过 Vulkan 与 GLES，已有 AVD 和原生 Windows 的 GLES 对照。crosvm 已验证 scanout 热插拔、受限 GPU 子进程和 WHP 回报页复用；四项标准已满足，[ADR-0002](docs/adr/0002-vmm-base-selection.md) 已定案 crosvm。参考机之外的显卡不再列入 M1 完成条件，改由 [GPU 兼容性矩阵](docs/gpu-compatibility.md)跟踪。见 [M1 VMM 评估](docs/status/2026-11-26-m1-vmm.md) |
+| M0：crosvm 与 gameDroid VMM 的 WHP 基线 | 已完成。两个 VMM 在 WHP 上启动同一镜像，多核时钟达标，启动时间和空闲 CPU 已记录，crosvm 已采集 VM exit。最终交替 Geekbench 5 复测中，crosvm 的单核 / 多核中位数为 942 / 1777，gameDroid 为 893 / 1844。见 [M0 基线记录](docs/status/2026-11-25-m0-baseline.md) |
+| M1：gfxstream 与 VMM 底座定案 | 已完成，2026-11-29 收口。Intel 上两种 VMM 通过 Vulkan 与 GLES，已有 AVD 和原生 Windows 的 GLES 对照。crosvm 已验证 scanout 热插拔、受限 GPU 子进程和 WHP 回报页复用；四项标准已满足，[ADR-0002](docs/adr/0002-vmm-base-selection.md) 已定案 crosvm。参考机的 Google Play Games PC 对照标记为无法启动，不再尝试。参考机之外的显卡由 [GPU 兼容性矩阵](docs/gpu-compatibility.md)跟踪。见 [M1 VMM 评估](docs/status/2026-11-26-m1-vmm.md) |
+| M2 自建镜像流水线 | 进行中。自编 `stock` 与 `openwsa` 内核已在 Windows crosvm/WHP 验证启动、Vulkan 与 GLES，`openwsa` 另通过气球、空闲页回报和空闲停滴答测试。AOSP 17 源码正在 Linux 构建机全量同步。见 [系统镜像构建](image/README.md) |
 
 参考机器（Intel Arc 核显、WHP 已启用）的探测结果记录在 [docs/status/2026-11-25-environment.md](docs/status/2026-11-25-environment.md)。这台机器也是显卡适配的验收基线，其他显卡的结果记录在 [GPU 兼容性矩阵](docs/gpu-compatibility.md)。
 
@@ -106,7 +107,7 @@ Vulkan       加载器可用，2 个物理设备
 | `tools/m0` | M0 的取镜像、构建 crosvm 与采集脚本 | GPL-3.0-or-later |
 | `docs/design` | 技术路线与设计记录 | GPL-3.0-or-later |
 | `docs/adr` | 架构决策记录 | GPL-3.0-or-later |
-| `image` | AOSP 设备树、内核配置与镜像构建（M2 起填充） | Apache-2.0 |
+| `image` | AOSP 设备树、内核配置与镜像构建 | Apache-2.0 |
 | `vmm` | crosvm 分支说明、补丁与启动脚本（源码在独立仓库） | BSD-3-Clause |
 | `.github` | CI 与协作模板 | — |
 

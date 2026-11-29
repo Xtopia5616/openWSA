@@ -133,7 +133,7 @@ adb -s $serial shell /data/local/tmp/guest-gpu-probe vulkan
 adb -s $serial shell /data/local/tmp/guest-gpu-probe gles-bench
 ```
 
-客机启动完成且提供 `x86_64` ABI 后再运行探针。保留 Vulkan 设备、GLES renderer、五组 FPS、宿主 GPU 和驱动版本。若开发版未暴露可核对的设备标识，在对照表记录产品报告的渲染器和图形后端。参考机尚未验证开发版上的 ELF 执行与跑分。截至 2026-11-26，参考机没有已登录的开发版实例：安装需要管理员权限，首次运行需要 Google 账号登录，因此这一节还没有参考机数据。
+客机启动完成且提供 `x86_64` ABI 后再运行探针。保留 Vulkan 设备、GLES renderer、五组 FPS、宿主 GPU 和驱动版本。若开发版未暴露可核对的设备标识，在对照表记录产品报告的渲染器和图形后端。参考机尚未验证开发版上的 ELF 执行与跑分。该对照在参考机上已标记为无法启动（2026-11-29）：安装器等待的 `GooglePlayGamesServices` 共享服务反复启动超时，开发版前端停在启动画面，ADB 停在 `unauthorized`。本节保留为在可运行且已登录的开发版实例上复现的步骤，参考机没有这一项数据。
 
 ### 原生 Windows
 

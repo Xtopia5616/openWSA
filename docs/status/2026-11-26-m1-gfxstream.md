@@ -38,7 +38,7 @@ crosvm 本轮在主进程内运行 vhost-user GPU worker。Windows broker 已有
 ## 首轮结束时的待办
 
 - 参考机只有 Intel 核显，NVIDIA、AMD 的结果改由社区用同一探针提交，记入 [GPU 兼容性矩阵](../gpu-compatibility.md)；单独复查 logcat 管道的退出问题。
-- 固定工作负载、分辨率和宿主负载记录方式，再做 VMM 与 AVD、Google Play Games PC 的跑分对照。M0 的 Geekbench 5 数据保留为 CPU 基线。
+- 固定工作负载、分辨率和宿主负载记录方式，再做 VMM 与 AVD 的跑分对照。Google Play Games PC 对照在参考机上标记为无法启动，不计入 M1，见 [M1 VMM 评估](2026-11-26-m1-vmm.md#google-play-games-pc-对照)。M0 的 Geekbench 5 数据保留为 CPU 基线。
 - 依据技术路线评估 WHP 优化落点、动态 scanout、气球设备和空闲页回报，再比较每窗口 scanout 与单 scanout 裁切方案。渲染器进程隔离需要单独验证受限令牌和实际渲染。
 
 复现步骤见 [tools/m1](../../tools/m1/README.md)。
