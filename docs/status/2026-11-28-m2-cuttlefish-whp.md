@@ -88,3 +88,25 @@ dm-verity 报告 `enforcing`，Intel Arc B390 的 Vulkan 和 GLES 探针通过�
 Windows crosvm/WHP 使用 2 vCPU、2048 MiB 内存和 gfxstream guest ANGLE。宿主侧 66.73 秒观察到 `sys.boot_completed=1`。客机报告 Android API 37、dm-verity `enforcing` 与构建指纹 `generic/aosp_cf_x86_64_only_phone/vsoc_x86_64_only:17/CP2A.260605.016/eng.openws:userdebug/test-keys`。Intel Arc B390 的 Vulkan 和 GLES 探针通过，控制台、停机命令和 VMM 退出码均为 0。基线使用内核 `6.12.74-android16-6-g3ec022196c4e-ab15076761`。
 
 日志和客机截图位于 `.m2/whp-aosp17-cloud-smoke/20261129-204039-1195c0dc938842cdab004a20ef0f781c/`。
+
+## 2026-11-29 OpenWSA 设备树与桌面窗口
+
+### 设备树与内核接入
+
+新增 `image/device/openwsa_x86_64/`，从 `aosp_cf_x86_64_only_phone` 派生，产品名 `openwsa_x86_64`，设备名同名。`BoardConfig.mk` 在包含 Cuttlefish 配置前把 `SYSTEM_DLKM_SRC`、`KERNEL_MODULES_PATH` 指向暂存的内核产物，使 `boot.img` 使用自编 `bzImage`，并从产物模块重建 `system_dlkm` 与 `vendor_dlkm`。内置的 virtio 与 vsock 驱动在产物里没有 `.ko`，包含之后把第一阶段模块列表过滤为实际存在的模块。
+
+`image/aosp17.sh` 增加 `stage` 和按产品构建。`stage` 校验产物 vermagic、确认 `modules.builtin` 与模块目录不重叠，按 Cuttlefish 的预编译布局写入设备树，并记录内核版本、sha256 和模块数量。`build openwsa_x86_64` 完成后核对 `$(PRODUCT_OUT)/kernel` 与暂存 `bzImage` 一致，读取每个已安装模块的 vermagic，并核对 `system_dlkm`、`vendor_dlkm`、`vendor_ramdisk` 的模块集合。
+
+本地已完成设备树解析和模块校验：在 `android-17.0.0_r1` 的试同步检出上，`BoardConfig.mk` 解析出 90 个 GKI 模块、34 个第二阶段虚拟设备模块、11 个第一阶段模块；产物里内置的 virtio、failover 与 vsock 驱动都没有 `.ko`，相应条目从第一阶段列表移除。`verify-modules.py` 用模拟的安装目录通过了正向用例，并拒绝了另一个内核构建的模块（vermagic 不同）。
+
+完整构建尚未执行：香港构建机 `47.238.185.151` 的 22 端口和 ICMP 都不通，实例可能已关机或换了地址；本机 WSL 经代理访问 Googlesource 约 15 KB/s，不适合重新全量同步。构建与 WHP 复验等构建机恢复后进行。
+
+### 自由窗口探针
+
+在自建的 Cuttlefish 基线镜像上检查桌面窗口能力。客机 `ro.build.characteristics` 为 `default`，没有 `android.software.freeform_window_management`，`ro.dalvik.vm.native.bridge` 为 `0`。开启 `enable_freeform_support` 与 `force_resizable_activities` 后，用 `am start --windowingMode 5` 分别启动 Settings 与 Contacts，任务栈里出现两个 `mode=freeform` 的任务，截图中两个窗口带有标题栏并互相重叠：
+
+![自由窗口](2026-11-29-m2-freeform-windows.png)
+
+这说明电话产品也能在运行时撑起自由窗口，但它没有桌面优先的任务栏与桌面窗口特性，仍保留手机的状态栏、导航栏和锁屏布局。真正的桌面窗口模式要按 Cuttlefish 的 desktop 产品配置（`PRODUCT_CHARACTERISTICS := desktop`、`large_screen_common.mk`、桌面任务栏等）构建，属于下一轮镜像构建的工作；本轮只留下运行时探针和日志。
+
+日志、截图与探针脚本位于 `.m2/whp-desktop-freeform/20261129-214725-3d8365fd75354dd2a70c591917eea848/` 与 [`tools/m2/desktop-freeform.script`](../../tools/m2/desktop-freeform.script)。该轮控制台与 VMM 退出码均为 0，宿主侧 47.95 秒观察到 `sys.boot_completed=1`，任务栈里有两个 `mode=freeform` 任务。复现命令见 [M2 客机验证工具](../../tools/m2/README.md)。

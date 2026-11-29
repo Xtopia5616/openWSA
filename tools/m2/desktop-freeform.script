@@ -1,0 +1,24 @@
+# Unlock the phone product, open two apps as freeform windows, and capture the
+# guest frame through the reliable reverse TCP shell instead of ttyS0.
+expect ^\[\s*\d+\.\d+\]\s+init:\s+processing\s+action\s+\(sys\.boot_completed=1\)\s+from --timeout 180
+waitinput 90
+netshell
+run getprop ro.build.characteristics
+run getprop ro.dalvik.vm.native.bridge
+run settings put global stay_on_while_plugged_in 7
+run input keyevent 224
+wait 3
+run wm dismiss-keyguard
+run input keyevent 82
+run input swipe 360 1000 360 200 400
+until 40 mCurrentFocus=.*com\.android\.launcher3 dumpsys window | grep mCurrentFocus
+run settings put global enable_freeform_support 1
+run settings put global force_resizable_activities 1
+run am start --windowingMode 5 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n com.android.settings/.Settings
+until 40 mCurrentFocus=.*com\.android\.settings dumpsys window | grep mCurrentFocus
+run am start --windowingMode 5 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n com.android.contacts/.activities.PeopleActivity
+# The contacts permission dialog takes focus, so wait instead of matching mCurrentFocus.
+wait 5
+run dumpsys activity activities | grep -E "Task\{|mWindowingMode="
+capture desktop-freeform.png screencap -p
+quit
