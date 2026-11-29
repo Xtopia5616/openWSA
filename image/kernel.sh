@@ -33,34 +33,6 @@ Set OPENWSA_AOSP_MIRROR to fetch from a mirror of android.googlesource.com.
 EOF
 }
 
-# Print the kernel release of a bzImage and fail if any module in the dist was built for another release.
-check_dist() {
-    python3 -I - "$1" <<'PY'
-import struct, sys
-from pathlib import Path
-
-dist = Path(sys.argv[1])
-image = (dist / "bzImage").read_bytes()
-if image[0x202:0x206] != b"HdrS":
-    sys.exit(f"{dist}/bzImage is not an x86 bzImage")
-start = struct.unpack_from("<H", image, 0x20E)[0] + 0x200
-release = image[start:image.index(b"\0", start)].split()[0].decode()
-modules = sorted(dist.rglob("*.ko"))
-if not modules:
-    sys.exit(f"No kernel modules in {dist}")
-wrong = []
-for module in modules:
-    data = module.read_bytes()
-    at = data.find(b"vermagic=")
-    vermagic = data[at + 9:data.index(b"\0", at)].split()[0].decode() if at >= 0 else ""
-    if vermagic != release:
-        wrong.append(f"{module.relative_to(dist)} ({vermagic or 'no vermagic'})")
-if wrong:
-    sys.exit(f"Modules not built for {release}:\n  " + "\n  ".join(wrong))
-print(f"Kernel release {release}, {len(modules)} modules")
-PY
-}
-
 # Repo stores a standalone manifest as .repo/manifests/default.xml.
 require_pinned_manifest() {
     [[ -n $(git config --file .repo/manifests.git/config manifest.standalone) ]] &&
@@ -86,7 +58,7 @@ fi
 if [[ $# == 2 && $1 == verify ]]; then
     dist_dir=$(realpath -- "$2")
     (cd -- "$dist_dir" && sha256sum --quiet -c SHA256SUMS)
-    check_dist "$dist_dir"
+    check_kernel_dist "$dist_dir"
     exit 0
 fi
 if [[ $# -lt 2 || ! $1 =~ ^(check|sync|build)$ ]] ||
@@ -183,7 +155,7 @@ else
     rm -f -- "$dist_dir/kernel.config"
     printf 'Warning: could not extract the kernel configuration from bzImage\n' >&2
 fi
-check_dist "$dist_dir" | tee "$dist_dir/kernel-release.txt"
+check_kernel_dist "$dist_dir" | tee "$dist_dir/kernel-release.txt"
 (
     cd -- "$dist_dir"
     find . -type f ! -name SHA256SUMS ! -name SHA256SUMS.tmp -printf '%P\0' | sort -z |

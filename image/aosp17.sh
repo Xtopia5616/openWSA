@@ -9,22 +9,28 @@ source "$script_dir/lib.sh"
 manifest_url=https://android.googlesource.com/platform/manifest
 manifest_ref=refs/tags/android-17.0.0_r1
 manifest_commit=5bc9a7ce1cd78dd53613bbfd0ebf506e1e4adb0f
-product=aosp_cf_x86_64_only_phone
-lunch_target=$product-aosp_current-userdebug
+default_product=aosp_cf_x86_64_only_phone
+openwsa_product=openwsa_x86_64
+openwsa_device_dir=device/openwsa/openwsa_x86_64
 
 usage() {
     cat <<'EOF'
-Usage: bash image/aosp17.sh {check|init|sync|build} AOSP_DIR
+Usage: bash image/aosp17.sh {check|init|sync} AOSP_DIR
+       bash image/aosp17.sh stage AOSP_DIR KERNEL_DIST
+       bash image/aosp17.sh build AOSP_DIR [PRODUCT]
        bash image/aosp17.sh verify IMAGE_ZIP HOST_TARBALL
 
 check  Print Linux build host and filesystem resources and check tool availability.
 init   Initialize and verify the pinned manifest without downloading the source projects.
 sync   Initialize and sync the pinned Android 17 source tree.
-build  Compile the Cuttlefish baseline and record the source manifest and SHA-256.
+stage  Install the OpenWSA device tree and a kernel.sh dist directory into AOSP_DIR.
+build  Compile a Cuttlefish baseline (default) or openwsa_x86_64, and record the
+       source manifest and SHA-256.
 verify Check the required entries in an image ZIP and a Cuttlefish host tarball.
 
 Set OPENWSA_AOSP_MIRROR to fetch from a mirror of android.googlesource.com.
-This build uses the prebuilt kernel in kernel/prebuilts. Build the kernel with image/kernel.sh.
+The baseline build uses the prebuilt kernel in kernel/prebuilts. The openwsa_x86_64
+product uses the kernel staged by the `stage` command.
 EOF
 }
 
@@ -44,6 +50,83 @@ verify_archives() {
     done
 }
 
+# Compare the installed kernel and kernel modules with the staged kernel. The
+# module vermagic is read from every installed .ko, so modules left over from a
+# Google kernel build fail even when their file names match.
+verify_product_kernel() {
+    local product_out=$1 staged_dir=$2 release=$3
+    [[ -f $product_out/kernel ]] || die "Build did not produce $product_out/kernel"
+    cmp -s -- "$product_out/kernel" "$staged_dir/kernel-6.12" ||
+        die "$product_out/kernel is not the staged bzImage"
+    python3 "$script_dir/verify-modules.py" "$product_out" "$staged_dir" "$release"
+}
+
+# Copy the OpenWSA device tree and a kernel.sh dist directory into the AOSP tree.
+stage_kernel() {
+    local source_dir=$1 kernel_dist=$2
+    local stage_root=$source_dir/$openwsa_device_dir
+    local release kernel_sha256 gki_count vendor_count expected_count staged_count
+
+    [[ -d $kernel_dist ]] || die "Kernel dist directory missing: $kernel_dist"
+    [[ -f $kernel_dist/bzImage ]] || die "Kernel dist has no bzImage: $kernel_dist"
+    [[ -f $kernel_dist/modules.builtin ]] || die "Kernel dist has no modules.builtin: $kernel_dist"
+    check_kernel_dist "$kernel_dist"
+    release=$(read_kernel_release "$kernel_dist")
+    [[ -n $release ]] || die "Could not read the kernel release from $kernel_dist/bzImage"
+
+    # This removal is destructive, so require the exact derived-device path.
+    [[ $stage_root == "$source_dir/$openwsa_device_dir" && -n $source_dir ]] ||
+        die "Refusing to clean unexpected staging path: $stage_root"
+    rm -rf -- "$stage_root"
+    mkdir -p -- "$stage_root/kernel/vendor_dlkm"
+    cp -a -- "$script_dir/device/openwsa_x86_64/." "$stage_root/"
+
+    cp -- "$kernel_dist/bzImage" "$stage_root/kernel/kernel-6.12"
+    [[ -f $kernel_dist/kernel-release.txt && -f $kernel_dist/kernel.config ]] ||
+        die "Kernel dist is missing kernel-release.txt or kernel.config: $kernel_dist"
+    shopt -s nullglob
+    local gki_modules=("$kernel_dist"/system_dlkm/*.ko)
+    local vendor_modules=("$kernel_dist"/*.ko)
+    shopt -u nullglob
+    [[ ${#gki_modules[@]} -gt 0 ]] || die "No GKI modules in $kernel_dist/system_dlkm"
+    [[ ${#vendor_modules[@]} -gt 0 ]] || die "No virtual device modules in $kernel_dist"
+    cp -- "${gki_modules[@]}" "$stage_root/kernel/"
+    cp -- "${vendor_modules[@]}" "$stage_root/kernel/vendor_dlkm/"
+
+    # A module that the kernel built in must not be staged as a loadable module.
+    local builtin_names builtin_module
+    builtin_names=$(awk -F/ 'NF { print $NF }' "$kernel_dist/modules.builtin" | sort -u)
+    for builtin_module in "${gki_modules[@]}" "${vendor_modules[@]}"; do
+        if grep -Fxq -- "$(basename -- "$builtin_module")" <<< "$builtin_names"; then
+            die "$(basename -- "$builtin_module") is built into the kernel but the dist ships it as a module"
+        fi
+    done
+
+    expected_count=$(find "$kernel_dist" -name '*.ko' | wc -l)
+    staged_count=$(find "$stage_root/kernel" -name '*.ko' | wc -l)
+    [[ $expected_count == "$staged_count" ]] ||
+        die "Staged $staged_count modules out of $expected_count in $kernel_dist"
+    gki_count=$(find "$stage_root/kernel" -maxdepth 1 -name '*.ko' | wc -l)
+    vendor_count=$(find "$stage_root/kernel/vendor_dlkm" -name '*.ko' | wc -l)
+
+    cp -- "$kernel_dist/kernel-release.txt" "$kernel_dist/kernel.config" \
+        "$kernel_dist/modules.builtin" "$stage_root/kernel/"
+    printf '%s\n' "$release" > "$stage_root/kernel/kernel-release"
+    kernel_sha256=$(sha256sum -- "$stage_root/kernel/kernel-6.12" | cut -d ' ' -f 1)
+    {
+        printf 'release=%s\n' "$release"
+        printf 'kernel_sha256=%s\n' "$kernel_sha256"
+        printf 'kernel_dist=%s\n' "$(realpath -- "$kernel_dist")"
+        printf 'gki_modules=%s\n' "$gki_count"
+        printf 'vendor_modules=%s\n' "$vendor_count"
+    } > "$stage_root/kernel/staged-kernel.txt"
+
+    printf 'Staged %s to %s\n' "$release" "$stage_root"
+    printf '  kernel-6.12  %s\n' "$kernel_sha256"
+    printf '  system_dlkm  %s modules\n' "$gki_count"
+    printf '  vendor_dlkm  %s modules\n' "$vendor_count"
+}
+
 if [[ $# == 1 && $1 == --help ]]; then
     usage
     exit 0
@@ -53,13 +136,28 @@ if [[ $# == 3 && $1 == verify ]]; then
     printf 'Cuttlefish archive layout verified.\n'
     exit 0
 fi
-if [[ $# != 2 || ! $1 =~ ^(check|init|sync|build)$ ]]; then
+if [[ $# == 3 && $1 == stage ]]; then
+    action=stage
+    source_dir=$(realpath -m -- "$2")
+    kernel_dist=$(realpath -m -- "$3")
+    product=$openwsa_product
+elif [[ $# -ge 2 && $# -le 3 && $1 == build ]]; then
+    action=build
+    source_dir=$(realpath -m -- "$2")
+    product=${3:-$default_product}
+    kernel_dist=
+elif [[ $# == 2 && $1 =~ ^(check|init|sync)$ ]]; then
+    action=$1
+    source_dir=$(realpath -m -- "$2")
+    product=$default_product
+    kernel_dist=
+else
     usage >&2
     exit 2
 fi
+[[ $product =~ ^[a-z0-9_]+$ ]] || die "Invalid product name: $product"
+lunch_target=$product-aosp_current-userdebug
 
-action=$1
-source_dir=$(realpath -m -- "$2")
 require_linux_x86_64
 [[ $source_dir != *[[:space:]]* ]] || die 'AOSP requires a source path without whitespace.'
 
@@ -72,7 +170,7 @@ fi
 
 require_native_filesystem "$source_dir"
 require_tools git repo python3 flock
-[[ $action != check && $action != build ]] || require_tools unzip tar sha256sum
+[[ $action != check && $action != build && $action != stage ]] || require_tools unzip tar sha256sum cmp find
 [[ $action != check ]] || exit 0
 
 if [[ $action == init || $action == sync ]]; then
@@ -80,7 +178,7 @@ if [[ $action == init || $action == sync ]]; then
 fi
 cd -- "$source_dir"
 
-# Serialize syncs and builds against this checkout, including incremental builds.
+# Serialize syncs, staging and builds against this checkout, including incremental builds.
 exec 9>.openwsa-aosp17.lock
 flock -n 9 || die "A sync or build already holds the lock in $source_dir"
 apply_aosp_mirror
@@ -113,7 +211,17 @@ if [[ $action == sync ]]; then
 fi
 
 [[ -f build/envsetup.sh ]] || die 'AOSP sources are missing. Run the sync command first.'
+
+if [[ $action == stage ]]; then
+    stage_kernel "$source_dir" "$kernel_dist"
+    exit 0
+fi
+
 require_clean_checkout
+if [[ $product == "$openwsa_product" ]]; then
+    [[ -f $source_dir/$openwsa_device_dir/kernel/kernel-release ]] ||
+        die "The OpenWSA kernel is not staged. Run 'bash image/aosp17.sh stage' first."
+fi
 
 export OUT_DIR=out
 mkdir -p -- "$OUT_DIR"
@@ -128,10 +236,19 @@ lunch "$lunch_target"
 platform_sdk=$(get_build_var PLATFORM_SDK_VERSION)
 target_arch=$(get_build_var TARGET_ARCH)
 target_second_arch=$(get_build_var TARGET_2ND_ARCH)
+target_product=$(get_build_var TARGET_PRODUCT)
+target_device=$(get_build_var TARGET_DEVICE)
 [[ $platform_sdk == 37 ]] || die 'Expected Android 17 (API 37).'
 [[ $target_arch == x86_64 && -z $target_second_arch ]] || die 'Expected a 64-bit-only x86 target.'
+[[ $target_product == "$product" ]] || die "Lunch selected $target_product, expected $product."
 # droid includes dist_files, which exports the Cuttlefish host package.
 m droid dist updatepackage
+
+if [[ $product == "$openwsa_product" ]]; then
+    [[ $target_device == "$openwsa_product" ]] || die "Unexpected TARGET_DEVICE: $target_device"
+    release=$(cat -- "$source_dir/$openwsa_device_dir/kernel/kernel-release")
+    verify_product_kernel "$OUT_DIR/target/product/$product" "$source_dir/$openwsa_device_dir/kernel" "$release"
+fi
 
 (
     cd -- "$dist_dir"

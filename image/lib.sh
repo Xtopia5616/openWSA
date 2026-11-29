@@ -58,6 +58,50 @@ apply_aosp_mirror() {
     printf 'Fetching android.googlesource.com projects from %s\n' "$OPENWSA_AOSP_MIRROR"
 }
 
+# Print the kernel release recorded in a kernel.sh dist directory's bzImage.
+read_kernel_release() {
+    python3 -I - "$1" <<'PY'
+import struct, sys
+from pathlib import Path
+
+dist = Path(sys.argv[1])
+image = (dist / "bzImage").read_bytes()
+if image[0x202:0x206] != b"HdrS":
+    sys.exit(f"{dist}/bzImage is not an x86 bzImage")
+start = struct.unpack_from("<H", image, 0x20E)[0] + 0x200
+print(image[start:image.index(b"\0", start)].split()[0].decode())
+PY
+}
+
+# Print the kernel release of a dist directory and fail if any module in it was
+# built for another release.
+check_kernel_dist() {
+    python3 -I - "$1" <<'PY'
+import struct, sys
+from pathlib import Path
+
+dist = Path(sys.argv[1])
+image = (dist / "bzImage").read_bytes()
+if image[0x202:0x206] != b"HdrS":
+    sys.exit(f"{dist}/bzImage is not an x86 bzImage")
+start = struct.unpack_from("<H", image, 0x20E)[0] + 0x200
+release = image[start:image.index(b"\0", start)].split()[0].decode()
+modules = sorted(dist.rglob("*.ko"))
+if not modules:
+    sys.exit(f"No kernel modules in {dist}")
+wrong = []
+for module in modules:
+    data = module.read_bytes()
+    at = data.find(b"vermagic=")
+    vermagic = data[at + 9:data.index(b"\0", at)].split()[0].decode() if at >= 0 else ""
+    if vermagic != release:
+        wrong.append(f"{module.relative_to(dist)} ({vermagic or 'no vermagic'})")
+if wrong:
+    sys.exit(f"Modules not built for {release}:\n  " + "\n  ".join(wrong))
+print(f"Kernel release {release}, {len(modules)} modules")
+PY
+}
+
 # Fail unless every Repo project is checked out at its manifest revision without local changes.
 require_clean_checkout() {
     repo forall -e -c '

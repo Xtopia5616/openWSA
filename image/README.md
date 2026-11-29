@@ -28,6 +28,21 @@ bash image/kernel.sh build "$HOME/openwsa-kernel" openwsa
 
 OpenWSA 的目标从模块产物列表中移除内置驱动，重新生成 `system_dlkm` 和虚拟设备模块。导出工具按 `modules.builtin` 更新第一阶段的模块加载列表。气球驱动随内核启动，`zram` 等独立模块仍可用 `--ramdisk-module` 加入第一阶段。
 
+## OpenWSA 设备树与自编内核接入
+
+[`device/openwsa_x86_64`](device/README.md) 是从 `aosp_cf_x86_64_only_phone` 派生的设备树，产品名为 `openwsa_x86_64`。`stage` 把设备树源码和内核产物一起放进 AOSP 源码树：
+
+```bash
+bash image/aosp17.sh stage "$HOME/openwsa-aosp17" "$HOME/openwsa-kernel/out/kernel-openwsa.XXXXXX"
+bash image/aosp17.sh build "$HOME/openwsa-aosp17" openwsa_x86_64
+```
+
+`stage` 校验内核产物的 vermagic，要求产物里的 `modules.builtin` 与模块目录不重叠，然后把 `bzImage` 写成 `kernel/kernel-6.12`，把 `system_dlkm/` 的 GKI 模块放在 `kernel/` 下，把虚拟设备模块放在 `kernel/vendor_dlkm/`。生成的内核版本、校验和与模块数量写入 `kernel/staged-kernel.txt`，`kernel-release.txt`、`kernel.config` 和 `modules.builtin` 一并保留。设备树与内核都在 AOSP 的 `device/openwsa/` 下，不属于任何 Repo 项目，因此 `repo sync` 不会删除，也不会影响 `build` 的干净检出检查。
+
+`build` 用 `openwsa_x86_64-aosp_current-userdebug` 编译，内核和两个 DLKM 分区都来自自编产物：`boot.img` 的内核是 `kernel/kernel-6.12`，`system_dlkm` 与 `vendor_dlkm` 按模块列表重建。构建结束后脚本核对 `$(PRODUCT_OUT)/kernel` 与暂存产物逐字节一致，读取每个已安装模块的 vermagic，并按分区核对模块集合；模块名相同但来自 Google 内核的旧模块会在这里失败。安装后的模块目录分布在 `system_dlkm/lib/modules/<release>`、`vendor_dlkm/lib/modules/<release>` 和 `vendor_ramdisk/lib/modules/<release>`，第一阶段用到的 GKI 模块在 `system_dlkm` 里也保留一份。
+
+`verify_product_kernel` 只证明构建用上了自编内核；启动、dm-verity 和 GPU 仍按下面的启动验收在 WHP 上核对，`uname -r` 应与 `kernel-release.txt` 一致。
+
 ## 系统镜像基线构建
 
 在 x86_64 Linux 构建机上准备 [AOSP 构建依赖和 Repo](https://source.android.com/docs/setup/start/requirements)，配置 Git 姓名和邮箱。构建机按 64 GB 内存和 400 GB 可用磁盘准备，源码和输出放在原生 Linux 文件系统。使用 WSL 时，还要查看 VHDX 所在的 Windows 卷剩余空间。
