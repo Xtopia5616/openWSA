@@ -1,0 +1,16 @@
+# The OS disk, persistent disk and read-only GPU probe are attached as vda, vdb and vdc.
+expect ^\[\s*\d+\.\d+\]\s+init:\s+processing\s+action\s+\(sys\.boot_completed=1\)\s+from --timeout 180
+waitinput 90
+netshell
+run getprop sys.boot_completed
+run getprop ro.build.version.sdk
+run getprop ro.build.fingerprint
+run getprop ro.boot.veritymode
+run uname -r
+run su 0 sh -c 'zcat /proc/config.gz | grep -E "^CONFIG_HYPERV=|IA32_EMULATION"'
+run su 0 sh -c 'cut -d " " -f 1 /proc/modules | sort | tr "\n" " "'
+run su 0 sh -c 'cat /dev/block/vdc > /data/local/tmp/guest-gpu-probe && chmod 755 /data/local/tmp/guest-gpu-probe'
+run su 0 timeout 30 /data/local/tmp/guest-gpu-probe vulkan
+run su 0 timeout 30 /data/local/tmp/guest-gpu-probe gles
+capture guest-frame.png screencap -p
+quit

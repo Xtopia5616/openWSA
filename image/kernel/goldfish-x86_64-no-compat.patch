@@ -1,0 +1,52 @@
+Subject: [PATCH] goldfish: allow the OpenWSA x86_64 kernel configuration
+
+The native drivers also build on x86_64 without compat syscalls.
+Accept required virtio drivers as built-ins or loadable modules.
+
+diff --git a/goldfish_drivers/defconfig_test.h b/goldfish_drivers/defconfig_test.h
+--- a/goldfish_drivers/defconfig_test.h
++++ b/goldfish_drivers/defconfig_test.h
+@@ -20,7 +20,8 @@
+ #error CONFIG_PCI is required
+ #endif
+ 
+-#if !defined(CONFIG_COMPAT) && !defined(CONFIG_COMPAT_32) && !defined(CONFIG_ARM)
++#if !defined(CONFIG_COMPAT) && !defined(CONFIG_COMPAT_32) && \
++    !defined(CONFIG_ARM) && !defined(CONFIG_X86_64)
+ #error CONFIG_COMPAT or CONFIG_COMPAT_32 is required
+ #endif
+ 
+@@ -71,12 +72,12 @@
+ #error CONFIG_USB_DUMMY_HCD is a module in virtual_device.fragment
+ #endif
+ 
+-#ifdef CONFIG_VIRTIO_BLK
+-#error CONFIG_VIRTIO_BLK is a module in virtual_device.fragment
++#if !defined(CONFIG_VIRTIO_BLK) && !defined(CONFIG_VIRTIO_BLK_MODULE)
++#error CONFIG_VIRTIO_BLK is required
+ #endif
+ 
+-#ifdef CONFIG_VIRTIO_CONSOLE
+-#error CONFIG_VIRTIO_CONSOLE is a module in virtual_device.fragment
++#if !defined(CONFIG_VIRTIO_CONSOLE) && !defined(CONFIG_VIRTIO_CONSOLE_MODULE)
++#error CONFIG_VIRTIO_CONSOLE is required
+ #endif
+ 
+ #ifdef CONFIG_VIRTIO_INPUT
+@@ -87,12 +88,12 @@
+ #error CONFIG_VIRTIO_MMIO is a module in virtual_device.fragment
+ #endif
+ 
+-#ifdef CONFIG_VIRTIO_NET
+-#error CONFIG_VIRTIO_NET is a module in virtual_device.fragment
++#if !defined(CONFIG_VIRTIO_NET) && !defined(CONFIG_VIRTIO_NET_MODULE)
++#error CONFIG_VIRTIO_NET is required
+ #endif
+ 
+-#ifdef CONFIG_VIRTIO_PCI
+-#error CONFIG_VIRTIO_PCI is a module in virtual_device.fragment
++#if !defined(CONFIG_VIRTIO_PCI) && !defined(CONFIG_VIRTIO_PCI_MODULE)
++#error CONFIG_VIRTIO_PCI is required
+ #endif
+ 
+ #ifdef CONFIG_VIRTIO_PMEM

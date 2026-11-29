@@ -1,13 +1,107 @@
-# image/
+# 自建 Android 系统镜像
 
-AOSP 设备树、内核配置与镜像构建脚本从 M2 起放在这里。
+M2 的镜像分两条线构建，互不等待。客机内核用 Kleaf 单独编译，靠直连启动替换进 Google 预编译的 Cuttlefish 镜像，在 Windows crosvm/WHP 上验收。系统镜像从 AOSP `android-17.0.0_r1` 构建原版 `aosp_cf_x86_64_only_phone-aosp_current-userdebug`，取得基线后再逐项加入 OpenWSA 定制。AOSP 平台构建使用源码树中 `kernel/prebuilts` 的预编译内核，不会编译内核。见 [M2 路线图](../docs/roadmap.md#m2-自建镜像流水线)。
 
-- 基线：AOSP 17，与 Digitalis 的 android17 分支对齐。
-- 设备树：派生自 Cuttlefish 的 `aosp_cf_x86_64_only_phone`。
-- 内核：开启 Hyper-V 客户机支持（参考 TSC 页、合成定时器）、virtio 驱动全部内置（含气球与空闲页回报）、无滴答模式。
-- 系统层：只保留 64 位；删除电话、蓝牙等桌面无关组件；系统应用与常用框架提前 AOT 编译；系统分区只读，每实例一层可写分区。
-- 构建机：Linux x86_64，64 GB 内存，400 GB 以上可用磁盘。
+## 客机内核
 
-许可证：Apache-2.0（设备树、框架补丁），内核改动 GPL-2.0。见根目录 `LICENSES/`。
+Cuttlefish `16644040` 与 `16968706` 的内核是 `6.12.74-android16-6-g3ec022196c4e-ab15076761`，由 Android CI 构建 `15076761`（`kernel_virt_x86_64`，分支 `common-android16-6.12`）产出。[`kernel/manifest_15076761.xml`](kernel/manifest_15076761.xml) 是该构建的源码清单，`kernel/common` 固定在 `3ec022196c4e9d5c1434599cdda63f622dd6f586`。清单删去了 `superproject` 一行，让 Repo 按清单中的提交检出。
 
-当前状态：未开始。M0 与 M1 使用 Google 预编译的 Cuttlefish 镜像，不需要本目录。
+构建机为 x86_64 Linux，需要 Git、[Repo](https://source.android.com/docs/setup/download)、`python3`、`flock` 和 GNU `tar`。编译器、Bazel 和其余工具都由清单里的预编译项目提供。源码放在原生 Linux 文件系统。参考机的 Debian WSL2 有 16 个逻辑 CPU 和 23.5 GiB 可见内存，用 `--jobs=6 --make_jobs=12` 完成了两个变体。实测源码检出约 23 GiB，两个变体的 `out/` 与 Bazel 缓存共约 8 GiB。使用 WSL 时还需检查承载 VHDX 的 Windows 卷空间，并给源码同步和构建预留临时空间。
+
+在 OpenWSA 仓库根目录运行：
+
+```bash
+bash image/kernel.sh check "$HOME/openwsa-kernel"
+bash image/kernel.sh sync "$HOME/openwsa-kernel"
+bash image/kernel.sh build "$HOME/openwsa-kernel" stock
+bash image/kernel.sh build "$HOME/openwsa-kernel" openwsa
+```
+
+`sync` 以独立清单初始化浅克隆，检出后确认每个项目都在清单提交上。`build` 检查工作区干净后运行 `tools/bazel run --config=stamp //common-modules/virtual-device:virtual_device_x86_64_dist`，产物写入 `out/kernel-<变体>.*`，包含 `bzImage`、`initramfs.img`、虚拟设备模块、`source-manifest.xml`、`kernel-release.txt` 和 `SHA256SUMS`。脚本从 Kleaf 的 `system_dlkm_staging_archive.tar.gz` 提取 GKI 模块到 `system_dlkm/`，供换核时一并使用。能从 `bzImage` 解出配置时另存为 `kernel.config`。脚本检查所有模块的 vermagic 与内核版本一致。传到其他机器后用 `bash image/kernel.sh verify <产物目录>` 复核。
+
+两个变体用同一份源码：
+
+- `stock` 沿用原版配置。已用 `16968706` 镜像在 WHP 验证启动、dm-verity、Vulkan 和 GLES，内核版本为 `6.12.74-android16-6-g3ec022196c4e`。见 [实测记录](../docs/status/2026-11-28-m2-cuttlefish-whp.md#自编-stock-内核)。
+- `openwsa` 构建独立的 `//common:kernel_openwsa_x86_64`，通过 [`kernel/openwsa_defconfig`](kernel/openwsa_defconfig) 将 virtio 块设备、PCI、控制台、网络和气球驱动编入内核。Kleaf 校验配置片段。脚本临时应用[基础内核补丁](kernel/common-openwsa-x86_64.patch)、[虚拟设备补丁](kernel/virtual-device-openwsa-x86_64.patch)和 [Goldfish 配置检查补丁](kernel/goldfish-x86_64-no-compat.patch)。虚拟设备和 KUnit 模块使用同一内核构建。Goldfish 的配置检查允许内置 virtio 驱动和关闭 IA32。构建后恢复锁定检出，产物记录配置片段和补丁。
+
+当前片段编入 Hyper-V 客户机支持，并关闭 32 位兼容。客机只有在 CPUID 中看到 "Microsoft Hv" 签名时才启用参考 TSC 页和合成定时器。WHP 的启动日志显示 `Booting paravirtualized kernel on bare hardware`，时钟源为 `tsc`。Hyper-V 的宿主通路与收益在 M5 验证。
+
+OpenWSA 的目标从模块产物列表中移除内置驱动，重新生成 `system_dlkm` 和虚拟设备模块。导出工具按 `modules.builtin` 更新第一阶段的模块加载列表。气球驱动随内核启动，`zram` 等独立模块仍可用 `--ramdisk-module` 加入第一阶段。
+
+## 系统镜像基线构建
+
+在 x86_64 Linux 构建机上准备 [AOSP 构建依赖和 Repo](https://source.android.com/docs/setup/start/requirements)，配置 Git 姓名和邮箱。构建机按 64 GB 内存和 400 GB 可用磁盘准备，源码和输出放在原生 Linux 文件系统。使用 WSL 时，还要查看 VHDX 所在的 Windows 卷剩余空间。
+
+在 OpenWSA 仓库根目录运行：
+
+```bash
+bash image/aosp17.sh check "$HOME/openwsa-aosp17"
+bash image/aosp17.sh sync "$HOME/openwsa-aosp17"
+bash image/aosp17.sh build "$HOME/openwsa-aosp17"
+```
+
+`check` 显示内存、磁盘和基础工具状态。`init` 单独下载并校验 manifest，适合资源有限时确认源码版本。`sync` 会先初始化，再从锁定的 manifest 标签同步源码。源码以 `--depth=1` 浅克隆，检出所需的对象在同步时一次取齐。以部分克隆（partial clone）初始化的旧目录会被拒绝，需换新目录。`build` 检查项目提交和工作区状态后调用 `m droid dist updatepackage`。每次构建在 AOSP 的 `out/m2-dist.*` 中生成独立产物目录，包含 `aosp_cf_x86_64_only_phone-img-*.zip`、`cvd-host_package.tar.gz` 和记录各项目提交的 `source-manifest.xml`。产物目录里的 `SHA256SUMS` 在检查完必要的镜像和宿主工具条目后生成，可用 `sha256sum -c SHA256SUMS` 校验传输。
+
+## 镜像源
+
+两个脚本都读取 `OPENWSA_AOSP_MIRROR`。设置后，`https://android.googlesource.com/` 的请求改发到该地址，例如清华大学镜像 `https://mirrors.tuna.tsinghua.edu.cn/git/AOSP/`。改写只作用于脚本进程的 Git 环境变量，检出中记录的仍是上游地址，不修改全局 Git 配置，需要 Git 2.31 以上。Repo 工具本身的下载地址由 `REPO_URL` 控制。镜像是否包含内核清单中的全部项目、是否允许按提交浅取，尚未实测。
+
+```bash
+export OPENWSA_AOSP_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/git/AOSP/
+export REPO_URL=https://mirrors.tuna.tsinghua.edu.cn/git/git-repo
+bash image/kernel.sh sync "$HOME/openwsa-kernel"
+```
+
+## 启动验收
+
+在 Linux 或 WSL2 的原生 Linux 文件系统上组装同一构建的镜像 ZIP 和 host tarball。准备 `python3`、`protoc`、`unzip`，按 Cuttlefish 的构建环境配置 `cvdnetwork` 组。换用自编内核还需要 `lz4` 命令或 Python 的 `lz4` 包。`$image_zip`、`$host_tarball`、`$crosvm_src` 分别指向镜像 ZIP、host tarball 和用于构建 Windows 版的 crosvm 源码。输出目录 `$whp_dir` 由脚本创建，放在 Windows 可访问的磁盘上，或整个目录一起传到 Windows。见 [Cuttlefish 环境与 host 包](https://source.android.com/docs/devices/cuttlefish/get-started)。
+
+```bash
+cf_dir=$(mktemp -d /var/tmp/openwsa-cf.XXXXXX)
+tar -xzf "$host_tarball" -C "$cf_dir"
+unzip -q "$image_zip" -d "$cf_dir"
+(
+  cd "$cf_dir"
+  HOME="$cf_dir" ANDROID_HOST_OUT="$cf_dir" ./bin/assemble_cvd \
+    --cpus=2 --memory_mb=4096 --gpu_mode=gfxstream_guest_angle --noresume
+)
+python3 image/prepare-whp.py "$cf_dir" "$whp_dir" \
+  --schema "$crosvm_src/protos/src/cdisk_spec.proto"
+```
+
+导出工具组合内核、两层 ramdisk 和 bootconfig，按同一构建的 VBMeta 镜像生成摘要参数，并复制 Cuttlefish 的系统盘和持久盘组件。持久盘中的 `frp` 分区建立后，Android 的 PersistentDataBlockService 才能完成初始化。两个盘的组件路径相对各自的 `.cdisk`，复制时保留完整目录结构。每次导出都有独立的可写 `userdata`、`misc`、`metadata` 与 `frp`。
+
+### 换用自编内核
+
+加 `--kernel-dist` 指向 `image/kernel.sh` 的产物目录，导出工具改用其中的 `bzImage`，并在 vendor ramdisk 之后追加一段 LZ4 压缩的 cpio。内核按顺序解开各段，后一段的同名文件覆盖前一段。这一段用产物中的同名模块替换 vendor ramdisk 的全部模块，并按新模块的 modinfo 重写 `modules.load`、`modules.dep` 和 `modules.alias`。原 ramdisk 中的模块若不在产物里，必须列在产物的 `modules.builtin` 中，否则导出失败。所有模块的 vermagic 必须与新内核版本一致。替换结果写入 `$whp_dir/kernel-dist.json`。
+
+```bash
+python3 image/prepare-whp.py "$cf_dir" "$whp_dir" \
+  --schema "$crosvm_src/protos/src/cdisk_spec.proto" \
+  --kernel-dist "$HOME/openwsa-kernel/out/kernel-openwsa.XXXXXX" \
+  --ramdisk-module zram.ko
+```
+
+`super.img` 里 `system_dlkm` 与 `vendor_dlkm` 的模块仍来自 Google 构建。带符号版本 CRC 的模块可以跨内核构建号加载，兼容性取决于符号 CRC 和其余 vermagic 字段。`stock` 已在第二阶段成功加载镜像里的 `zram.ko` 和带 `create_default_dev=0` 参数的 `vkms.ko`。`--ramdisk-module zram.ko` 将自编的 zram 及依赖加入第一阶段。两个 DLKM 分区会随接入自编内核的系统镜像整体重建。
+
+### 在 Windows 上启动
+
+在 Windows PowerShell 7 中，从仓库根目录运行。`$crosvm` 指向应用了本仓库补丁的 `crosvm.exe`，其匹配的 gfxstream DLL 所在目录需在 `PATH` 中。`$probe_disk` 是 [M1 客机 GPU 探针](../tools/m1/README.md#构建客机探针)输出的扇区对齐镜像。PCI 地址与导出工具写入的 `boot_devices` 对应。
+
+```powershell
+$media = (Resolve-Path -LiteralPath $whp_dir).Path
+$probe = (Resolve-Path -LiteralPath $probe_disk).Path
+.\vmm\crosvm\run-direct.ps1 -Crosvm $crosvm `
+    -Kernel "$media/kernel" -Initrd "$media/initrd.img" `
+    -CmdlineFile "$media/cmdline.txt" -Disk "$media/os.cdisk" `
+    -ExtraBlock @("$media/persistent.cdisk,pci-address=00:14.0", `
+        "$probe,ro=true,sparse=false,pci-address=00:15.0") `
+    -GpuMode gfxstream-guest-angle -DisplayPreset Legacy `
+    -MemoryMiB 4096 -Seconds 180 -ConsoleTimeoutSeconds 240 `
+    -ConsoleScript image/whp-smoke.script -LogcatPipe '\\.\pipe\cf-logcat' `
+    -LogDir .m2/whp-smoke
+```
+
+在 `run.json` 核对启动完成、控制台及 VMM 退出码，在 `console.out.log` 核对 Android API `37`、构建指纹、`enforcing`、`VULKAN=PASS` 和 `GLES=PASS`。两项探针应报告本次 GPU 型号。换用自编内核时，再核对 `uname -r` 与 `kernel-release.txt` 一致、`/proc/config.gz` 中的 `CONFIG_HYPERV` 与 `CONFIG_IA32_EMULATION` 符合变体，以及已加载模块列表包含 `--ramdisk-module` 指定的模块。使用 `openwsa` 时，检查 `CONFIG_VIRTIO_{BLK,PCI,CONSOLE,NET,BALLOON}` 均为 `y`，并核对导出目录的 `kernel-dist.json` 中从 ramdisk 加载列表移除的驱动。见 [virtio 内置验收记录](../docs/status/2026-11-28-m2-cuttlefish-whp.md#virtio-内置)。直连内核的背景见 [crosvm 启动方式](../vmm/crosvm/README.md#直连内核m0-实际使用的启动方式)。
+
+许可证为 Apache-2.0（设备树、框架补丁、构建脚本与配置片段）和 GPL-2.0（内核源码改动）。见 [许可证分层](../LICENSES/README.md)。

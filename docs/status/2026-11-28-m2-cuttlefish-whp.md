@@ -80,3 +80,11 @@ dm-verity 报告 `enforcing`，Intel Arc B390 的 Vulkan 和 GLES 探针通过�
 系统盘已关闭随实例释放。将按流量计费的公网峰值调到 100 Mbps 后，12 秒采样的入网流量约为 150 MiB，调整前约为 1 MiB/s。
 
 构建服务为 `openwsa-aosp17.service`，云端日志位于 `/srv/openwsa/work/m2-aosp17.log`。
+
+### 自建系统镜像验收
+
+云端完成 AOSP 17 Cuttlefish 基线构建。将同次构建的镜像 ZIP、host 包、源码清单和 `SHA256SUMS` 下载到本机后，三项 SHA-256 均通过。下载目录为 `.m2/aosp17-cloud-dist/`。
+
+Windows crosvm/WHP 使用 2 vCPU、2048 MiB 内存和 gfxstream guest ANGLE。宿主侧 66.73 秒观察到 `sys.boot_completed=1`。客机报告 Android API 37、dm-verity `enforcing` 与构建指纹 `generic/aosp_cf_x86_64_only_phone/vsoc_x86_64_only:17/CP2A.260605.016/eng.openws:userdebug/test-keys`。Intel Arc B390 的 Vulkan 和 GLES 探针通过，控制台、停机命令和 VMM 退出码均为 0。基线使用内核 `6.12.74-android16-6-g3ec022196c4e-ab15076761`。
+
+日志和客机截图位于 `.m2/whp-aosp17-cloud-smoke/20261129-204039-1195c0dc938842cdab004a20ef0f781c/`。

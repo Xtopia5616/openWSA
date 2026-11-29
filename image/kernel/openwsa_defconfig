@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+# OpenWSA post-defconfig fragment for the android16-6.12 x86_64 kernel and
+# its virtual device modules.
+# Kleaf fails the build if any line below is missing from the final .config.
+
+# Hyper-V guest support. The guest only uses the reference TSC page and synthetic
+# timers when the VMM reports the "Microsoft Hv" CPUID signature. crosvm on WHP
+# reports no hypervisor signature yet, so this is built in and verified in M5.
+CONFIG_HYPERV=y
+
+# OpenWSA runs 64-bit Android only (ADR-0003).
+# CONFIG_IA32_EMULATION is not set
+
+# Boot devices and memory management are available before loading any modules.
+CONFIG_VIRTIO_BALLOON=y
+CONFIG_VIRTIO_BLK=y
+CONFIG_VIRTIO_CONSOLE=y
+CONFIG_VIRTIO_NET=y
+CONFIG_VIRTIO_PCI=y

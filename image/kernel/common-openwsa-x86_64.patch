@@ -1,0 +1,88 @@
+diff --git a/BUILD.bazel b/BUILD.bazel
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -405,6 +405,50 @@
+     make_goals = _GKI_X86_64_MAKE_GOALS,
+     makefile = ":Makefile",
+     module_implicit_outs = get_gki_modules_list("x86_64") + get_kunit_modules_list("x86_64"),
++    system_dlkm_extra_archive_files = [":generate_gki_module_info_x86_64"],
++    visibility = ["//visibility:public"],
++)
++
++# OpenWSA builds these drivers and their PCI helpers into bzImage.
++_OPENWSA_BUILTIN_X86_64_DRIVERS = [
++    "drivers/block/virtio_blk.ko",
++    "drivers/char/virtio_console.ko",
++    "drivers/virtio/virtio_balloon.ko",
++    "drivers/virtio/virtio_pci.ko",
++    "drivers/virtio/virtio_pci_legacy_dev.ko",
++    "drivers/virtio/virtio_pci_modern_dev.ko",
++]
++
++_OPENWSA_GKI_X86_64_MODULES = [
++    module
++    for module in get_gki_modules_list("x86_64")
++    if module not in _OPENWSA_BUILTIN_X86_64_DRIVERS
++]
++
++write_file(
++    name = "openwsa_system_dlkm_modules_x86_64",
++    out = "gki/x86_64/openwsa_system_dlkm_modules",
++    content = _OPENWSA_GKI_X86_64_MODULES + [""],
++)
++
++common_kernel(
++    name = "kernel_openwsa_x86_64",
++    outs = X86_64_OUTS,
++    arch = "x86_64",
++    build_gki_artifacts = True,
++    ddk_module_headers = [":all_headers_x86_64"],
++    defconfig = "arch/x86/configs/gki_defconfig",
++    extra_dist = [
++        ":test_mappings_zip",
++        ":openwsa_tests_zip_x86_64",
++    ],
++    gki_boot_img_sizes = _GKI_X86_64_BOOT_IMAGE_SIZES,
++    gki_system_dlkm_modules = ":openwsa_system_dlkm_modules_x86_64",
++    kcflags = COMMON_KCFLAGS,
++    make_goals = _GKI_X86_64_MAKE_GOALS,
++    makefile = ":Makefile",
++    module_implicit_outs = _OPENWSA_GKI_X86_64_MODULES + get_kunit_modules_list("x86_64"),
++    post_defconfig_fragments = ["//openwsa:openwsa_defconfig"],
+     system_dlkm_extra_archive_files = [":generate_gki_module_info_x86_64"],
+     visibility = ["//visibility:public"],
+ )
+@@ -1609,6 +1653,16 @@
+     visibility = ["//visibility:private"],
+ )
+ 
++pkg_files(
++    name = "openwsa_kunit_modules_x86_64",
++    srcs = [
++        ":kernel_openwsa_x86_64/" + module
++        for module in get_kunit_modules_list("x86_64")
++    ],
++    prefix = _KUNIT_DIR + "/x86_64",
++    visibility = ["//visibility:private"],
++)
++
+ pkg_filegroup(
+     name = "kunit_tests_arm64_pkg_files",
+     srcs = [
+@@ -3286,6 +3340,16 @@
+ )
+ 
+ pkg_zip(
++    name = "openwsa_tests_zip_x86_64",
++    srcs = [
++        ":kselftest_tests_x86_64_pkg_filegroup",
++        ":kunit_tests_config_x86_64",
++        ":openwsa_kunit_modules_x86_64",
++    ],
++    out = "openwsa/x86_64/tests.zip",
++)
++
++pkg_zip(
+     name = "tests_zip_arm64",
+     srcs = [
+         ":kselftest_tests_arm64_pkg_filegroup",

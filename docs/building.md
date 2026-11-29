@@ -26,15 +26,9 @@ cargo run -p openwsa-launcher -- doctor
 
 `.github/workflows/ci.yml` 在 `windows-latest` 上执行格式化检查、Clippy、测试、构建与 `doctor` 冒烟运行。CI 按 `rust-toolchain.toml` 的同一版本安装工具链，不依赖 runner 预装的 stable。
 
-## 系统镜像（M2 起）
+## 系统镜像（M2）
 
-镜像构建不在本仓库的当前范围内，`image/` 只保留说明与将来的设备树、内核配置。
-
-构建机要求（经验值）：
-
-- Linux x86_64，64 GB 内存，400 GB 以上可用磁盘
-- AOSP 17 源码与 Cuttlefish 设备树
-- Digitalis 的 android17 分支
+客机内核与系统镜像分开构建。内核用 `image/kernel.sh` 按官方内核的源码清单以 Kleaf 编译，构建机按 Linux x86_64、16 个以上逻辑 CPU、32 GB 内存与 150 GB 可用磁盘估算。系统镜像用 `image/aosp17.sh` 从固定版本的 AOSP 17 源码构建 Cuttlefish x86_64 基线，构建机按 64 GB 内存与 400 GB 可用磁盘准备。构建命令、产物和 Windows 启动验收见 [系统镜像构建](../image/README.md)。
 
 M0 与 M1 使用 Google 预编译的 Cuttlefish 镜像，不需要先搭建构建机。
 
