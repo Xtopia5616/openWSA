@@ -1,8 +1,8 @@
 # Windows 上高性能运行安卓：技术路线
 
-2026-11-24 · 第三版 · 开源项目，不做商业产品
+2026-11-24 · 第三版（含 M0–M2 实施修订） · 开源项目，不做商业产品
 
-> 本文是项目的立项依据，正文取自第三版；实施进度见[路线图](../roadmap.md)。
+> 本文是项目的立项依据，正文取自第三版，实施期间的变更以括号标注对应的架构决策记录（ADR）；实施进度见[路线图](../roadmap.md)。
 
 ## 0. 定位与已定决策
 
@@ -10,23 +10,24 @@
 
 | 事项 | 决定 |
 |---|---|
-| 宿主平台 | 只做 Windows 11 x86_64，不做 Linux、macOS，不做 ARM 电脑 |
+| 宿主平台 | 只做 Windows 11 x86_64，不做 Linux、macOS，不做 ARM 电脑（[ADR-0001](../adr/0001-windows-11-x86_64.md)） |
 | 应用范围 | 普通应用与游戏都支持；首个公开版本以普通应用为先 |
-| 系统镜像 | 自建 AOSP 构建，参考 Cuttlefish 和 gameDroid，按性能需要深度定制 |
+| 系统镜像 | 自建 AOSP 17 构建；从 Cuttlefish 切向桌面产品配置，内置静态默认 HAL 并移除手机专属服务（[ADR-0003](../adr/0003-aosp-image-x86_64-only.md)、[ADR-0018](../adr/0018-device-tree-desktop-and-hal.md)） |
 | 32 位应用 | 不支持，镜像只含 64 位（x86_64_only） |
-| ARM 翻译 | 默认集成开源的 Digitalis（arm64 → x86_64）；libndk_translation 由用户自行提取，作为可选兼容包 |
+| ARM 翻译 | 默认集成开源的 Digitalis（arm64 → x86_64）；libndk_translation 由用户自行提取，作为可选兼容包（[ADR-0004](../adr/0004-arm-translation-digitalis.md)） |
 | VMM 底座 | 已定案 crosvm；M0 用 gameDroid 的 VMM 作对照，M1 按四项标准定案（[ADR-0002](../adr/0002-vmm-base-selection.md)） |
-| 内存 | 两种模式：应用模式动态归还内存，游戏模式固定内存并全量预映射 |
-| Play Integrity | 不尝试通过，也不做绕过（理由见第 8 节） |
-| 应用自带的模拟器检测 | 只提供机型外观配置，不隐藏虚拟机特征，不对抗检测（见 4.2 节） |
+| WHP 低开销路径 | 合成时钟/定时器与通知端口（doorbell）前移至 M3/M4 首发前落地（[ADR-0020](../adr/0020-whp-enlightenment-schedule.md)） |
+| 内存 | 两种模式：应用模式分层回收工作集与提交内存，游戏模式固定内存并全量预映射（[ADR-0005](../adr/0005-memory-modes.md)） |
+| Play Integrity | 不尝试通过，也不做绕过（理由见第 8 节，[ADR-0006](../adr/0006-play-integrity.md)） |
+| 应用自带的模拟器检测 | 只提供机型外观配置，不隐藏虚拟机特征，不对抗检测（见 4.2 节，[ADR-0007](../adr/0007-emulator-detection.md)） |
 | 键位映射 | 直接借鉴 gameDroid 的设计与代码 |
-| 许可证 | 分层：启动器与输入映射用 GPL-3.0-or-later；crosvm 分支保持 BSD-3-Clause；镜像补丁用 Apache-2.0（见 0.2 节） |
+| 许可证 | 分层：启动器与输入映射用 GPL-3.0-or-later；crosvm 分支保持 BSD-3-Clause；镜像补丁用 Apache-2.0（见 0.2 节，[ADR-0008](../adr/0008-license-layering.md)） |
 
 本文中“已验证”指有公开资料或代码可查；“待验证”指方向合理，但没有找到在本项目条件下跑通的公开证据，需要在里程碑中先做实验。
 
 ### 0.1 性能目标
 
-下列数字是初稿，M0 拿到基线后校准。它们是 M5 判断各项优化是否保留的标准。
+下列数字是初稿，M0 拿到基线后校准。它们是判断各项优化是否保留的标准。这些数字是否作为发布的硬门槛尚未定；当前按参照值使用，见[路线图](../roadmap.md)的排序原则。
 
 | 指标 | 目标 | 对照 |
 |---|---|---|
@@ -46,26 +47,26 @@
 | AOSP 设备树、框架补丁、桌面集成代理 | Apache-2.0 | 与 AOSP 一致 |
 | 内核改动 | GPL-2.0 | 内核本身的要求 |
 
-启动器以独立进程调用 VMM，两者不链接，许可证互不影响。如果 M1 后改用 gameDroid 的 VMM，VMM 部分随它的许可证。
+启动器以独立进程调用 VMM，两者不链接，许可证互不影响。
 
 ## 1. 总体架构
 
-```
+```text
 ┌──────────────────────────── Windows 宿主 ────────────────────────────┐
-│  启动器 / 每应用窗口 / 输入法桥 / 输入映射 / 安装器 / 兼容包下载器       │
-│  VMM：crosvm（WHP 后端），沙箱内运行，按第 2 节加入低开销优化            │
-│    ├─ virtio-gpu + gfxstream 宿主渲染器 → Vulkan（厂商驱动）→ 零拷贝上屏  │
+│  启动器（Rust 原生编排）/ 每应用窗口 / 上屏提交桥 / 输入映射 / 安装器  │
+│  VMM：crosvm（WHP 后端），独立受限 GPU 子进程（正式版 UCRT）          │
+│    ├─ virtio-gpu + gfxstream 宿主渲染器 → Vulkan（厂商驱动）→ 直接上屏  │
 │    ├─ virtio-input / virtio-blk / virtio-net / virtio-snd / vsock     │
-│    ├─ virtio-balloon（应用模式）· 摄像头 · 视频解码                     │
-│    └─ 队列通知走 WHP doorbell，计时器、APIC 交给 Hypervisor 处理        │
+│    ├─ virtio-balloon（工作集丢弃 + 空闲期充气）· 摄像头 · 视频解码     │
+│    └─ Hyper-V 合成时钟/定时器、APIC 与 WHP doorbell 由 Hypervisor 处理 │
 │  Windows Hypervisor Platform（与 WSL2、Hyper-V、VBS 共存）             │
 └──────────────────────────────────────────────────────────────────────┘
                      │ 只有 virtio 设备，挂在 PCI 上
 ┌──────────────────────────── 安卓客户机 ──────────────────────────────┐
-│  自建 AOSP 17，x86_64_only，设备树派生自 Cuttlefish                     │
-│  自编内核：开启 Hyper-V 客户机支持（参考 TSC、合成定时器等）              │
+│  自建 AOSP 17，x86_64_only，桌面产品配置 + 客机内静态默认 HAL          │
+│  自编内核（android16-6.12）：Hyper-V 客户机支持、无滴答、只走 HLT      │
 │  gfxstream 客户端驱动（Vulkan）+ ANGLE（GLES on Vulkan）                │
-│  Digitalis（NativeBridge）· microG（可选）· 桌面集成代理（系统应用）     │
+│  Digitalis（NativeBridge）· microG（可选）· 桌面集成代理（vsock 双通道）│
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -94,78 +95,77 @@ WHP 的特点是：VM exit 默认会从 Hypervisor 一路回到用户态的 VMM 
 
 | 开销来源 | 对策 | 依据 | 状态 |
 |---|---|---|---|
-| 时钟、定时器读写（最频繁） | 开启 WHP 的合成处理器特性，由 Hypervisor 直接提供 Hyper-V 的参考 TSC 页和合成定时器；客户机内核开启 Hyper-V 支持来使用它们 | tinyvmm 已这样做，OpenVMM 同理；QEMU 2026 年的 WHPX 补丁也在加入 | 方法已验证；在 crosvm 中待实现 |
-| 中断控制器（APIC）访问 | 使用 WHP 内置的 APIC 模拟，而不是在 VMM 里模拟 | QEMU WHPX 的 kernel-irqchip 模式 | 方法已验证；crosvm 中待确认 |
-| virtio 队列通知 | 用 WHP 通知端口（doorbell）：客户机写通知寄存器时直接触发 Windows 事件，不产生 VM exit | tinyvmm 的 virtio 实现已采用；微软文档推荐用 `WHvCreateNotificationPort` 替代已弃用的旧接口 | 方法已验证；crosvm 中待实现 |
-| 空闲时的 HLT 与时钟滴答 | 客户机内核用无滴答模式；HLT 由 Hypervisor 处理，虚拟 CPU 空闲时不回到 VMM | Hyper-V 客户机的常规做法 | 待验证 |
-| 内存缺页 | 游戏模式启动时预先建立全部内存映射，尽量用大页；应用模式见 2.4 节 | OpenVMM 的 WHP `prefetch` 选项 | 方法已验证 |
+| 时钟、定时器读写（最频繁） | 开启 WHP 的合成处理器特性，在 CPUID 中向客机报告 `"Microsoft Hv"` 签名与特性位，由 Hypervisor 直接提供 Hyper-V 的参考 TSC 页和合成定时器；客户机内核已编入 `CONFIG_HYPERV=y` 与 `CONFIG_HYPERV_TIMER=y` | tinyvmm、OpenVMM 已这样做；QEMU 2026 年的 WHPX 补丁也在加入 | 方法已验证；前移至 M3/M4 首发前在 crosvm 中实现，消除挂载 `virtio-net` 时所需的 `no_timer_check` 绕法（[ADR-0020](../adr/0020-whp-enlightenment-schedule.md)） |
+| 中断控制器（APIC）访问 | 使用 WHP 内置的 local APIC 模拟，减少用户态模拟往返 | QEMU WHPX 的 kernel-irqchip 模式；crosvm 分离模式已用 WHP local APIC | 基础路径已启用；I/O APIC 与中断开销在 M5 复核 |
+| virtio 队列通知 | 用 WHP 通知端口（doorbell）：客户机写通知寄存器时直接触发 Windows 事件，不产生同步 VM exit | tinyvmm 的 virtio 实现已采用；微软文档推荐用 `WHvCreateNotificationPort` 替代已弃用的旧接口 | 方法已验证；前移至 M3/M4 首发前对接 `WhpxVm::register_ioevent`（[ADR-0020](../adr/0020-whp-enlightenment-schedule.md)） |
+| 空闲时的 HLT 与时钟滴答 | 客户机内核用无滴答模式；客机侧关闭调频与深 C-state，空闲只走 HLT，由 Hypervisor 处理 | Hyper-V 客户机的常规做法 | 客机配置已定（[ADR-0011](../adr/0011-guest-cpufreq-idle.md)）；空闲停滴答已在 M2 验证，HLT 退出率在 M5 复核 |
+| 内存缺页 | 游戏模式启动时预先建立全部内存映射，尽量用大页；应用模式见 2.4 节 | OpenVMM 的 WHP `prefetch` 选项 | 方法已验证，游戏模式在 M7 落地 |
 | 设备模拟 | 全部用 virtio，不用任何模拟硬件 | Cuttlefish 本身就是全 virtio | 已验证 |
-| 图形数据拷贝 | gfxstream 的 blob 资源映射宿主可见内存；帧在 GPU 内存中直接交给宿主 swapchain | gfxstream、crosvm 的设计 | Windows 上待验证 |
+| 图形数据拷贝 | gfxstream 的 blob 资源映射宿主可见内存；帧在 GPU 内存中直接交给宿主交换链 | gfxstream、crosvm 的设计 | Vulkan 交换链上屏已验证；DXGI 翻转模型与 DirectComposition 共享句柄在 M7 评估 |
 
-已知限制：WHP 不提供“恒定 TSC”这一项 Hyper-V 特性，Linux 客户机会把 TSC 标为不稳定，改用参考 TSC 页计时（tinyvmm 的实测记录）。这不影响正确性，但 M5 要实测计时开销。
+已知限制：WHP 不提供“恒定 TSC”这一项 Hyper-V 特性，Linux 客户机会把 TSC 标为不稳定，改用参考 TSC 页计时（tinyvmm 的实测记录）。这不影响正确性，开启合成时钟前后各做一次计时开销与跑分对照。
 
 ### 2.3 VMM 选型
 
 | 候选 | 优点 | 不足 |
 |---|---|---|
-| **crosvm（已定案）** | 原生支持 Cuttlefish 和 gfxstream；Rust；Google Play Games on PC 的开发版也使用 crosvm | 第 2.2 节的 WHP 优化仍需逐项实现；gfxstream、多 scanout、气球和受限 GPU 进程已在参考机验证 |
-| gameDroid 的 VMM（M0 对照） | 已在 Windows 上跑通游戏；输入映射与它天然配套 | 面向游戏和预编译镜像设计；固定单 scanout，未实现气球；维护节奏取决于上游 |
+| **crosvm（已定案）** | 原生支持 Cuttlefish 和 gfxstream；Rust；Google Play Games on PC 的开发版也使用 crosvm | 第 2.2 节的合成时钟与 doorbell 仍需补齐；gfxstream、多 scanout、气球和受限 GPU 进程已在参考机验证 |
+| gameDroid 的 VMM（M0/M1 对照） | 已在 Windows 上跑通游戏；输入映射与它天然配套 | 面向游戏和预编译镜像设计；固定单 scanout，未实现气球；M1 后不再并列维护 |
 | OpenVMM（微软开源） | WHP 集成最深，Hyper-V 特性由 Hypervisor 直接处理；支持 virtio 和 VMBus | 没有 virtio-gpu，要自己移植 gfxstream（rutabaga_gfx）；有第三方报告其 vsock、virtio-net 与旧内核存在兼容问题 |
 | tinyvmm | 小巧，WHP 低开销技巧齐全，适合当参考实现 | 个人项目，不适合当底座 |
 | AEMU | Windows + WHPX + gfxstream 已成熟 | QEMU 老分支，庞大，只认 goldfish 镜像，难以优化 |
 
-路线：M0 用 crosvm 和 gameDroid 的 VMM 各启动同一个镜像，记录同一组基线数据。M1 已按四项标准定案 crosvm：GPU 是否跑通、CPU 与 GPU 跑分、代码是否便于加入 2.2 节的优化、能否支持多 scanout 和气球设备，结果见 [ADR-0002](../adr/0002-vmm-base-selection.md)。之后把 2.2 节的优化逐项落地，每项单独测收益，能回馈上游的就回馈。“OpenVMM + 移植 gfxstream”与 AEMU 仍是后备，不因定案启动。
+路线：M0 用 crosvm 和 gameDroid 的 VMM 各启动同一个镜像，记录同一组基线数据。M1 已按四项标准定案 crosvm：GPU 是否跑通、CPU 与 GPU 跑分、代码是否便于加入 2.2 节的优化、能否支持多 scanout 和气球设备，结果见 [ADR-0002](../adr/0002-vmm-base-selection.md)。之后把 2.2 节的优化逐项落地，每项单独测收益，能回馈上游的就回馈。
 
-### 2.4 内存：两种模式
+### 2.4 内存：两种模式与双层回收
 
 | | 应用模式（默认） | 游戏模式 |
 |---|---|---|
 | 内存映射 | 按需建立 | 启动时全量预映射，尽量用大页 |
-| 归还宿主 | virtio-balloon 加空闲页回报，客户机空出的内存交还 Windows | 不归还 |
+| 运行期工作集回收 | `virtio-balloon` 空闲页回报 + `DiscardVirtualMemory`：丢弃物理页内容、保留 GPA 映射，降低宿主物理工作集（Working Set） | 不归还 |
+| 空闲保活期提交内存释放 | 宿主按空闲策略驱动 `virtio-balloon` 主动充气并解映射，释放 Windows 提交内存（Commit Charge），配合客机低内存回收与 zram 水线控制避免无效压缩 | 不归还 |
 | 适用 | 常驻桌面的普通应用 | 对卡顿敏感的游戏 |
-| 代价 | 少量缺页开销 | 运行期间一直占用全部配额 |
+| 代价 | 少量缺页开销与气球伸缩延迟 | 运行期间一直占用全部配额 |
 
-模式在启动实例时选定，运行中不切换。空闲页回报在 WHP 上能否真正把内存还给 Windows，属于待验证项，放在 M3。
+模式在启动实例时选定，运行中不切换。Windows 上 `DiscardVirtualMemory` 只释放物理驻留页而不降低进程 Commit Charge；当宿主页面文件余量不足时，大配额实例会触发 `Win32 1455`（提交上限不足）。因此启动器的 `doctor` 需提前检查系统可用提交内存，M3 同时量化工作集与提交内存两项实际回收量。
 
 ### 2.5 启动与常驻
 
-- 冷启动：系统只读分区、AOT 预编译和精简服务用来缩短开机时间。
-- 快照恢复：评估 VMM 的快照功能在 Windows 后端是否可用。可用的话，首次开机后保存快照，之后从快照恢复。待验证。
-- 后台保活：最后一个应用窗口关闭后，虚拟机保留一段时间（时长可设），期间靠应用模式的内存归还和无滴答内核把占用压到 0.1 节的空闲目标内。
+- 冷启动：系统只读分区、移除手机专属无用 HAL 与服务（[ADR-0018](../adr/0018-device-tree-desktop-and-hal.md)）、AOT 预编译用来缩短开机时间。
+- 快照恢复：评估 crosvm 的快照功能在 Windows WHP 后端是否可用。可用的话，首次开机后保存快照，之后从快照恢复，放在 M5 验证。
+- 后台保活：最后一个应用窗口关闭后，虚拟机保留一段时间（时长可设），期间靠应用模式的内存双层回收、合成定时器和无滴答内核把占用压到 0.1 节的空闲目标内。
 
 ## 3. 自建系统镜像
 
 自建镜像是本项目相对 gameDroid（只能用预编译镜像）和 Google 方案（闭源）的根本优势。性能和兼容性方面的定制都依赖它。
 
-**基线：** AOSP 17（与 Digitalis 的 android17 分支对齐），设备树派生自 Cuttlefish 的 `aosp_cf_x86_64_only_phone`。
+**基线：** AOSP 17（与 Digitalis 的 android17 分支对齐）。首轮验证派生自 Cuttlefish 的 `aosp_cf_x86_64_only_phone`，后续切向桌面产品配置（`PRODUCT_CHARACTERISTICS := desktop`，实施修订，[ADR-0018](../adr/0018-device-tree-desktop-and-hal.md)）。
 
 **内核：**
 
-- 开启 Hyper-V 客户机支持（参考 TSC 页、合成定时器等）。gameDroid 记录过：GKI 通用内核无法使用 Windows 的计时器优化路径，只能退回 TSC。自编内核可以直接解决这个问题。
-- virtio 驱动全部内置，包括气球和空闲页回报。
-- 无滴答模式，降低空闲开销。
-- 关闭用不到的子系统。
-- 针对桌面场景调整调度器和 CPU 调频策略（客户机内不需要省电）。
+- 开启 Hyper-V 客户机支持（`CONFIG_HYPERV=y`、`CONFIG_HYPERV_TIMER=y`，使用参考 TSC 页、合成定时器等）。gameDroid 记录过：GKI 通用内核无法使用 Windows 的计时器优化路径，只能退回 TSC。自编内核配合 VMM 的 CPUID 报告可直接打通这条通路。
+- virtio 驱动只内置启动必需的一组（块设备、PCI、控制台、网络、气球），图形、输入、音频与媒体驱动保持模块，不裁剪内核子系统（实施修订，[ADR-0010](../adr/0010-kernel-builtin-scope.md)）。
+- 无滴答模式（`CONFIG_NO_HZ_IDLE=y`）与空闲页回报（`CONFIG_PAGE_REPORTING=y`）显式写入配置片段由 Kleaf 校验；构建时在分离 HEAD 上用临时提交应用补丁，避免生成 `-dirty` 版本后缀（[ADR-0010](../adr/0010-kernel-builtin-scope.md)）。
+- 客机侧关闭调频与深睡，空闲只走 HLT（实施修订，[ADR-0011](../adr/0011-guest-cpufreq-idle.md)）。
+- 内核源码固定 android16-6.12，不随里程碑升级（实施修订，[ADR-0012](../adr/0012-kernel-pin-android16-6-12.md)）。
 
-**系统层：**
+**系统与设备树层：**
 
-- 只保留 64 位，没有 32 位 zygote，可以省下内存、缩短启动时间。
-- 系统应用和常用框架提前做 AOT 编译。
-- 删除电话、蓝牙等与桌面无关的 HAL 和服务。
-- 开启安卓的桌面窗口模式，作为每应用窗口的基础（见 5.2 节）。
-- zram 和低内存回收策略按宿主内存调整。
+- 只保留 64 位，没有 32 位 zygote，省下内存并缩短启动时间。
+- 启用桌面产品特征与自由窗口管理（`android.software.freeform_window_management`），移除电话、蜂窝基带、短信等与桌面无关的用户态 HAL 和系统应用（[ADR-0018](../adr/0018-device-tree-desktop-and-hal.md)）。
+- 将传感器替换为客机内自包含的静态默认 HAL，解除对 Cuttlefish 20 路 `virtio-console` 端口与外部 `sensors-host.py` 脚本的启动耦合（[ADR-0018](../adr/0018-device-tree-desktop-and-hal.md)）。
+- 去掉 Cuttlefish 将默认网卡改名为 `buried_eth0` 的初始化步骤，并将宿主共享网络向框架层上报为未计费 Wi-Fi，避免应用因 `TRANSPORT_ETHERNET` 误判为非 Wi-Fi 环境而限制功能（[ADR-0018](../adr/0018-device-tree-desktop-and-hal.md)）。
+- 系统应用和常用框架提前做 AOT 编译；zram 和低内存回收策略与应用模式气球联动。
 - 镜像中的系统分区只读，每个实例单独一层可写分区，便于重置和快照。
 
-**兼容性组件：**
+**兼容性与桌面组件：**
 
 - Digitalis 作为默认的 NativeBridge。
 - gfxstream 客户端驱动和 ANGLE。
-- microG 所需的签名伪造补丁（框架层改动，只限 microG 使用）。
-- 桌面集成代理（系统应用），负责前台应用、窗口、通知、剪贴板、分享、输入法等与宿主的通信。
+- microG 留作可选组件，默认镜像不含，签名伪造补丁默认关闭（实施修订，[ADR-0016](../adr/0016-microg-optional.md)）。
+- 桌面集成代理（系统应用），通过 vsock 控制与数据双通道负责窗口、输入法提交、通知、剪贴板、文件共享等与宿主的通信（[ADR-0013](../adr/0013-file-sharing-vsock.md)、[ADR-0014](../adr/0014-ime-guest-side.md)）。
 
-**构建设施：** 一台 Linux 构建机（经验值 64 GB 内存、400 GB 以上磁盘）或自托管 CI。M0 和 M1 先用 Google 预编译的 Cuttlefish 镜像，不阻塞起步。
-
-**参考：** Cuttlefish 设备树、gameDroid 的镜像准备脚本和设备经验、Digitalis 的 AOSP 集成指南。
+**构建设施：** 一台 Linux 构建机（经验值 64 GB 内存、400 GB 以上磁盘）或云主机。M0 和 M1 先用 Google 预编译的 Cuttlefish 镜像，不阻塞起步。
 
 ## 4. ARM 翻译与应用兼容
 
@@ -204,24 +204,28 @@ WHP 的特点是：VM exit 默认会从 Hypervisor 一路回到用户态的 VMM 
 
 virtio-gpu 加 gfxstream。Vulkan 调用直接转发，GLES 由客户机内的 ANGLE 转成 Vulkan，宿主端交给厂商的 Windows Vulkan 驱动执行。
 
-显卡支持在参考机（Intel 核显）上验证，作为回归基线；NVIDIA、AMD 独显与其他核显由社区用同一套探针提交，结果记入 [GPU 兼容性矩阵](../gpu-compatibility.md)，不作为里程碑门槛（[ADR-0009](../adr/0009-gpu-coverage-baseline.md)）。参考机核显的 Vulkan 驱动是已知的风险点，M1 就要覆盖。
+显卡支持在参考机（Intel Arc B390 核显）上验证，作为回归基线；NVIDIA、AMD 独显与其他核显由社区按同一探针只测 crosvm 通路提交，结果记入 [GPU 兼容性矩阵](../gpu-compatibility.md)，不作为里程碑门槛（[ADR-0009](../adr/0009-gpu-coverage-baseline.md)、[ADR-0019](../adr/0019-gpu-matrix-crosvm-only.md)）。
 
 ### 5.2 显示与多窗口
 
-每应用一个窗口决定了显示管线的形态，所以方案在 M1 结束前评估，M3 前定案，不留到桌面集成阶段。两个候选：
+每应用一个窗口决定了显示管线的形态。实施修订已定案采用**每窗口独立 scanout**，画面不做视频编码回传（[ADR-0015](../adr/0015-multi-window-scanout.md)）：
 
-| 方案 | 做法 | 取舍 |
+| 方案 | 做法 | 结论 |
 |---|---|---|
-| 多 scanout | 每个应用窗口对应客户机的一个虚拟显示，各有一个 virtio-gpu scanout，宿主每窗口一个 swapchain | 窗口缩放最自然；依赖 VMM 支持动态增减 scanout |
-| 单 scanout 加裁切 | 客户机用桌面窗口模式在一个大显示上排布，宿主按窗口区域裁切成多个 Windows 窗口 | VMM 改动小；窗口重叠和缩放处理复杂 |
+| 多 scanout（已选定） | 每个应用窗口对应客户机的一个虚拟显示，各有一个 virtio-gpu scanout，宿主每窗口一个交换链 | 缩放与贴靠最自然；crosvm 热插拔已在 M1 验证 |
+| 单 scanout 加裁切 | 客户机在一个大显示上排布，宿主按窗口区域裁切成多个 Windows 窗口 | 不采用：重叠裁剪、阴影与独立缩放复杂 |
 
-上屏路径：帧在 GPU 内存中交给宿主窗口。Vulkan swapchain 直接上屏是基线做法；要用 DXGI 翻转模型和 DirectComposition，需要把 Vulkan 图像通过共享句柄交给 D3D，这一步属于待验证。高刷新率和可变刷新率跟随上屏路径，HDR 作为后续项目。
+工程约束与上屏路径：
+
+- **并发窗口与显存边界**：`virtio-gpu` 上限为 16 路 scanout，每路独立表面会增加 SurfaceFlinger 缓冲与宿主 Commit Charge；M3 原型需实测 8 路以上并发表面的内存与帧率，设定并发独立窗口上限，超出时复用或合并窗口。
+- **主屏弹窗兜底**：Android 权限框、系统选择器等默认可能落回主屏 `Display 0`，桌面集成代理需检测并唤醒兜底窗口或转发至当前活动显示，防止交互卡死。
+- **上屏合成**：首发采用 Win32 Vulkan swapchain 直接上屏；M7 评估经 `VK_KHR_external_memory_win32` 导出共享句柄交由 DXGI 翻转模型与 DirectComposition 合成，优化窗口实时拖拽缩放（live resize）、高刷新率与帧时延。HDR 作为后续项目。
 
 ### 5.3 输入
 
-**普通应用（首发）：** 鼠标直接点击，滚轮滚动，键盘走 virtio-input。
+**普通应用（首发）：** 鼠标直接点击，滚轮滚动，物理按键与快捷键走 `virtio-input`。
 
-**输入法（首发）：** Windows 输入法的候选窗口和上屏文字要直接作用于安卓应用的输入框。做法是客户机内放一个专用输入法服务，把焦点和光标位置报给宿主；宿主窗口接入 Windows 的文本服务框架，把组合中的文字和最终文字传回客户机。这是中文用户的硬需求，WSA 做过同样的事。
+**输入法（首发）：** 实施修订采用**宿主上屏提交桥加按键直通**，不做复杂的完整双向 TSF 编辑上下文桥（[ADR-0014](../adr/0014-ime-guest-side.md)）。宿主窗口保持 Windows 输入法可用，处理 `WM_IME_COMPOSITION`（确认结果串）与 `WM_IME_CHAR`，将最终上屏文字经 vsock 控制连接发给客机的轻量辅助输入法服务，通过 `InputConnection.commitText()` 直接写入当前输入框；未进入输入法组合的按键继续经 `virtio-input` 直通。切换为纯客机输入法或游戏模式时，宿主窗口调用 `ImmAssociateContext(hwnd, NULL)` 避免宿主输入法拦截按键。
 
 **游戏键位映射（首发之后）：** 直接借鉴 gameDroid。映射全部在宿主侧完成，客户机只看到标准触摸屏、键盘和手柄，游戏配置保存为 TOML 文件，并有公平模式。
 
@@ -230,19 +234,19 @@ virtio-gpu 加 gfxstream。Vulkan 调用直接转发，GLES 由客户机内的 A
 | 设备 | 做法 | 阶段 |
 |---|---|---|
 | 音频输出与麦克风 | virtio-snd 接 Windows 音频接口 | 首发 |
-| 网络 | 先用 slirp，不需要管理员权限 | 首发 |
-| 文件共享 | 宿主指定目录映射进客户机的共享存储；VMM 在 Windows 上没有 virtio-fs 可用时，由桌面集成代理经 vsock 传输 | 首发 |
-| 摄像头 | 宿主用 Media Foundation 采集，经 virtio 摄像头设备送入客户机 | 首发之后第一项 |
-| 硬件视频解码 | 宿主用显卡解码，客户机通过编解码设备调用；没有它时短视频类应用靠软解 | 首发之后 |
-| 定位与传感器 | 定位取 Windows 位置服务或手动设置；传感器提供静止状态的默认值 | 首发之后 |
+| 网络 | 宿主侧用 slirp（无需管理员权限），支持同步宿主 HTTP 代理与 DNS；客机侧向应用上报未计费 Wi-Fi 能力（[ADR-0018](../adr/0018-device-tree-desktop-and-hal.md)） | 首发 |
+| 文件共享 | 经 vsock 控制/数据分离通道访问用户指定目录，提供 SAF 与 `StorageManager`/FUSE 挂载路径，不移植 virtio-fs（[ADR-0013](../adr/0013-file-sharing-vsock.md)） | 首发 |
+| 摄像头 | 宿主用 Media Foundation 采集，经现有内核产物支持的虚拟摄像头驱动送入客户机 | 首发之后第一项 |
+| 硬件视频解码 | 宿主用显卡解码，客户机经 `virtio-media` 调用；没有它时短视频类应用靠软解 | 首发之后 |
+| 定位与传感器 | 传感器由客机静态默认 HAL 提供静止值（[ADR-0018](../adr/0018-device-tree-desktop-and-hal.md)）；真实定位在 M6 接入 Windows 位置服务或手动设置 | 静态传感器在 M2，定位在 M6 |
 
 ## 6. Windows 桌面集成
 
 这是与 Google 方案、gameDroid 拉开差距的主要方向，也是首发版本的重点，参考 WSA 的体验：
 
-- 每个安卓应用一个独立的 Windows 窗口，可独立缩放、贴靠、最小化（方案见 5.2 节）。
-- Windows 输入法直接可用（见 5.3 节）。
-- 窗口缩放和显示器 DPI 变化时，客户机收到对应的尺寸与密度变更。
+- 每个安卓应用一个独立的 Windows 窗口，可独立缩放、贴靠、最小化（见 5.2 节）。
+- 直接使用宿主 Windows 输入法打字上屏（见 5.3 节）。
+- 窗口缩放和显示器 DPI 变化时，由宿主与桌面集成代理动态下发尺寸与密度变更，不靠重写 `initrd` 重启。
 - 已安装的安卓应用出现在开始菜单，可以固定到任务栏。
 - 安卓通知转为 Windows 通知。
 - 双向剪贴板、文件拖放、Windows 共享与安卓分享互通。
@@ -252,12 +256,12 @@ virtio-gpu 加 gfxstream。Vulkan 调用直接转发，GLES 由客户机内的 A
 
 客户机里运行的是来源不明的 APK，一律视为不可信。宿主要防的是恶意应用借虚拟设备打到 Windows。
 
-- **VMM 进程沙箱：** VMM 和 gfxstream 宿主渲染器以低权限运行，用受限令牌和作业对象限制文件、注册表和进程创建。crosvm 在 Windows 上的沙箱支持程度待确认。
-- **最大的攻击面是 gfxstream：** 宿主渲染器解析客户机发来的图形命令。渲染器能否放进单独的进程，在 M1 一并评估。
-- **文件共享只开放用户指定的目录**，默认不共享任何宿主路径。
+- **VMM 进程沙箱：** 按性能优先采用进程隔离加受限令牌与作业对象，不追加每帧 IPC 或 AppContainer；M4 发版前移除 Chromium 预编译沙箱库对调试版 UCRT（`ucrtbased.dll`）的依赖，改用正式版运行时或直接调用 Win32 受限令牌与作业对象接口（[ADR-0017](../adr/0017-vmm-sandbox-performance.md)）。
+- **最大的攻击面是 gfxstream：** 宿主渲染器解析客户机发来的图形命令。渲染器运行在独立子进程中，在低完整性受限令牌（RID `0x1000`）与作业对象下执行渲染（M1 已验证）。
+- **文件共享只开放用户指定的目录**，默认不共享任何宿主路径，宿主代理做规范化路径边界校验。
 - **adb 默认关闭**，开启后只监听本机回环地址。
 - **剪贴板同步可关闭**，并且只在安卓应用窗口处于前台时把宿主剪贴板传入客户机。
-- **签名伪造补丁只对 microG 的包名和签名生效**，其他应用无法使用。
+- **签名伪造补丁只对 microG 的包名和签名生效**，且默认镜像不启用（[ADR-0016](../adr/0016-microg-optional.md)）。
 - **兼容包（libndk_translation）由用户自行提供**，项目不分发，下载器只校验哈希。
 
 ## 8. Play Integrity：为什么不做
@@ -281,21 +285,19 @@ virtio-gpu 加 gfxstream。Vulkan 调用直接转发，GLES 由客户机内的 A
 
 ## 9. 里程碑
 
-首个公开版本以普通应用为先，在 M4 完成时发布。虚拟化优化（M5）在 VMM 层进行，与 M3、M4 互不阻塞，有人力就并行。
+首个公开版本以普通应用为先，在 M4 完成时发布。影响首发空闲功耗与中断稳定的两项 WHP 改造前移至 M3/M4（[ADR-0020](../adr/0020-whp-enlightenment-schedule.md)），其余深度虚拟化优化留在 M5。
 
 | 编号 | 目标 | 完成标准 | 主要风险 |
 |---|---|---|---|
 | M0 | 启动基线与对照 | crosvm 和 gameDroid 的 VMM 各自在 WHP 上启动预编译的 Cuttlefish x86_64_only 镜像，多核时钟稳定；记录启动时间、Geekbench、VM exit 次数、空闲 CPU 占用 | crosvm Windows 构建；时钟 |
-| M1 | 真实 GPU 与底座决策 | gfxstream 在参考机（Intel 核显）上跑通 Vulkan 和 GLES，其他显卡的社区结果记入 GPU 兼容性矩阵；与 AVD、Google Play Games PC 对比跑分；按 2.3 节的四项标准选定底座；评估多窗口方案和渲染器隔离 | 两个 VMM 的 gfxstream 都不可用时，转评估 OpenVMM 或 AEMU |
-| M2 | 自建镜像流水线 | 自动构建 AOSP 17：自编内核（含 Hyper-V 支持、无滴答、气球）、Digitalis、microG 补丁、系统裁剪、桌面窗口模式 | 构建资源 |
-| M3 | 应用日常可用 | 单窗口下：Windows 输入法、音频与麦克风、网络、剪贴板、文件共享、APK 安装、应用模式的动态内存；多窗口方案定案 | 输入法桥；空闲页回报在 WHP 上是否有效 |
-| M4 | 桌面集成，首发 | 每应用窗口、开始菜单、通知、文件拖放、DPI 适配；VMM 沙箱；安装器（含启用 WHP 的引导）；达到 0.1 节的空闲 CPU 和内存目标 | 多窗口方案的实现量 |
-| M5 | 虚拟化开销优化 | 依次落地合成定时器和参考 TSC、APIC 模拟、doorbell、HLT 处理，每项单独量化收益；达到 0.1 节的 CPU 目标；评估快照恢复 | 各项 WHP 特性在所选 VMM 中的移植难度 |
-| M6 | 摄像头与视频解码 | 扫码、视频通话可用；短视频应用使用硬件解码；定位可用 | Windows 后端没有现成的摄像头和编解码设备 |
-| M7 | 游戏 | 游戏模式（固定内存、预映射）；零拷贝上屏并实测帧时延；高刷新率；移植 gameDroid 的输入映射；达到 0.1 节的 GPU 目标 | 跨 API 共享 GPU 资源 |
+| M1 | 真实 GPU 与底座决策 | gfxstream 在参考机（Intel 核显）上跑通 Vulkan 和 GLES，其他显卡按 [GPU 兼容性矩阵](../gpu-compatibility.md)记录；与 AVD、原生 Windows 对比跑分；按四项标准选定底座；评估多窗口方案和渲染器隔离 | 两个 VMM 的 gfxstream 都不可用时，转评估 OpenVMM 或 AEMU |
+| M2 | 自建镜像流水线 | 自动构建 AOSP 17：自编内核（Hyper-V 支持、无滴答、气球、无 `-dirty` 后缀）、桌面产品配置与静态默认 HAL、移除手机专属服务与 `buried_eth0`、集成 Digitalis；microG 留作可选（[ADR-0010](../adr/0010-kernel-builtin-scope.md)、[ADR-0016](../adr/0016-microg-optional.md)、[ADR-0018](../adr/0018-device-tree-desktop-and-hal.md)） | 构建资源；桌面产品配置裁剪边界 |
+| M3 | 应用日常可用与底层收敛 | Rust 启动器接管 VM 编排（去外部 PS7/Python 运行依赖）；前移落地 WHP 合成时钟/定时器与 doorbell（[ADR-0020](../adr/0020-whp-enlightenment-schedule.md)）；宿主输入法上屏提交桥（[ADR-0014](../adr/0014-ime-guest-side.md)）、音频与麦克风、网络（含 Wi-Fi 能力上报与代理同步）、剪贴板、vsock 双通道文件共享（[ADR-0013](../adr/0013-file-sharing-vsock.md)）、APK 安装、应用模式双层动态内存；验证多 scanout 并发窗口原型与 `Display 0` 弹窗兜底（[ADR-0015](../adr/0015-multi-window-scanout.md)） | 多 scanout 并发提交内存；WHP 合成时钟对接 |
+| M4 | 桌面集成，首发 | 每应用窗口正式化、开始菜单、通知、文件拖放、动态 DPI 适配；VMM 沙箱（去除调试版 UCRT 依赖，[ADR-0017](../adr/0017-vmm-sandbox-performance.md)）；安装器（含启用 WHP 的引导）；达到 0.1 节的空闲 CPU 和内存目标 | 多窗口边界情况与长稳运行 |
+| M5 | 深度虚拟化优化与快照 | 细化 APIC 与空闲 HLT 退出、大页与预映射收益测量，每项单独量化收益；达到 0.1 节的 CPU 目标；评估快照保存与 3 秒内恢复 | 快照在 Windows WHP + gfxstream 下的恢复一致性 |
+| M6 | 摄像头与视频解码 | 扫码、视频通话可用；短视频应用使用硬件解码；定位可用；内核固定 android16-6.12，使用产物已有驱动（[ADR-0012](../adr/0012-kernel-pin-android16-6-12.md)） | Windows 后端的摄像头与 `virtio-media` 宿主实现 |
+| M7 | 游戏 | 游戏模式（固定内存、全量预映射）；评估 DXGI 翻转模型 + DirectComposition 零拷贝上屏并实测帧时延；高刷新率；移植 gameDroid 的输入映射；达到 0.1 节的 GPU 目标 | Vulkan 与 D3D 跨 API 共享表面 |
 | M8 | 兼容性平台 | 自动化兼容测试和公开结果页（从 M2 起可并行建设） | 测试机资源 |
-
-M0 和 M1 决定整条路线能否成立，建议先只做这两项，同时并行准备 M2 的构建机。
 
 ## 10. 与现有方案的对比
 
@@ -303,20 +305,20 @@ M0 和 M1 决定整条路线能否成立，建议先只做这两项，同时并�
 |---|---|---|---|
 | 范围 | 仅审核过的游戏 | 游戏 | 普通应用 + 游戏，应用先行 |
 | 平台 | Windows | Linux + Windows | 只做 Windows，集成更深 |
-| 镜像 | 闭源定制 | Google 预编译镜像 | 自建，深度定制内核和系统 |
+| 镜像 | 闭源定制 | Google 预编译镜像 | 自建，桌面产品配置加定制内核 |
 | ARM 翻译 | 内置，闭源 | 仅用户自选的闭源库 | 默认开源 Digitalis，闭源库可选 |
-| 虚拟化优化 | 未公开 | 自研 VMM | 已定案 crosvm，再做 WHP 低开销优化 |
-| 内存 | 固定 | 固定 | 应用模式动态归还，游戏模式固定 |
-| 桌面集成 | 无 | 无 | 每应用窗口、输入法、通知、剪贴板等 |
+| 虚拟化优化 | 未公开 | 自研 VMM | 已定案 crosvm，加入 WHP 合成时钟与 doorbell |
+| 内存 | 固定 | 固定 | 应用模式分层动态归还，游戏模式固定 |
+| 桌面集成 | 无 | 无 | 每应用窗口、宿主输入法提交、通知、剪贴板、文件共享 |
 | Play Integrity | 有虚拟完整性 | 无 | 无 |
 
 ## 11. 主要风险
 
-- **VMM 在 Windows 上的成熟度：** M0、M1 用两个候选对照验证；VMM 作为独立进程，必要时可整体替换。
-- **WHP 优化的实际收益：** 每项优化都对照 0.1 节的目标单独测量，没有收益的不保留。
-- **多窗口与输入法的实现量：** 这两项是首发的关键路径，方案在 M3 前定案，避免返工显示管线。
-- **动态内存在 WHP 上是否有效：** M3 验证；无效时应用模式退回较小的固定内存配额。
-- **显卡驱动差异：** 参考机只有 Intel 核显，NVIDIA、AMD 的驱动差异靠社区报告发现；判定口径不因厂商放宽，未验证的型号在兼容性声明里如实标注。
+- **VMM 在 Windows 上的成熟度：** M0、M1 已完成对照验证并定案 crosvm；散装实验补丁需收敛到独立分支提交栈，避免升级冲突。
+- **WHP 优化的实际收益：** 合成时钟与 doorbell 前移至首发前落地，每项优化都对照基线单独测量，没有收益的不保留。
+- **多 scanout 的内存与窗口边界：** 并发表面会抬高宿主提交内存（Commit Charge），且系统弹窗可能落回主屏；M3 原型提前压测并补齐 `Display 0` 兜底。
+- **动态内存在 WHP 上的双层语义：** `DiscardVirtualMemory` 只降工作集不降提交内存，需结合空闲期气球充气与 `doctor` 提交内存预检；无效时应用模式退回较小的固定内存配额。
+- **显卡驱动差异：** 参考机只有 Intel 核显，NVIDIA、AMD 的驱动差异靠社区按单 VMM（crosvm）流程提交发现；未验证型号在兼容性声明里如实标注。
 - **Digitalis 成熟度：** 提供 libndk 作为可选兜底，同时向上游贡献修复。
 - **反作弊、加固与模拟器检测：** 如实标注，不做规避。
 - **范围与人力：** 首发只承诺 M0 到 M4；M5 之后的顺序按贡献者的兴趣和反馈调整。

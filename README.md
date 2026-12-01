@@ -1,6 +1,6 @@
 # OpenWSA
 
-OpenWSA 让安卓应用在 Windows 11 上以接近原生的性能运行：每个应用一个独立的 Windows 窗口，接入开始菜单、系统通知、Windows 输入法与宿主文件系统；虚拟机只挂半虚拟化设备，图形调用经 gfxstream 交给宿主显卡执行。
+OpenWSA 让安卓应用在 Windows 11 上以接近原生的性能运行：每个应用一个独立的 Windows 窗口，接入开始菜单、系统通知、Windows 输入法上屏与宿主共享目录；虚拟机只挂半虚拟化设备，图形调用经 gfxstream 交给宿主显卡执行。
 
 项目定位为 Windows Subsystem for Android（WSA）停止服务后的开源继任者。系统镜像自建，虚拟化底座选用可裁剪的 VMM，性能目标为同一台机器上原生 Windows 成绩的 90%（CPU 跑分）与 80%（GPU 跑分）。项目不做商业发行版。OpenWSA 为工作名，正式名称在首个公开版本前确定。
 
@@ -10,36 +10,43 @@ M0 与 M1 已完成。M1 在 Intel Arc B390 上验证了 gfxstream 的 Vulkan �
 
 | 事项 | 决定 |
 |---|---|
-| 宿主平台 | Windows 11 x86_64 |
+| 宿主平台 | Windows 11 x86_64（[ADR-0001](docs/adr/0001-windows-11-x86_64.md)） |
 | 应用范围 | 普通应用与游戏，首个公开版本以普通应用为先 |
-| 系统镜像 | 自建 AOSP 17，设备树派生自 Cuttlefish 的 `aosp_cf_x86_64_only_phone` |
+| 系统镜像 | 自建 AOSP 17，x86_64_only；设备树从 Cuttlefish 切向桌面产品配置，内置静态默认 HAL 并移除手机专属服务（[ADR-0003](docs/adr/0003-aosp-image-x86_64-only.md)、[ADR-0018](docs/adr/0018-device-tree-desktop-and-hal.md)） |
 | 32 位应用 | 不支持，镜像为 x86_64_only |
-| ARM 翻译 | 默认 Digitalis；libndk_translation 由用户自行提取，作为可选兼容包 |
+| ARM 翻译 | 默认 Digitalis；libndk_translation 由用户自行提取，作为可选兼容包（[ADR-0004](docs/adr/0004-arm-translation-digitalis.md)） |
 | VMM 底座 | 已定案 crosvm（[ADR-0002](docs/adr/0002-vmm-base-selection.md)） |
-| 内存 | 应用模式动态归还，游戏模式固定配额并全量预映射 |
-| Play Integrity | 不尝试通过，不绕过 |
-| 模拟器检测 | 只提供机型外观配置，不隐藏虚拟机特征 |
-| 显卡适配 | 以参考机（Intel Arc B390）为基线，NVIDIA、AMD 等由社区按同一脚本提交，见 [GPU 兼容性矩阵](docs/gpu-compatibility.md) |
-| 许可证 | 启动器 GPL-3.0-or-later，镜像补丁 Apache-2.0，crosvm 分支 BSD-3-Clause |
+| WHP 低开销路径 | 合成时钟/定时器与通知端口（doorbell）前移至首发前落地，消除 `no_timer_check` 绕法（[ADR-0020](docs/adr/0020-whp-enlightenment-schedule.md)） |
+| 内存 | 应用模式分层回收（运行期空闲页丢弃降工作集，后台空闲期气球充气还提交内存）；游戏模式固定配额并全量预映射（[ADR-0005](docs/adr/0005-memory-modes.md)） |
+| 内核 | 只内置启动必需的 virtio 驱动，不裁剪内核子系统；固定 android16-6.12；客机侧不做调频、空闲只走 HLT（[ADR-0010](docs/adr/0010-kernel-builtin-scope.md)、[ADR-0011](docs/adr/0011-guest-cpufreq-idle.md)、[ADR-0012](docs/adr/0012-kernel-pin-android16-6-12.md)） |
+| 多窗口 | 每窗口独立 scanout，画面不做编码回传；限制并发窗口数并兜底主屏系统弹窗（[ADR-0015](docs/adr/0015-multi-window-scanout.md)） |
+| 输入法 | 宿主上屏提交桥（`WM_IME_COMPOSITION` / `WM_IME_CHAR` 经 vsock 提交）加按键直通，不做完整双向 TSF 桥（[ADR-0014](docs/adr/0014-ime-guest-side.md)） |
+| 文件共享 | 经 vsock 控制/数据双通道传输，结合 SAF 与用户态挂载路径，不移植 virtio-fs（[ADR-0013](docs/adr/0013-file-sharing-vsock.md)） |
+| VMM 沙箱 | 进程隔离加受限令牌，性能优先，首发前移除调试版 UCRT 依赖（[ADR-0017](docs/adr/0017-vmm-sandbox-performance.md)） |
+| microG | 可选组件，默认镜像不含（[ADR-0016](docs/adr/0016-microg-optional.md)） |
+| Play Integrity | 不尝试通过，不绕过（[ADR-0006](docs/adr/0006-play-integrity.md)） |
+| 模拟器检测 | 只提供机型外观配置，不隐藏虚拟机特征（[ADR-0007](docs/adr/0007-emulator-detection.md)） |
+| 显卡适配 | 以参考机（Intel Arc B390）为基线，其他显卡由社区只测 crosvm 通路提交，见 [GPU 兼容性矩阵](docs/gpu-compatibility.md)（[ADR-0009](docs/adr/0009-gpu-coverage-baseline.md)、[ADR-0019](docs/adr/0019-gpu-matrix-crosvm-only.md)） |
+| 许可证 | 启动器 GPL-3.0-or-later，镜像补丁 Apache-2.0，crosvm 分支 BSD-3-Clause（[ADR-0008](docs/adr/0008-license-layering.md)） |
 
 ## 架构
 
 ```text
 ┌──────────────────────────── Windows 宿主 ────────────────────────────┐
-│  启动器 / 每应用窗口 / 输入法桥 / 输入映射 / 安装器 / 兼容包下载器       │
-│  VMM：crosvm（WHP 后端），沙箱内运行，按技术路线第 2 节加入低开销优化    │
-│    ├─ virtio-gpu + gfxstream 宿主渲染器 → Vulkan（厂商驱动）→ 零拷贝上屏  │
+│  启动器（Rust 原生编排）/ 每应用窗口 / 上屏提交桥 / 输入映射 / 安装器  │
+│  VMM：crosvm（WHP 后端），独立受限 GPU 子进程（正式版 UCRT）          │
+│    ├─ virtio-gpu + gfxstream 宿主渲染器 → Vulkan（厂商驱动）→ 直接上屏  │
 │    ├─ virtio-input / virtio-blk / virtio-net / virtio-snd / vsock     │
-│    ├─ virtio-balloon（应用模式）· 摄像头 · 视频解码                     │
-│    └─ 队列通知走 WHP doorbell，计时器、APIC 交给 Hypervisor 处理        │
+│    ├─ virtio-balloon（工作集丢弃 + 空闲期充气）· 摄像头 · 视频解码     │
+│    └─ Hyper-V 合成时钟/定时器、APIC 与 WHP doorbell 由 Hypervisor 处理 │
 │  Windows Hypervisor Platform（与 WSL2、Hyper-V、VBS 共存）             │
 └──────────────────────────────────────────────────────────────────────┘
                      │ 只有 virtio 设备，挂在 PCI 上
 ┌──────────────────────────── 安卓客户机 ──────────────────────────────┐
-│  自建 AOSP 17，x86_64_only，设备树派生自 Cuttlefish                     │
-│  自编内核：开启 Hyper-V 客户机支持（参考 TSC、合成定时器等）              │
+│  自建 AOSP 17，x86_64_only，桌面产品配置 + 客机内静态默认 HAL          │
+│  自编内核（android16-6.12）：Hyper-V 客户机支持、无滴答、只走 HLT      │
 │  gfxstream 客户端驱动（Vulkan）+ ANGLE（GLES on Vulkan）                │
-│  Digitalis（NativeBridge）· microG（可选）· 桌面集成代理（系统应用）     │
+│  Digitalis（NativeBridge）· microG（可选）· 桌面集成代理（vsock 双通道）│
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -49,12 +56,12 @@ M0 与 M1 已完成。M1 在 Intel Arc B390 上验证了 gfxstream 的 Vulkan �
 
 | 事项 | 状态 |
 |---|---|
-| 技术路线（第三版） | 已定稿，见 [docs/design/technical-route-v3.md](docs/design/technical-route-v3.md) |
-| 架构决策记录 | 9 项，见 [docs/adr/README.md](docs/adr/README.md) |
-| 启动器脚手架与 `openwsa doctor` | 已完成，2026-11-25 |
+| 技术路线（第三版） | 已定稿并随实施修订，见 [docs/design/technical-route-v3.md](docs/design/technical-route-v3.md) |
+| 架构决策记录 | 20 项，见 [docs/adr/README.md](docs/adr/README.md) |
+| 启动器脚手架与 `openwsa doctor` | 已完成基线，2026-11-25；M3 补齐提交内存、硬件 Vulkan 与启动编排 |
 | M0：crosvm 与 gameDroid VMM 的 WHP 基线 | 已完成。两个 VMM 在 WHP 上启动同一镜像，多核时钟达标，启动时间和空闲 CPU 已记录，crosvm 已采集 VM exit。最终交替 Geekbench 5 复测中，crosvm 的单核 / 多核中位数为 942 / 1777，gameDroid 为 893 / 1844。见 [M0 基线记录](docs/status/2026-11-25-m0-baseline.md) |
 | M1：gfxstream 与 VMM 底座定案 | 已完成，2026-11-29 收口。Intel 上两种 VMM 通过 Vulkan 与 GLES，已有 AVD 和原生 Windows 的 GLES 对照。crosvm 已验证 scanout 热插拔、受限 GPU 子进程和 WHP 回报页复用；四项标准已满足，[ADR-0002](docs/adr/0002-vmm-base-selection.md) 已定案 crosvm。参考机的 Google Play Games PC 对照标记为无法启动，不再尝试。参考机之外的显卡由 [GPU 兼容性矩阵](docs/gpu-compatibility.md)跟踪。见 [M1 VMM 评估](docs/status/2026-11-26-m1-vmm.md) |
-| M2 自建镜像流水线 | 进行中。自编 `stock` 与 `openwsa` 内核已在 Windows crosvm/WHP 验证启动、Vulkan 与 GLES，`openwsa` 另通过气球、空闲页回报和空闲停滴答测试。AOSP 17 Cuttlefish 基线镜像已从源码构建并在 WHP 验收；OpenWSA 设备树与自编内核接入已提交，完整构建等构建机恢复。见 [系统镜像构建](image/README.md) |
+| M2 自建镜像流水线 | 进行中。自编 `stock` 与 `openwsa` 内核已在 Windows crosvm/WHP 验证启动、Vulkan 与 GLES，`openwsa` 另通过气球、空闲页回报和空闲停滴答测试。AOSP 17 Cuttlefish 基线镜像已从源码构建并在 WHP 验收；OpenWSA 设备树与自编内核接入已提交，下一步切向桌面产品配置并替换为客机内静态传感器 HAL，等构建机恢复后做完整构建验收。见 [系统镜像构建](image/README.md) |
 
 参考机器（Intel Arc 核显、WHP 已启用）的探测结果记录在 [docs/status/2026-11-25-environment.md](docs/status/2026-11-25-environment.md)。这台机器也是显卡适配的验收基线，其他显卡的结果记录在 [GPU 兼容性矩阵](docs/gpu-compatibility.md)。
 
@@ -104,7 +111,7 @@ Vulkan       加载器可用，2 个物理设备
 | 路径 | 内容 | 许可证 |
 |---|---|---|
 | `crates/launcher` | 启动器与环境探测（`openwsa` 命令） | GPL-3.0-or-later |
-| `tools/m0` | M0 的取镜像、构建 crosvm 与采集脚本 | GPL-3.0-or-later |
+| `tools/m0`、`tools/m1`、`tools/m2` | M0–M2 的取镜像、构建 crosvm、GPU 与自由窗口验证脚本 | GPL-3.0-or-later |
 | `docs/design` | 技术路线与设计记录 | GPL-3.0-or-later |
 | `docs/adr` | 架构决策记录 | GPL-3.0-or-later |
 | `image` | AOSP 设备树、内核配置与镜像构建 | Apache-2.0 |
@@ -114,9 +121,11 @@ Vulkan       加载器可用，2 个物理设备
 ## 文档
 
 - [技术路线（第三版）](docs/design/technical-route-v3.md)
-- [路线图与 M0 任务清单](docs/roadmap.md)
+- [路线图与任务清单](docs/roadmap.md)
 - [M0 基线记录](docs/status/2026-11-25-m0-baseline.md)
 - [M0 交接记录](docs/status/2026-11-25-m0-handoff.md)：现状、这轮的改动与未完成项
+- [M1 VMM 评估](docs/status/2026-11-26-m1-vmm.md)
+- [M2 启动与镜像构建验收](docs/status/2026-11-28-m2-cuttlefish-whp.md)
 - [架构决策记录](docs/adr/README.md)
 - [构建指南](docs/building.md)
 - [环境探测记录](docs/status/2026-11-25-environment.md)
@@ -139,11 +148,4 @@ Vulkan       加载器可用，2 个物理设备
 
 ## 参与
 
-项目处于早期阶段，最有价值的贡献是 M0、M1 的实验数据：crosvm 在 Windows 上的构建与启动记录、WHP 各项优化的收益，以及你手上那张显卡的 gfxstream 结果。项目只有一台 Intel 核显机器，NVIDIA、AMD 的适配靠社区补：用 `tools/m1` 的同一套探针跑完，把结果填进 [GPU 兼容性矩阵](docs/gpu-compatibility.md) 即可，不要求改代码。提交前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
-
-
-
-
-
-
-
+项目处于早期阶段，最有价值的贡献是实测数据与底层改进：crosvm 在 WHP 上的合成时钟与通知端口优化，以及你手上那张显卡的 gfxstream 验证结果。项目只有一台 Intel 核显参考机，NVIDIA、AMD 与 Intel 独显的适配靠社区补充：按 `tools/m1` 说明用 crosvm 跑通探针，把结果填进 [GPU 兼容性矩阵](docs/gpu-compatibility.md) 即可，不要求改代码，也不再要求跑对照 VMM（[ADR-0019](docs/adr/0019-gpu-matrix-crosvm-only.md)）。提交前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。

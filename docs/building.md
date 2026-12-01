@@ -8,7 +8,7 @@
 - Rust 1.100 或更高，默认 `x86_64-pc-windows-msvc` 工具链；版本与组件（`rustfmt`、`clippy`）由仓库根目录的 `rust-toolchain.toml` 固定，rustup 首次运行时会自动安装
 - 已安装 Visual Studio 生成工具（C++ 桌面开发工作负载）
 
-启动器只使用 Win32 文档化接口，没有第三方依赖，离线环境也能构建。
+当前 M0 脚手架只使用手写的 Win32 文档化接口声明，零第三方依赖。进入 M3 实现窗口、命名管道异步 I/O、受限令牌与系统集成时，计划引入官方零运行时开销的 `windows-sys` 绑定，并通过 `cargo vendor` 保持离线环境可构建。
 
 ### 命令
 
@@ -22,32 +22,35 @@ cargo run -p openwsa-launcher -- doctor
 
 `doctor` 只读取系统状态，不创建虚拟机、不改注册表。默认退出码为 0，`--strict` 在任一检查失败时返回 1。持续集成使用默认模式做冒烟运行：托管 runner 通常没有启用 WHP，严格模式会让它失败。
 
+M3 将在现有检查之上补齐三项探测：系统剩余可提交内存（`available_page_file`，提前拦截大内存实例触发的 `Win32 1455`）、区分真实硬件 Vulkan 物理设备与软件 ICD、如实报告非 Hyper-V 的第三方监控程序 CPUID 签名。
+
 ### 持续集成
 
-`.github/workflows/ci.yml` 在 `windows-latest` 上执行格式化检查、Clippy、测试、构建与 `doctor` 冒烟运行。CI 按 `rust-toolchain.toml` 的同一版本安装工具链，不依赖 runner 预装的 stable。
+`.github/workflows/ci.yml` 在 `windows-latest` 上执行格式化检查、Clippy、测试、构建与 `doctor` 冒烟运行，按 `rust-toolchain.toml` 安装固定版本工具链。
+
+后续在 CI 中补充一个轻量 Linux 任务，对 `image/*.sh` 运行 `shellcheck`、对 `image/*.py` 运行单元测试，并对固定上游提交的 crosvm 执行 `git apply --check vmm/crosvm/*.patch`，防止脚本与补丁随提交腐化。
 
 ## 系统镜像（M2）
 
-客机内核与系统镜像分开构建。内核用 `image/kernel.sh` 按官方内核的源码清单以 Kleaf 编译，构建机按 Linux x86_64、16 个以上逻辑 CPU、32 GB 内存与 150 GB 可用磁盘估算。系统镜像用 `image/aosp17.sh` 从固定版本的 AOSP 17 源码构建 Cuttlefish x86_64 基线，构建机按 64 GB 内存与 400 GB 可用磁盘准备。构建命令、产物和 Windows 启动验收见 [系统镜像构建](../image/README.md)。
+客机内核与系统镜像分开构建。内核用 `image/kernel.sh` 按官方内核的源码清单以 Kleaf 编译，构建机按 Linux x86_64、16 个以上逻辑 CPU、32 GB 内存与 150 GB 可用磁盘估算；日常直接跑 `preflight` + `build ... openwsa`，无需每次先编 `stock`。系统镜像用 `image/aosp17.sh` 从固定版本的 AOSP 17 源码构建基线及 `openwsa_x86_64` 产品，构建机按 64 GB 内存与 400 GB 可用磁盘准备；同步前脚本会强制校验最低可用磁盘，构建前先用 `preflight` 校验 `lunch` 变量、内核命令行与第一阶段模块列表，增量重编镜像时可设置 `OPENWSA_SKIP_HOST_PACKAGE=1` 复用已有 host 包。构建命令、产物和 Windows 启动验收见 [系统镜像构建](../image/README.md)。
 
 M0 与 M1 使用 Google 预编译的 Cuttlefish 镜像，不需要先搭建构建机。
 
-## VMM（M0 起）
+## VMM（crosvm Windows 分支）
 
-crosvm 分支以独立仓库维护，许可证 BSD-3-Clause，与上游保持一致以便回馈。构建
-用固定提交与两个本地补丁：
+[ADR-0002](adr/0002-vmm-base-selection.md) 已选定 crosvm 为唯一 VMM 底座。crosvm 源码位于仓库外（许可证 BSD-3-Clause，与上游一致以便回馈），自带 `rust-toolchain.toml`（Rust 1.88），与本仓库启动器的 Rust 1.100 并存，rustup 会按目录自动切换：
 
 ```powershell
 .\tools\m0\build-crosvm.ps1
 ```
 
-脚本把源码放在仓库外的 `.m0/crosvm`，下载并校验 protoc，应用
-[`vmm/crosvm/`](../vmm/crosvm/README.md) 下的补丁，然后构建
-`all-msvc64,whpx,stats,composite-disk`。Windows 启动脚本与已知问题同样见该
-目录；M0 的结果见
-[`docs/status/2026-11-25-m0-baseline.md`](status/2026-11-25-m0-baseline.md)。
+脚本把源码克隆到仓库外的 `.m0/crosvm`，下载并校验 `protoc 21.12`，按序应用 [`vmm/crosvm/`](../vmm/crosvm/README.md) 下的本地补丁，然后构建 `all-msvc64,whpx,stats,composite-disk`（传入 `-GfxstreamLibDir` 时启用 `gfxstream,gfxstream_display`）。
 
-如果 M1 改用 gameDroid 的 VMM，VMM 部分的许可证随它的上游。
+注意：
+
+- 当前 `vmm/crosvm/` 存放了 M0–M1 积累的 18 个补丁文件，M3 将收敛为独立 fork 仓库上的主题提交栈，避免多个显示补丁叠加修改同一文件引发冲突。
+- 实验阶段的 `-Sandbox` 构建（补丁 `0019`）因链接 Chromium 预编译 `libsandbox.lib` 而依赖机器上的 MSVC 调试版 UCRT（`ucrtbased.dll`），仅限装有 Windows SDK 的开发机使用；M4 发版前将移除该调试运行时依赖（[ADR-0017](adr/0017-vmm-sandbox-performance.md)）。
+- 当前实验启动脚本 `vmm/crosvm/run-direct.ps1` 需要 PowerShell 7 与 Python 3；M3 起由 `openwsa` 启动器直接接管进程编排，不再要求用户机器安装这两项外部运行时。
 
 ## 故障排查
 
@@ -55,7 +58,11 @@ crosvm 分支以独立仓库维护，许可证 BSD-3-Clause，与上游保持一
 
 在“启用或关闭 Windows 功能”中勾选“Windows 虚拟机监控程序平台”，重启。该操作需要管理员权限。`doctor` 会区分四种情况：缺少 `WinHvPlatform.dll`、缺少 `WHvGetCapability` 导出、接口调用失败、接口正常但虚拟机监控程序未运行。
 
-### Vulkan 未枚举到设备
+### 启动大容量客机报 Win32 1455 / 1450
+
+Windows 错误 `1455`（`ERROR_COMMITMENT_LIMIT`）或 `1450` 表示宿主剩余可提交内存（物理内存加页面文件上限减去已提交量）不足以分配客机共享内存与图形映射，即使任务管理器显示仍有空闲物理内存也会发生。增大系统页面文件、关闭高提交内存的后台进程，或暂时调小 `-MemoryMiB` 即可解决。
+
+### Vulkan 未枚举到硬件设备
 
 安装或更新显卡驱动，运行 `vulkaninfo --summary` 对照。`doctor` 直接调用 Vulkan 加载器枚举物理设备，不依赖 `HKLM\SOFTWARE\Khronos\Vulkan\Drivers` 注册表项：新版加载器还会从设备的 PnP 注册信息发现 ICD。
 

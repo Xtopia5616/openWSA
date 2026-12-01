@@ -6,24 +6,24 @@
 
 ## 设计约束
 
-- VMM 与 gfxstream 宿主渲染器以低权限运行，用受限令牌与作业对象限制文件、注册表与进程创建。crosvm 在 Windows 上的沙箱支持程度已在 M1 确认，见 [M1 VMM 评估](docs/status/2026-11-26-m1-vmm.md)。
-- 宿主渲染器解析客户机发来的图形命令，是最大的攻击面；M1 已验证渲染器可以放进单独的进程，在低完整性的受限令牌下完成 Intel Vulkan 与 GLES 渲染，正式实现随 M4 的 VMM 沙箱落地。
-- 文件共享只开放用户指定的目录，默认不共享任何宿主路径。
+- VMM 与 gfxstream 宿主渲染器以低权限运行，用受限令牌与作业对象限制文件、注册表与进程创建。隔离按性能优先定义：进程级隔离加受限令牌，不追加 AppContainer 或逐帧 IPC 检查（[ADR-0017](docs/adr/0017-vmm-sandbox-performance.md)）。
+- 宿主渲染器解析客户机发来的图形命令，是最大的攻击面；M1 已验证渲染器可以放进单独的进程，在低完整性受限令牌（RID `0x1000`）与作业对象下完成 Intel Vulkan 与 GLES 渲染。M4 正式交付前将移除实验阶段预编译 `libsandbox.lib` 对调试版运行时（`ucrtbased.dll`）的依赖，改用正式版运行时或原生 Win32 受限令牌与作业对象接口（[ADR-0017](docs/adr/0017-vmm-sandbox-performance.md)）。
+- 文件共享只开放用户指定的目录，默认不共享任何宿主路径；共享经 vsock 控制与数据双通道由客机服务访问，宿主代理对所有请求做规范化路径边界校验，不移植 virtio-fs（[ADR-0013](docs/adr/0013-file-sharing-vsock.md)）。
 - adb 默认关闭；开启后只监听本机回环地址。
 - 剪贴板同步可关闭，并且只在安卓应用窗口处于前台时把宿主剪贴板传入客户机。
-- 签名伪造补丁只对 microG 的包名与签名生效。
+- 签名伪造补丁只对 microG 的包名与签名生效；默认构建不启用，microG 为可选组件（[ADR-0016](docs/adr/0016-microg-optional.md)）。
 - libndk_translation 由用户提供，项目不分发，下载器只校验哈希。
 
-当前仓库只有启动器脚手架与 `doctor`，上述约束随 M0 到 M4 逐步落地；VMM、图形渲染器与安装器尚未实现。
+当前仓库包含启动器环境探测（`doctor`）、crosvm 补丁集与镜像流水线，上述桌面与沙箱约束随 M3、M4 落地。
 
 ## 报告漏洞
 
-通过 GitHub Security Advisory 私下报告，不要在公开 issue 中披露细节。报告范围包括 VMM、gfxstream 宿主渲染器、安装器、桌面集成代理与兼容包下载器。
+通过 GitHub Security Advisory 私下报告，不要在公开 issue 中披露细节。报告范围包括 VMM 补丁与编排、gfxstream 宿主渲染器集成、安装器、桌面集成代理与兼容包下载器。
 
 报告请附：受影响的组件与版本、复现步骤、影响范围（读取宿主文件、提权、拒绝服务等）、相关日志。可以公开的修复会走正常的 PR 流程。
 
 ## 范围之外
 
-- Play Integrity 的判定结果，以及应用因模拟器检测而拒绝运行（见 ADR-0006、ADR-0007）。
+- Play Integrity 的判定结果，以及应用因模拟器检测而拒绝运行（见 [ADR-0006](docs/adr/0006-play-integrity.md)、[ADR-0007](docs/adr/0007-emulator-detection.md)）。
 - 需要用户自行提供的闭源组件（libndk_translation）自身的漏洞。
 - 宿主上已取得管理员权限的攻击者能够执行的操作。

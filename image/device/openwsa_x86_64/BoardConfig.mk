@@ -32,8 +32,13 @@ include device/google/cuttlefish/vsoc_x86_64_only/BoardConfig.mk
 
 # The OpenWSA kernel builds the early virtio drivers in, so their .ko files do
 # not exist. Cuttlefish appends them to the first stage list unconditionally;
-# keep only the modules this kernel actually ships.
-BOARD_VENDOR_RAMDISK_KERNEL_MODULES := $(wildcard $(BOARD_VENDOR_RAMDISK_KERNEL_MODULES))
+# keep only the modules this kernel actually ships, and never load
+# dummy-cpufreq.ko in the first stage (ADR-0011).
+BOARD_VENDOR_RAMDISK_KERNEL_MODULES := $(filter-out %/dummy-cpufreq.ko,$(wildcard $(BOARD_VENDOR_RAMDISK_KERNEL_MODULES)))
+
+# Disable guest cpufreq MSR writes and deep ACPI C-states; idle stays on HLT.
+# Must stay in sync with image/prepare-whp.py (ADR-0011).
+BOARD_KERNEL_CMDLINE += intel_pstate=disable cpuidle.off=1 cpufreq.default_governor=performance
 
 ifeq ($(wildcard $(OPENWSA_KERNEL_DIR)/kernel-6.12),)
 $(error Missing $(OPENWSA_KERNEL_DIR)/kernel-6.12. Run `bash image/aosp17.sh stage` first.)

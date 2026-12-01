@@ -31,6 +31,7 @@ OpenWSA 的 crosvm Windows 分支说明。源码在独立仓库，许可证 BSD-
 | `0007-windows-gpu-display-show-window.patch` | windowed 窗口以 `size2(1, 1)` 且不带 `WS_VISIBLE` 创建，负责调整尺寸与显示的 `WindowManager` 在开源树里是 `NoopWindowManager`（`show()` 没有调用者）。补丁在 WndProc 线程的 `Surface::new` 里按 `DisplayProperties` 算客户区，`get_adjusted_window_rect` 之后 `set_pos(..., SWP_NOACTIVATE \| SWP_NOZORDER \| SWP_SHOWWINDOW)`，scanout 0 的窗口因此可见 |
 | `0008-windows-gpu-display-dib-present.patch` | 补齐 Windows 2D 的 `framebuffer()` 和 `flip()`。GPU worker 写后缓冲并交换完成的帧，窗口线程用 `WM_PAINT` / `StretchDIBits` 呈现，缩放和触控共用等比区域。0008 还把 0007 的 `show_window_for_display` 改成可缩放窗口并加 `SWP_FRAMECHANGED`，所以单独应用 0007 时窗口仍是固定尺寸 |
 | `0009-windows-serial-input.patch` | Windows 的 8250 串口宿主到客机输入：`arch/src/serial/sys/windows.rs` 原来用一条 20 ms 轮询的同步 `ReadFile` 读重叠管道，实测整行会丢；它与设备侧的读者抢同一个管道实例，一行命令会被拆进两条队列。补丁删掉那条轮询读者，改由 `devices/src/serial/sys/windows.rs` 里的阻塞重叠读线程独占读取，按字节送进 UART。`--serial` 不再需要 `stdin=true`（该参数会关掉 `arch` 的读者，现在会关掉唯一读者） |
+| `0010-windows-gpu-display-fit-workarea.patch` | 启动时按主显示器工作区等比缩放居中窗口（后续由 `0013`、`0015` 扩展到多显示器与动态工作区） |
 | `0011-windows-firmware-block-devices.patch` | Windows vhost-user 块设备传递 `--block` 的 PCI 地址。BIOS 启动时，前端按块后端默认的 256 项声明队列容量，U-Boot 可探测三块磁盘 |
 | `0012-windows-virtio-console-disconnect.patch` | logcat 等 virtio-console 的宿主命名管道客户端断开时，由输入线程结束读取并交还管道，避免 `BrokenPipe` 引发 panic 并拖延 VM 退出 |
 | `0013-windows-gpu-display-per-monitor-dpi.patch` | 窗口线程使用 Per-Monitor V2 DPI 感知，按窗口所在显示器的 DPI 和工作区计算初始尺寸，处理 `WM_DPICHANGED` |
@@ -43,6 +44,14 @@ OpenWSA 的 crosvm Windows 分支说明。源码在独立仓库，许可证 BSD-
 | `0020-windows-portrait-display-size.patch` | 窗口模式显式请求竖屏时，按竖屏方向应用客机分辨率上限 |
 
 这些补丁用于 M0 与 M1 实验，每个问题都应作为独立修复回馈上游或替换成正式实现。
+
+### 待收敛项与已知工程限制
+
+1. **补丁集结构化收敛**：`0007`、`0008`、`0010`、`0013`–`0017`、`0020` 共 9 个补丁叠加修改同一组 `gpu_display_win` 文件。M3 将把散装 `.patch` 折叠为独立 fork 仓库上的主题提交栈，并在 CI 中加入补丁 `git apply --check` 守护。
+2. **`0019` 的调试版 UCRT 依赖**：Chromium 预编译 `libsandbox.lib` 在 Release 构建下仍引用调试版 `ucrtd`（运行时加载 `ucrtbased.dll`），普通用户机器不含该 DLL 且不可再分发。M4 首发前按 [ADR-0017](../../docs/adr/0017-vmm-sandbox-performance.md) 移除该依赖（以正式版 UCRT 重编，或直接在 Rust 中调用 Win32 受限令牌与作业对象接口）。
+3. **`0009` 串口管道句柄抖动与断线重连**：`read_pipe_input` 目前每次读取新建 auto-reset 事件，遇到 `ERROR_PIPE_LISTENING` 时每 20 ms 轮询，且客户端断开后未调用 `DisconnectNamedPipe` 重新监听。后续改为循环外复用事件、用重叠 `ConnectNamedPipe` 阻塞等待连接并支持客户端重连。
+4. **`0018` 的工作集与提交内存分工**：`DiscardVirtualMemory` 只丢弃物理驻留页（降低 Working Set），不会减少进程的 Windows Commit Charge；后台空闲保活期需配合 `virtio-balloon` 主动充气解映射以释放提交内存额度。
+5. **WHP 低开销路径与宿主编排**：按 [ADR-0020](../../docs/adr/0020-whp-enlightenment-schedule.md)，M3 在 WHP 后端补齐 `"Microsoft Hv"` CPUID 签名、参考 TSC 页、合成定时器与 `WHvCreateNotificationPort`（doorbell），消除客机网络的 `no_timer_check` 绕法；同时将 `run-direct.ps1`（当前要求 PowerShell 7 与 Python 3）及管道辅助脚本收归 `openwsa` 启动器原生编排，显示 DPI 改走动态下发而非启动前重写 `initrd.img`。
 
 ## 启动
 

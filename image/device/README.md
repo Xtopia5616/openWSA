@@ -2,7 +2,9 @@
 
 本目录是 OpenWSA 的 Android 设备树源码，按 `image/aosp17.sh stage` 复制到 AOSP 源码树的 `device/openwsa/openwsa_x86_64/`。仓库本身不是 AOSP 检出，设备树放在这里便于评审和版本管理。
 
-`openwsa_x86_64` 派生自 Cuttlefish 的 `aosp_cf_x86_64_only_phone`，保留它的用户态、GPU 通路和 64 位限定，替换产品标识，并把内核指向 `image/kernel.sh` 的产物。`stage` 同时把这些产物按 Cuttlefish 的预编译布局写进设备树的 `kernel/`：
+`openwsa_x86_64` 首版派生自 Cuttlefish 的 `aosp_cf_x86_64_only_phone`，保留它的用户态、GPU 通路和 64 位限定，替换产品标识，并把内核指向 `image/kernel.sh` 的产物。按 [ADR-0018](../../docs/adr/0018-device-tree-desktop-and-hal.md)，下一轮构建将设备树从手机形态切向桌面产品配置（`PRODUCT_CHARACTERISTICS := desktop`、`android.software.freeform_window_management`），把传感器替换为客机内静态默认 HAL、移除电话与蜂窝基带等无用用户态服务，并去掉 `buried_eth0` 重命名与未计费网络类型障碍，解除对 20 路 `virtio-console` 端口与外部 `sensors-host.py` 脚本的启动耦合。
+
+`stage` 把内核产物按 Cuttlefish 的预编译布局写进设备树的 `kernel/`：
 
 | 路径 | 内容 |
 |---|---|

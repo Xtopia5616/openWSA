@@ -44,6 +44,18 @@ print_host_resources() {
     df -h -- "$(existing_parent "$1")"
 }
 
+# Fail fast if the filesystem backing $1 has less than $2 GiB available, unless
+# OPENWSA_SKIP_DISK_CHECK=1 is explicitly set.
+require_min_free_gib() {
+    local dir=$1 min_gib=$2 avail_kib avail_gib
+    [[ ${OPENWSA_SKIP_DISK_CHECK:-0} != 1 ]] || return 0
+    avail_kib=$(df -Pk -- "$(existing_parent "$dir")" | awk 'NR == 2 { print $4 }')
+    avail_gib=$((avail_kib / 1048576))
+    if (( avail_gib < min_gib )); then
+        die "Only ${avail_gib} GiB free at $(existing_parent "$dir"); need at least ${min_gib} GiB (set OPENWSA_SKIP_DISK_CHECK=1 to override)."
+    fi
+}
+
 # OPENWSA_AOSP_MIRROR redirects https://android.googlesource.com/ to a mirror with the
 # same project layout, for example https://mirrors.tuna.tsinghua.edu.cn/git/AOSP/.
 # The rewrite lives in this process's Git environment, so the checkout keeps the

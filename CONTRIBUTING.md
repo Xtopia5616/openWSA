@@ -23,7 +23,7 @@ cargo run -p openwsa-launcher -- doctor
 
 ## 显卡适配报告
 
-手上有 NVIDIA、AMD 或其他显卡时，最有用的贡献是跑一遍 `tools/m1` 的探针，把结果填进 [GPU 兼容性矩阵](docs/gpu-compatibility.md)：改矩阵里的一行，附 `result.json`、两种 VMM 的日志和一张客机帧截图。这类 PR 不改代码，不必先开 issue；同一型号有多份报告时，以驱动版本与日期较新的为准。`.m1/` 下的原始产物不入库，只提交矩阵指向的少量证据。
+手上有 NVIDIA、AMD 或 Intel 独显时，最有用的贡献是按 `tools/m1` 说明在 crosvm 上跑一遍探针，把结果填进 [GPU 兼容性矩阵](docs/gpu-compatibility.md)（M1 定案后不再要求运行对照 VMM，见 [ADR-0019](docs/adr/0019-gpu-matrix-crosvm-only.md)）：改矩阵里的一行，附 `run.json`、驱动与渲染器校验信息、crosvm 控制台与渲染器日志以及一张客机帧截图。这类 PR 不改代码，不必先开 issue；同一型号有多份报告时，以驱动版本与日期较新的为准。`.m1/` 下的原始产物不入库，只提交矩阵指向的少量证据。
 
 ## 提交
 

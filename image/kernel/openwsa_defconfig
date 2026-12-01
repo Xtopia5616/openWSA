@@ -3,10 +3,15 @@
 # its virtual device modules.
 # Kleaf fails the build if any line below is missing from the final .config.
 
-# Hyper-V guest support. The guest only uses the reference TSC page and synthetic
-# timers when the VMM reports the "Microsoft Hv" CPUID signature. crosvm on WHP
-# reports no hypervisor signature yet, so this is built in and verified in M5.
+# Hyper-V guest support and synthetic timer. The guest uses the reference TSC
+# page and synthetic timers once the VMM reports the "Microsoft Hv" CPUID
+# signature (ADR-0010, ADR-0020).
 CONFIG_HYPERV=y
+CONFIG_HYPERV_TIMER=y
+
+# Tickless idle and free-page reporting for low idle CPU and memory reclamation.
+CONFIG_NO_HZ_IDLE=y
+CONFIG_PAGE_REPORTING=y
 
 # OpenWSA runs 64-bit Android only (ADR-0003).
 # CONFIG_IA32_EMULATION is not set

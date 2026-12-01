@@ -62,6 +62,8 @@ def main() -> int:
         sys.exit(f"system_dlkm module mismatch. Missing: {missing}. Extra: {extra}.")
 
     ramdisk_names = set(installed["vendor_ramdisk"]) | set(installed["ramdisk"])
+    if "dummy-cpufreq.ko" in ramdisk_names:
+        sys.exit("dummy-cpufreq.ko must not be loaded in the first-stage ramdisk (ADR-0011)")
     expected_vendor = staged_vendor - ramdisk_names
     vendor_names = set(installed["vendor_dlkm"])
     if vendor_names != expected_vendor:

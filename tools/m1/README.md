@@ -16,9 +16,11 @@ cmake --build .m1/guest-gpu-probe
 python -c "from pathlib import Path; data=Path('.m1/guest-gpu-probe/guest-gpu-probe').read_bytes(); Path('.m1/guest-gpu-probe.img').write_bytes(data+b'\0'*(-len(data)%512))"
 ```
 
-## 按显卡验证两个 VMM
+## 按显卡验证两个 VMM（M1 基线复现）
 
-参考机上必须把两种 VMM 各跑一遍。其他显卡（NVIDIA、AMD、Intel 独显）由有卡的人按同一流程跑，结果记入 [GPU 兼容性矩阵](../../docs/gpu-compatibility.md)，不阻塞里程碑。换卡时把下面的 `-GpuPciId` 与 `-GpuModel` 换成该卡的厂商、设备 ID 与型号片段；为 crosvm 准备独立的可写 composite disk，为 gameDroid 准备同一构建的 `prepared` 目录。两个 VMM 使用同一份 DLL。crosvm 需要按该 DLL 的文件名生成导入库，运行依赖须能从 crosvm 目录或 `PATH` 加载，可用 `dumpbin /dependents` 核对导入名称。
+> 说明：[ADR-0002](../../docs/adr/0002-vmm-base-selection.md) 已定案 crosvm 为唯一底座，[ADR-0019](../../docs/adr/0019-gpu-matrix-crosvm-only.md) 起社区向 [GPU 兼容性矩阵](../../docs/gpu-compatibility.md) 提交新显卡结果**只需运行下文 `## crosvm` 一节**，不再要求编译和运行 gameDroid 的 VMM。本节的双 VMM 脚本仅供复现 M1 底座对照实验使用。
+
+M1 参考机对照需要把两种 VMM 各跑一遍。复现双 VMM 对照时，换卡需把下面的 `-GpuPciId` 与 `-GpuModel` 换成该卡的厂商、设备 ID 与型号片段；为 crosvm 准备独立的可写 composite disk，为 gameDroid 准备同一构建的 `prepared` 目录。两个 VMM 使用同一份 DLL。crosvm 需要按该 DLL 的文件名生成导入库，运行依赖须能从 crosvm 目录或 `PATH` 加载，可用 `dumpbin /dependents` 核对导入名称。
 
 下面的示例使用参考机（Intel Arc B390）。换显卡时，把 `GpuPciId` 换成该机显卡的 PCI 厂商、设备 ID，把 `GpuModel` 换成客机 Vulkan 设备名与 GLES renderer 共用的型号片段。可用 `Get-CimInstance Win32_VideoController` 查宿主设备 ID 和驱动版本。
 

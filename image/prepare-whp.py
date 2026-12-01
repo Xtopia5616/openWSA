@@ -332,7 +332,14 @@ def write_boot_files(
                     shutil.copyfileobj(ramdisk, initrd)
             initrd.write(bootconfig)
         cmdline = " ".join(values_for(boot, "--cmdline") + values_for(vendor, "--vendor_cmdline")).strip()
-        for argument in ("bootconfig", "no_timer_check"):
+        # Keep the cpufreq/cpuidle arguments in sync with device/openwsa_x86_64/BoardConfig.mk (ADR-0011).
+        for argument in (
+            "bootconfig",
+            "no_timer_check",
+            "intel_pstate=disable",
+            "cpuidle.off=1",
+            "cpufreq.default_governor=performance",
+        ):
             if argument not in cmdline.split():
                 cmdline = f"{cmdline} {argument}".strip()
         (out / "cmdline.txt").write_text(cmdline + "\n")

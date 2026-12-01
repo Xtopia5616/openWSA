@@ -13,11 +13,11 @@ Cuttlefish `16644040` 与 `16968706` 的内核是 `6.12.74-android16-6-g3ec02219
 ```bash
 bash image/kernel.sh check "$HOME/openwsa-kernel"
 bash image/kernel.sh sync "$HOME/openwsa-kernel"
-bash image/kernel.sh build "$HOME/openwsa-kernel" stock
+bash image/kernel.sh preflight "$HOME/openwsa-kernel" openwsa
 bash image/kernel.sh build "$HOME/openwsa-kernel" openwsa
 ```
 
-`sync` 以独立清单初始化浅克隆，检出后确认每个项目都在清单提交上。`build` 检查工作区干净后运行 `tools/bazel run --config=stamp //common-modules/virtual-device:virtual_device_x86_64_dist`，产物写入 `out/kernel-<变体>.*`，包含 `bzImage`、`initramfs.img`、虚拟设备模块、`source-manifest.xml`、`kernel-release.txt` 和 `SHA256SUMS`。脚本从 Kleaf 的 `system_dlkm_staging_archive.tar.gz` 提取 GKI 模块到 `system_dlkm/`，供换核时一并使用。能从 `bzImage` 解出配置时另存为 `kernel.config`。脚本检查所有模块的 vermagic 与内核版本一致。传到其他机器后用 `bash image/kernel.sh verify <产物目录>` 复核。
+日常直接构建 `openwsa` 变体即可；`stock` 变体仅在需要与官方预编译内核做二分定位时按需构建。`sync` 以独立清单初始化浅克隆，检出后确认每个项目都在清单提交上。`preflight` 在几十秒内完成 fragment `=m`/`=y` 冲突扫描与 `virtual_device_x86_64_config` 合并校验，避免耗时十余分钟后才暴露配置冲突。`build` 检查工作区干净后，在分离 HEAD 上以临时提交应用补丁（避免 `--config=stamp` 产生 `-dirty` 版本后缀），先跑配置预检再执行 `tools/bazel run --config=stamp //common-modules/virtual-device:virtual_device_x86_64_dist`，构建完成后复位检出并拒绝带 `-dirty` 后缀的产物。产物写入 `out/kernel-<变体>.*`，包含 `bzImage`、`initramfs.img`、虚拟设备模块、`source-manifest.xml`、`kernel-release.txt` 和 `SHA256SUMS`。脚本从 Kleaf 的 `system_dlkm_staging_archive.tar.gz` 提取 GKI 模块到 `system_dlkm/`，供换核时一并使用。能从 `bzImage` 解出配置时另存为 `kernel.config`。脚本检查所有模块的 vermagic 与内核版本一致。传到其他机器后用 `bash image/kernel.sh verify <产物目录>` 复核。
 
 两个变体用同一份源码：
 
@@ -28,14 +28,31 @@ bash image/kernel.sh build "$HOME/openwsa-kernel" openwsa
 
 OpenWSA 的目标从模块产物列表中移除内置驱动，重新生成 `system_dlkm` 和虚拟设备模块。导出工具按 `modules.builtin` 更新第一阶段的模块加载列表。气球驱动随内核启动，`zram` 等独立模块仍可用 `--ramdisk-module` 加入第一阶段。
 
+## 内核范围与启动参数
+
+内置范围按 [ADR-0010](../docs/adr/0010-kernel-builtin-scope.md) 执行：只内置启动必需的 virtio-blk、virtio-pci、virtio-console、virtio-net 与 virtio-balloon；virtio-gpu、virtio-input、virtio-snd、virtio-media 继续作为模块，不裁剪任何内核子系统。`openwsa_defconfig` 已显式锁定 `CONFIG_HYPERV=y`、`CONFIG_HYPERV_TIMER=y`、`CONFIG_NO_HZ_IDLE=y`、`CONFIG_PAGE_REPORTING=y` 并关闭 `CONFIG_IA32_EMULATION` 供 Kleaf 强校验；`image/kernel.sh` 在分离 HEAD 上以临时提交应用补丁以消除 `--config=stamp` 产生的 `-dirty` 版本后缀。内核源码固定 Android CI 构建 `15076761` 的清单，不随里程碑升级（[ADR-0012](../docs/adr/0012-kernel-pin-android16-6-12.md)）。
+
+客机不做调频，空闲只走 HLT（[ADR-0011](../docs/adr/0011-guest-cpufreq-idle.md)）。命令行加三项：
+
+```text
+intel_pstate=disable cpuidle.off=1 cpufreq.default_governor=performance
+```
+
+直连启动时由 `prepare-whp.py` 写进 `cmdline.txt`，镜像启动时由 `device/openwsa_x86_64/BoardConfig.mk` 写进 `BOARD_KERNEL_CMDLINE`，两处保持一致。`dummy-cpufreq.ko` 是测试驱动（频率表只有 1 和 2），不进入第一阶段装载列表，由 `BoardConfig.mk` 过滤并由 `aosp17.sh preflight` 和 `verify-modules.py` 强校验。
+
+开机后核对：`/sys/devices/system/cpu/cpufreq/` 为空、`/sys/devices/system/cpu/cpuidle/current_driver` 无输出、`dmesg` 里 `intel_pstate` 显示已禁用且没有 cpufreq 驱动注册。
+
 ## OpenWSA 设备树与自编内核接入
 
-[`device/openwsa_x86_64`](device/README.md) 是从 `aosp_cf_x86_64_only_phone` 派生的设备树，产品名为 `openwsa_x86_64`。`stage` 把设备树源码和内核产物一起放进 AOSP 源码树：
+[`device/openwsa_x86_64`](device/README.md) 首版从 `aosp_cf_x86_64_only_phone` 派生以验证自编内核与 DLKM 分区接入，产品名为 `openwsa_x86_64`；为减少云端重型构建次数，**跳过** `phone` 过渡版的云端全量构建，待按 [ADR-0018](../docs/adr/0018-device-tree-desktop-and-hal.md) 切向桌面产品配置（`PRODUCT_CHARACTERISTICS := desktop`、自由窗口特性）、替换客机内静态默认传感器 HAL、移除手机专属用户态服务并集成 Digitalis 后，再合批执行一次云端构建。`stage` 把设备树源码和内核产物一起放进 AOSP 源码树（默认拒绝带 `-dirty` 后缀的内核），构建前先用 `preflight` 在秒级校验 `lunch` 变量、内核命令行与第一阶段模块列表：
 
 ```bash
 bash image/aosp17.sh stage "$HOME/openwsa-aosp17" "$HOME/openwsa-kernel/out/kernel-openwsa.XXXXXX"
+bash image/aosp17.sh preflight "$HOME/openwsa-aosp17" openwsa_x86_64
 bash image/aosp17.sh build "$HOME/openwsa-aosp17" openwsa_x86_64
 ```
+
+如果同一次 AOSP 同步已经产出了 `cvd-host_package.tar.gz`，后续增量重编镜像时可设置 `OPENWSA_SKIP_HOST_PACKAGE=1` 跳过重复打包 host tarball。
 
 `stage` 校验内核产物的 vermagic，要求产物里的 `modules.builtin` 与模块目录不重叠，然后把 `bzImage` 写成 `kernel/kernel-6.12`，把 `system_dlkm/` 的 GKI 模块放在 `kernel/` 下，把虚拟设备模块放在 `kernel/vendor_dlkm/`。生成的内核版本、校验和与模块数量写入 `kernel/staged-kernel.txt`，`kernel-release.txt`、`kernel.config` 和 `modules.builtin` 一并保留。设备树与内核都在 AOSP 的 `device/openwsa/` 下，不属于任何 Repo 项目，因此 `repo sync` 不会删除，也不会影响 `build` 的干净检出检查。
 

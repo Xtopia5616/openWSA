@@ -17,16 +17,19 @@ usage() {
     cat <<'EOF'
 Usage: bash image/aosp17.sh {check|init|sync} AOSP_DIR
        bash image/aosp17.sh stage AOSP_DIR KERNEL_DIST
-       bash image/aosp17.sh build AOSP_DIR [PRODUCT]
-       bash image/aosp17.sh verify IMAGE_ZIP HOST_TARBALL
+       bash image/aosp17.sh {preflight|build} AOSP_DIR [PRODUCT]
+       bash image/aosp17.sh verify IMAGE_ZIP [HOST_TARBALL]
 
-check  Print Linux build host and filesystem resources and check tool availability.
-init   Initialize and verify the pinned manifest without downloading the source projects.
-sync   Initialize and sync the pinned Android 17 source tree.
-stage  Install the OpenWSA device tree and a kernel.sh dist directory into AOSP_DIR.
-build  Compile a Cuttlefish baseline (default) or openwsa_x86_64, and record the
-       source manifest and SHA-256.
-verify Check the required entries in an image ZIP and a Cuttlefish host tarball.
+check      Print Linux build host and filesystem resources and check tool availability.
+init       Initialize and verify the pinned manifest without downloading the source projects.
+sync       Initialize and sync the pinned Android 17 source tree (requires >=250 GiB free).
+stage      Install the OpenWSA device tree and a kernel.sh dist directory into AOSP_DIR.
+preflight  Run lunch and validate product/board variables, kernel cmdline, and module
+           lists without starting a multi-hour build.
+build      Compile a Cuttlefish baseline (default) or openwsa_x86_64, and record the
+           source manifest and SHA-256. Set OPENWSA_SKIP_HOST_PACKAGE=1 on incremental
+           image rebuilds to reuse an existing cvd-host_package.tar.gz.
+verify     Check the required entries in an image ZIP and (optional) Cuttlefish host tarball.
 
 Set OPENWSA_AOSP_MIRROR to fetch from a mirror of android.googlesource.com.
 The baseline build uses the prebuilt kernel in kernel/prebuilts. The openwsa_x86_64
@@ -35,19 +38,21 @@ EOF
 }
 
 verify_archives() {
-    local image_zip=$1 host_tarball=$2 image_entries host_entries entry
+    local image_zip=$1 host_tarball=${2:-} image_entries host_entries entry
     [[ -s $image_zip ]] || die "Image ZIP missing or empty: $image_zip"
-    [[ -s $host_tarball ]] || die "Host tarball missing or empty: $host_tarball"
 
     image_entries=$(unzip -Z1 "$(realpath -- "$image_zip")") || die "Cannot list $image_zip"
     for entry in boot.img init_boot.img vendor_boot.img super.img userdata.img vbmeta.img; do
         grep -Fxq "$entry" <<< "$image_entries" || die "$image_zip is missing $entry"
     done
 
-    host_entries=$(tar -tzf "$(realpath -- "$host_tarball")" | sed 's|^\./||') || die "Cannot list $host_tarball"
-    for entry in bin/assemble_cvd bin/launch_cvd bin/unpack_bootimg bin/avbtool; do
-        grep -Fxq "$entry" <<< "$host_entries" || die "$host_tarball is missing $entry"
-    done
+    if [[ -n $host_tarball ]]; then
+        [[ -s $host_tarball ]] || die "Host tarball missing or empty: $host_tarball"
+        host_entries=$(tar -tzf "$(realpath -- "$host_tarball")" | sed 's|^\./||') || die "Cannot list $host_tarball"
+        for entry in bin/assemble_cvd bin/launch_cvd bin/unpack_bootimg bin/avbtool; do
+            grep -Fxq "$entry" <<< "$host_entries" || die "$host_tarball is missing $entry"
+        done
+    fi
 }
 
 # Compare the installed kernel and kernel modules with the staged kernel. The
@@ -73,6 +78,9 @@ stage_kernel() {
     check_kernel_dist "$kernel_dist"
     release=$(read_kernel_release "$kernel_dist")
     [[ -n $release ]] || die "Could not read the kernel release from $kernel_dist/bzImage"
+    if [[ $release == *-dirty && ${OPENWSA_ALLOW_DIRTY_KERNEL:-0} != 1 ]]; then
+        die "Refusing to stage a -dirty kernel ($release). Rebuild with image/kernel.sh or set OPENWSA_ALLOW_DIRTY_KERNEL=1."
+    fi
 
     # This removal is destructive, so require the exact derived-device path.
     [[ $stage_root == "$source_dir/$openwsa_device_dir" && -n $source_dir ]] ||
@@ -131,8 +139,8 @@ if [[ $# == 1 && $1 == --help ]]; then
     usage
     exit 0
 fi
-if [[ $# == 3 && $1 == verify ]]; then
-    verify_archives "$2" "$3"
+if [[ ($# == 2 || $# == 3) && $1 == verify ]]; then
+    verify_archives "$2" "${3:-}"
     printf 'Cuttlefish archive layout verified.\n'
     exit 0
 fi
@@ -141,8 +149,8 @@ if [[ $# == 3 && $1 == stage ]]; then
     source_dir=$(realpath -m -- "$2")
     kernel_dist=$(realpath -m -- "$3")
     product=$openwsa_product
-elif [[ $# -ge 2 && $# -le 3 && $1 == build ]]; then
-    action=build
+elif [[ $# -ge 2 && $# -le 3 && ($1 == build || $1 == preflight) ]]; then
+    action=$1
     source_dir=$(realpath -m -- "$2")
     product=${3:-$default_product}
     kernel_dist=
@@ -206,6 +214,7 @@ if [[ $action == sync ]]; then
     if [[ $(git --git-dir=.repo/manifests.git config --get repo.partialclone || true) == true ]]; then
         die 'This checkout was initialized as a partial clone. Use a new directory.'
     fi
+    require_min_free_gib "$source_dir" 250
     repo sync -c --no-tags -j"$(getconf _NPROCESSORS_ONLN)"
     exit 0
 fi
@@ -225,9 +234,6 @@ fi
 
 export OUT_DIR=out
 mkdir -p -- "$OUT_DIR"
-dist_dir=$(mktemp -d "$source_dir/$OUT_DIR/m2-dist.XXXXXX")
-export DIST_DIR=$dist_dir
-repo manifest -r -o "$dist_dir/source-manifest.xml"
 
 # AOSP supplies lunch, get_build_var, and m as shell functions.
 # shellcheck source=/dev/null
@@ -241,11 +247,37 @@ target_device=$(get_build_var TARGET_DEVICE)
 [[ $platform_sdk == 37 ]] || die 'Expected Android 17 (API 37).'
 [[ $target_arch == x86_64 && -z $target_second_arch ]] || die 'Expected a 64-bit-only x86 target.'
 [[ $target_product == "$product" ]] || die "Lunch selected $target_product, expected $product."
-# droid includes dist_files, which exports the Cuttlefish host package.
-m droid dist updatepackage
-
 if [[ $product == "$openwsa_product" ]]; then
     [[ $target_device == "$openwsa_product" ]] || die "Unexpected TARGET_DEVICE: $target_device"
+    board_cmdline=$(get_build_var BOARD_KERNEL_CMDLINE)
+    for arg in intel_pstate=disable cpuidle.off=1 cpufreq.default_governor=performance; do
+        grep -Fq -- "$arg" <<< "$board_cmdline" ||
+            die "BOARD_KERNEL_CMDLINE is missing $arg (ADR-0011)"
+    done
+    ramdisk_modules=$(get_build_var BOARD_VENDOR_RAMDISK_KERNEL_MODULES)
+    if grep -Eq '(^|[[:space:]])[^[:space:]]*/dummy-cpufreq\.ko($|[[:space:]])' <<< "$ramdisk_modules"; then
+        die 'BOARD_VENDOR_RAMDISK_KERNEL_MODULES must not include dummy-cpufreq.ko (ADR-0011).'
+    fi
+fi
+
+if [[ $action == preflight ]]; then
+    printf 'AOSP preflight passed for %s\n' "$lunch_target"
+    exit 0
+fi
+
+dist_dir=$(mktemp -d "$source_dir/$OUT_DIR/m2-dist.XXXXXX")
+export DIST_DIR=$dist_dir
+repo manifest -r -o "$dist_dir/source-manifest.xml"
+
+if [[ ${OPENWSA_SKIP_HOST_PACKAGE:-0} == 1 ]]; then
+    # Incremental image rebuild: reuse cvd-host_package.tar.gz from a previous build.
+    m dist updatepackage
+else
+    # droid includes dist_files, which exports the Cuttlefish host package.
+    m droid dist updatepackage
+fi
+
+if [[ $product == "$openwsa_product" ]]; then
     release=$(cat -- "$source_dir/$openwsa_device_dir/kernel/kernel-release")
     verify_product_kernel "$OUT_DIR/target/product/$product" "$source_dir/$openwsa_device_dir/kernel" "$release"
 fi
@@ -254,9 +286,14 @@ fi
     cd -- "$dist_dir"
     image_zips=("$product"-img-*.zip)
     [[ ${#image_zips[@]} == 1 && -f ${image_zips[0]} ]] || die "Expected one $product-img-*.zip in $dist_dir"
-    host_tarball=cvd-host_package.tar.gz
-    verify_archives "${image_zips[0]}" "$host_tarball"
-    sha256sum -- "${image_zips[0]}" "$host_tarball" source-manifest.xml > SHA256SUMS.tmp
+    if [[ ${OPENWSA_SKIP_HOST_PACKAGE:-0} == 1 ]]; then
+        verify_archives "${image_zips[0]}"
+        sha256sum -- "${image_zips[0]}" source-manifest.xml > SHA256SUMS.tmp
+    else
+        host_tarball=cvd-host_package.tar.gz
+        verify_archives "${image_zips[0]}" "$host_tarball"
+        sha256sum -- "${image_zips[0]}" "$host_tarball" source-manifest.xml > SHA256SUMS.tmp
+    fi
     mv -- SHA256SUMS.tmp SHA256SUMS
 )
 printf 'Cuttlefish build verified: %s\n' "$dist_dir"

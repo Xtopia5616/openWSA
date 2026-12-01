@@ -8,6 +8,7 @@
 .m0/
 /.m1/
 /.m2/
+/.artifacts/
 /tools/m0/cache/
 /tools/m0/images/
 __pycache__/
