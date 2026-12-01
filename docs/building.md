@@ -32,7 +32,7 @@ M3 将在现有检查之上补齐三项探测：系统剩余可提交内存（`a
 
 ## 系统镜像（M2）
 
-客机内核与系统镜像分开构建。内核用 `image/kernel.sh` 按官方内核的源码清单以 Kleaf 编译，构建机按 Linux x86_64、16 个以上逻辑 CPU、32 GB 内存与 150 GB 可用磁盘估算；日常直接跑 `preflight` + `build ... openwsa`，无需每次先编 `stock`。系统镜像用 `image/aosp17.sh` 从固定版本的 AOSP 17 源码构建基线及 `openwsa_x86_64` 产品，构建机按 64 GB 内存与 400 GB 可用磁盘准备；同步前脚本会强制校验最低可用磁盘，构建前先用 `preflight` 校验 `lunch` 变量、内核命令行与第一阶段模块列表，增量重编镜像时可设置 `OPENWSA_SKIP_HOST_PACKAGE=1` 复用已有 host 包。构建命令、产物和 Windows 启动验收见 [系统镜像构建](../image/README.md)。
+客机内核与系统镜像分开构建。内核用 `image/kernel.sh` 按官方内核的源码清单以 Kleaf 编译，构建机按 Linux x86_64、16 个以上逻辑 CPU、32 GB 内存与 150 GB 可用磁盘估算；日常直接跑 `preflight` + `build ... openwsa`，无需每次先编 `stock`。系统镜像用 `image/aosp17.sh` 从固定版本的 AOSP 17 源码构建基线及 `openwsa_x86_64` 产品，构建机按 64 GB 内存与 400 GB 可用磁盘准备；同步前脚本会强制校验最低可用磁盘，`stage` 采用校验后增量同步以保留未改动文件时间戳，构建前先用 `preflight`（完整源码树可加 `--soong` 跑 `m nothing`）校验 `lunch` 变量、内核命令行、已暂存拷贝文件与第一阶段模块列表，支持 `--patches` 在干净检出基础上临时应用与复位 AOSP 项目补丁，增量重编镜像时可设置 `OPENWSA_SKIP_HOST_PACKAGE=1` 复用已有 host 包。构建命令、产物和 Windows 启动验收见 [系统镜像构建](../image/README.md)。
 
 M0 与 M1 使用 Google 预编译的 Cuttlefish 镜像，不需要先搭建构建机。
 

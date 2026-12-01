@@ -17,24 +17,32 @@ usage() {
     cat <<'EOF'
 Usage: bash image/aosp17.sh {check|init|sync} AOSP_DIR
        bash image/aosp17.sh stage AOSP_DIR KERNEL_DIST [--digitalis DIGITALIS_DIR]
-       bash image/aosp17.sh {preflight|build} AOSP_DIR [PRODUCT]
+       bash image/aosp17.sh preflight AOSP_DIR [PRODUCT] [--soong] [--patches PATCH_DIR]
+       bash image/aosp17.sh build AOSP_DIR [PRODUCT] [--patches PATCH_DIR]
        bash image/aosp17.sh verify IMAGE_ZIP [HOST_TARBALL]
 
 check      Print Linux build host and filesystem resources and check tool availability.
 init       Initialize and verify the pinned manifest without downloading the source projects.
 sync       Initialize and sync the pinned Android 17 source tree (requires >=250 GiB free).
-stage      Install the OpenWSA device tree, a kernel.sh dist directory, and optional
-           Digitalis prebuilts (containing digitalis-prebuilts.mk) into AOSP_DIR.
+stage      Incrementally install the OpenWSA device tree, a kernel.sh dist directory,
+           and optional Digitalis prebuilts into AOSP_DIR while preserving mtimes on
+           unchanged files for incremental cloud builds.
 preflight  Run lunch and validate product/board variables, kernel cmdline, desktop/HAL
-           invariants, and module lists without starting a multi-hour build.
+           invariants, staged copy sources, and module lists without starting a build.
+           Pass --soong (or OPENWSA_PREFLIGHT_SOONG=1) on a full tree to also run
+           `m nothing` for zero-compile Kati/Soong dependency verification.
 build      Compile a Cuttlefish baseline (default) or openwsa_x86_64, and record the
            source manifest and SHA-256. Set OPENWSA_SKIP_HOST_PACKAGE=1 on incremental
            image rebuilds to reuse an existing cvd-host_package.tar.gz.
 verify     Check the required entries in an image ZIP and (optional) Cuttlefish host tarball.
 
-Set OPENWSA_AOSP_MIRROR to fetch from a mirror of android.googlesource.com.
-The baseline build uses the prebuilt kernel in kernel/prebuilts. The openwsa_x86_64
-product uses the kernel staged by the `stage` command.
+Optional flags / environment:
+  --patches PATCH_DIR / OPENWSA_AOSP_PATCH_DIR
+                         Apply per-project *.patch files (e.g. PATCH_DIR/frameworks/base/*.patch)
+                         after verifying a clean checkout, and restore projects on exit.
+  OPENWSA_AOSP_MIRROR    Fetch from a mirror of android.googlesource.com.
+  OPENWSA_REQUIRE_DIGITALIS=1
+                         Fail preflight/build if Digitalis prebuilts are not staged.
 EOF
 }
 
@@ -67,12 +75,113 @@ verify_product_kernel() {
     python3 "$script_dir/verify-modules.py" "$product_out" "$staged_dir" "$release"
 }
 
+# Sync src_root into dst_root while preserving unchanged files (and their mtimes)
+# so incremental AOSP builds do not repack boot/DLKM/super images needlessly.
+sync_tree_preserving_unchanged() {
+    local src_root=$1 dst_root=$2
+    python3 -I - "$src_root" "$dst_root" <<'PY'
+import filecmp
+import os
+import shutil
+import stat
+import sys
+from pathlib import Path
+
+src_root = Path(sys.argv[1])
+dst_root = Path(sys.argv[2])
+dst_root.mkdir(parents=True, exist_ok=True)
+
+src_entries: dict[Path, Path] = {}
+for root, dirs, files in os.walk(src_root):
+    root_path = Path(root)
+    rel_dir = root_path.relative_to(src_root)
+    for d in dirs:
+        src_d = root_path / d
+        rel = rel_dir / d
+        if src_d.is_symlink():
+            src_entries[rel] = src_d
+        else:
+            (dst_root / rel).mkdir(parents=True, exist_ok=True)
+    for f in files:
+        src_f = root_path / f
+        src_entries[rel_dir / f] = src_f
+
+removed = 0
+for root, dirs, files in os.walk(dst_root, topdown=False):
+    root_path = Path(root)
+    rel_dir = root_path.relative_to(dst_root)
+    for f in files:
+        rel = rel_dir / f
+        if rel not in src_entries:
+            (dst_root / rel).unlink()
+            removed += 1
+    for d in dirs:
+        dst_d = root_path / d
+        rel = rel_dir / d
+        if dst_d.is_symlink():
+            if rel not in src_entries:
+                dst_d.unlink()
+                removed += 1
+        elif rel not in src_entries:
+            try:
+                dst_d.rmdir()
+            except OSError:
+                pass
+
+updated = 0
+preserved = 0
+for rel, src_path in sorted(src_entries.items()):
+    dst_path = dst_root / rel
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    if src_path.is_symlink():
+        target = os.readlink(src_path)
+        if dst_path.is_symlink() and os.readlink(dst_path) == target:
+            preserved += 1
+            continue
+        if dst_path.exists() or dst_path.is_symlink():
+            if dst_path.is_dir() and not dst_path.is_symlink():
+                shutil.rmtree(dst_path)
+            else:
+                dst_path.unlink()
+        os.symlink(target, dst_path)
+        updated += 1
+        continue
+
+    if dst_path.is_symlink() or dst_path.is_dir():
+        if dst_path.is_dir() and not dst_path.is_symlink():
+            shutil.rmtree(dst_path)
+        else:
+            dst_path.unlink()
+
+    if dst_path.is_file():
+        src_mode = stat.S_IMODE(src_path.stat().st_mode)
+        dst_mode = stat.S_IMODE(dst_path.stat().st_mode)
+        if src_mode == dst_mode and filecmp.cmp(src_path, dst_path, shallow=False):
+            preserved += 1
+            continue
+
+    shutil.copy2(src_path, dst_path)
+    updated += 1
+
+print(f"Synced stage tree: updated={updated}, removed={removed}, preserved={preserved}")
+PY
+}
+
+stage_tmp_dir=
+
+cleanup_stage_tmp() {
+    if [[ -n ${stage_tmp_dir:-} ]]; then
+        rm -rf -- "$stage_tmp_dir"
+        stage_tmp_dir=
+    fi
+}
+
 # Copy the OpenWSA device tree, a kernel.sh dist directory, and optional
 # Digitalis prebuilts into the AOSP tree.
 stage_kernel() {
     local source_dir=$1 kernel_dist=$2 digitalis_dir=${3:-}
     local stage_root=$source_dir/$openwsa_device_dir
-    local release kernel_sha256 gki_count vendor_count expected_count staged_count
+    local tmp_stage release kernel_sha256 gki_count vendor_count expected_count staged_count
 
     [[ -d $kernel_dist ]] || die "Kernel dist directory missing: $kernel_dist"
     [[ -f $kernel_dist/bzImage ]] || die "Kernel dist has no bzImage: $kernel_dist"
@@ -83,25 +192,34 @@ stage_kernel() {
     if [[ $release == *-dirty && ${OPENWSA_ALLOW_DIRTY_KERNEL:-0} != 1 ]]; then
         die "Refusing to stage a -dirty kernel ($release). Rebuild with image/kernel.sh or set OPENWSA_ALLOW_DIRTY_KERNEL=1."
     fi
-
-    # This removal is destructive, so require the exact derived-device path.
-    [[ $stage_root == "$source_dir/$openwsa_device_dir" && -n $source_dir ]] ||
-        die "Refusing to clean unexpected staging path: $stage_root"
-    rm -rf -- "$stage_root"
-    mkdir -p -- "$stage_root/kernel/vendor_dlkm"
-    cp -a -- "$script_dir/device/openwsa_x86_64/." "$stage_root/"
-
-    cp -- "$kernel_dist/bzImage" "$stage_root/kernel/kernel-6.12"
     [[ -f $kernel_dist/kernel-release.txt && -f $kernel_dist/kernel.config ]] ||
         die "Kernel dist is missing kernel-release.txt or kernel.config: $kernel_dist"
+    if [[ -n $digitalis_dir ]]; then
+        [[ -f $digitalis_dir/digitalis-prebuilts.mk ]] ||
+            die "Digitalis prebuilt directory is missing digitalis-prebuilts.mk: $digitalis_dir"
+    fi
+
+    # Require the exact derived-device path before syncing into AOSP_DIR.
+    [[ $stage_root == "$source_dir/$openwsa_device_dir" && -n $source_dir ]] ||
+        die "Refusing unexpected staging path: $stage_root"
+
+    tmp_stage=$(mktemp -d "${TMPDIR:-/tmp}/openwsa-stage.XXXXXX")
+    stage_tmp_dir=$tmp_stage
+    trap cleanup_stage_tmp EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    mkdir -p -- "$tmp_stage/kernel/vendor_dlkm"
+    cp -a -- "$script_dir/device/openwsa_x86_64/." "$tmp_stage/"
+
+    cp -- "$kernel_dist/bzImage" "$tmp_stage/kernel/kernel-6.12"
     shopt -s nullglob
     local gki_modules=("$kernel_dist"/system_dlkm/*.ko)
     local vendor_modules=("$kernel_dist"/*.ko)
     shopt -u nullglob
     [[ ${#gki_modules[@]} -gt 0 ]] || die "No GKI modules in $kernel_dist/system_dlkm"
     [[ ${#vendor_modules[@]} -gt 0 ]] || die "No virtual device modules in $kernel_dist"
-    cp -- "${gki_modules[@]}" "$stage_root/kernel/"
-    cp -- "${vendor_modules[@]}" "$stage_root/kernel/vendor_dlkm/"
+    cp -- "${gki_modules[@]}" "$tmp_stage/kernel/"
+    cp -- "${vendor_modules[@]}" "$tmp_stage/kernel/vendor_dlkm/"
 
     # A module that the kernel built in must not be staged as a loadable module.
     local builtin_names builtin_module
@@ -113,35 +231,120 @@ stage_kernel() {
     done
 
     expected_count=$(find "$kernel_dist" -name '*.ko' | wc -l)
-    staged_count=$(find "$stage_root/kernel" -name '*.ko' | wc -l)
+    staged_count=$(find "$tmp_stage/kernel" -name '*.ko' | wc -l)
     [[ $expected_count == "$staged_count" ]] ||
         die "Staged $staged_count modules out of $expected_count in $kernel_dist"
-    gki_count=$(find "$stage_root/kernel" -maxdepth 1 -name '*.ko' | wc -l)
-    vendor_count=$(find "$stage_root/kernel/vendor_dlkm" -name '*.ko' | wc -l)
+    gki_count=$(find "$tmp_stage/kernel" -maxdepth 1 -name '*.ko' | wc -l)
+    vendor_count=$(find "$tmp_stage/kernel/vendor_dlkm" -name '*.ko' | wc -l)
 
     cp -- "$kernel_dist/kernel-release.txt" "$kernel_dist/kernel.config" \
-        "$kernel_dist/modules.builtin" "$stage_root/kernel/"
-    printf '%s\n' "$release" > "$stage_root/kernel/kernel-release"
-    kernel_sha256=$(sha256sum -- "$stage_root/kernel/kernel-6.12" | cut -d ' ' -f 1)
+        "$kernel_dist/modules.builtin" "$tmp_stage/kernel/"
+    printf '%s\n' "$release" > "$tmp_stage/kernel/kernel-release"
+    kernel_sha256=$(sha256sum -- "$tmp_stage/kernel/kernel-6.12" | cut -d ' ' -f 1)
     {
         printf 'release=%s\n' "$release"
         printf 'kernel_sha256=%s\n' "$kernel_sha256"
         printf 'kernel_dist=%s\n' "$(realpath -- "$kernel_dist")"
         printf 'gki_modules=%s\n' "$gki_count"
         printf 'vendor_modules=%s\n' "$vendor_count"
-    } > "$stage_root/kernel/staged-kernel.txt"
+    } > "$tmp_stage/kernel/staged-kernel.txt"
+
+    if [[ -n $digitalis_dir ]]; then
+        mkdir -p -- "$tmp_stage/digitalis"
+        cp -a -- "$digitalis_dir/." "$tmp_stage/digitalis/"
+    fi
+
+    sync_tree_preserving_unchanged "$tmp_stage" "$stage_root"
+    trap - EXIT INT TERM
+    cleanup_stage_tmp
 
     printf 'Staged %s to %s\n' "$release" "$stage_root"
     printf '  kernel-6.12  %s\n' "$kernel_sha256"
     printf '  system_dlkm  %s modules\n' "$gki_count"
     printf '  vendor_dlkm  %s modules\n' "$vendor_count"
-
     if [[ -n $digitalis_dir ]]; then
-        [[ -f $digitalis_dir/digitalis-prebuilts.mk ]] ||
-            die "Digitalis prebuilt directory is missing digitalis-prebuilts.mk: $digitalis_dir"
-        mkdir -p -- "$stage_root/digitalis"
-        cp -a -- "$digitalis_dir/." "$stage_root/digitalis/"
         printf '  digitalis    %s\n' "$digitalis_dir"
+    fi
+}
+
+patched_projects=()
+patched_heads=()
+manifest_snapshot=
+patches_record=
+
+restore_aosp_patches() {
+    local i failed=0 proj head
+    for (( i=${#patched_projects[@]}-1; i>=0; i-- )); do
+        proj=${patched_projects[$i]}
+        head=${patched_heads[$i]}
+        git -C "$proj" reset --hard -q "$head" || failed=1
+        git -C "$proj" clean -fdq || failed=1
+    done
+    patched_projects=()
+    patched_heads=()
+    rm -f -- "${manifest_snapshot:-}" "${patches_record:-}"
+    if [[ $failed != 0 ]]; then
+        printf 'Error: Could not restore all patched AOSP projects.\n' >&2
+    fi
+}
+
+apply_project_patches() {
+    local rel_proj=$1 record_file=$2
+    shift 2
+    local patches=("$@")
+    local proj_dir=$source_dir/$rel_proj
+    local head p
+
+    head=$(git -C "$proj_dir" rev-parse HEAD)
+    patched_projects+=("$proj_dir")
+    patched_heads+=("$head")
+    git -C "$proj_dir" apply --check -- "${patches[@]}"
+    git -C "$proj_dir" apply -- "${patches[@]}"
+    if [[ -n $record_file ]]; then
+        for p in "${patches[@]}"; do
+            printf '%s  %s\n' "$(sha256sum -- "$p" | cut -d ' ' -f 1)" "${p#"$patch_dir"/}" >> "$record_file"
+        done
+    fi
+    printf 'Applied %s patch(es) to %s\n' "${#patches[@]}" "$rel_proj"
+}
+
+apply_aosp_patches() {
+    local patch_dir=$1 record_file=${2:-}
+    local patch_files=() proj_patches=()
+    local patch_file rel_path rel_project current_project=
+
+    [[ -d $patch_dir ]] || die "Patch directory missing: $patch_dir"
+    mapfile -t patch_files < <(find "$patch_dir" -type f -name '*.patch' | LC_ALL=C sort)
+    [[ ${#patch_files[@]} -gt 0 ]] || return 0
+
+    for patch_file in "${patch_files[@]}"; do
+        rel_path=${patch_file#"$patch_dir"/}
+        rel_project=$(dirname -- "$rel_path")
+        [[ $rel_project != . ]] || die "Patches must live under an AOSP project subdirectory: $patch_file"
+        git -C "$source_dir/$rel_project" rev-parse --git-dir >/dev/null 2>&1 ||
+            die "Patch target is not a Git repository: $rel_project"
+    done
+
+    trap restore_aosp_patches EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    if [[ -n $record_file ]]; then
+        : > "$record_file"
+    fi
+
+    for patch_file in "${patch_files[@]}"; do
+        rel_path=${patch_file#"$patch_dir"/}
+        rel_project=$(dirname -- "$rel_path")
+        if [[ -n $current_project && $rel_project != "$current_project" ]]; then
+            apply_project_patches "$current_project" "$record_file" "${proj_patches[@]}"
+            proj_patches=()
+        fi
+        current_project=$rel_project
+        proj_patches+=("$patch_file")
+    done
+    if [[ -n $current_project ]]; then
+        apply_project_patches "$current_project" "$record_file" "${proj_patches[@]}"
     fi
 }
 
@@ -155,6 +358,8 @@ if [[ ($# == 2 || $# == 3) && $1 == verify ]]; then
     exit 0
 fi
 digitalis_dir=
+patch_dir=${OPENWSA_AOSP_PATCH_DIR:-}
+preflight_soong=${OPENWSA_PREFLIGHT_SOONG:-0}
 if [[ ($# == 3 || $# == 5) && $1 == stage ]]; then
     action=stage
     source_dir=$(realpath -m -- "$2")
@@ -164,10 +369,33 @@ if [[ ($# == 3 || $# == 5) && $1 == stage ]]; then
         digitalis_dir=$(realpath -m -- "$5")
     fi
     product=$openwsa_product
-elif [[ $# -ge 2 && $# -le 3 && ($1 == build || $1 == preflight) ]]; then
+elif [[ $# -ge 2 && ($1 == build || $1 == preflight) ]]; then
     action=$1
     source_dir=$(realpath -m -- "$2")
-    product=${3:-$default_product}
+    shift 2
+    product=$default_product
+    if [[ $# -ge 1 && $1 != --* ]]; then
+        product=$1
+        shift
+    fi
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --soong)
+                [[ $action == preflight ]] || { usage >&2; exit 2; }
+                preflight_soong=1
+                shift
+                ;;
+            --patches)
+                [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+                patch_dir=$2
+                shift 2
+                ;;
+            *)
+                usage >&2
+                exit 2
+                ;;
+        esac
+    done
     kernel_dist=
 elif [[ $# == 2 && $1 =~ ^(check|init|sync)$ ]]; then
     action=$1
@@ -177,6 +405,11 @@ elif [[ $# == 2 && $1 =~ ^(check|init|sync)$ ]]; then
 else
     usage >&2
     exit 2
+fi
+if [[ -n $patch_dir ]]; then
+    patch_dir=$(realpath -m -- "$patch_dir")
+elif [[ -d $script_dir/patches ]]; then
+    patch_dir=$script_dir/patches
 fi
 [[ $product =~ ^[a-z0-9_]+$ ]] || die "Invalid product name: $product"
 lunch_target=$product-aosp_current-userdebug
@@ -247,6 +480,21 @@ if [[ $product == "$openwsa_product" ]]; then
         die "The OpenWSA kernel is not staged. Run 'bash image/aosp17.sh stage' first."
 fi
 
+if [[ $action == build ]]; then
+    manifest_snapshot=$(mktemp "${TMPDIR:-/tmp}/openwsa-manifest.XXXXXX")
+    trap restore_aosp_patches EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    repo manifest -r -o "$manifest_snapshot"
+    if [[ -n $patch_dir ]]; then
+        patches_record=$(mktemp "${TMPDIR:-/tmp}/openwsa-patches.XXXXXX")
+    fi
+fi
+
+if [[ -n $patch_dir ]]; then
+    apply_aosp_patches "$patch_dir" "$patches_record"
+fi
+
 export OUT_DIR=out
 mkdir -p -- "$OUT_DIR"
 
@@ -279,6 +527,13 @@ if [[ $product == "$openwsa_product" ]]; then
     product_copy_files=$(get_build_var PRODUCT_COPY_FILES)
     grep -Fq -- 'android.software.freeform_window_management.xml' <<< "$product_copy_files" ||
         die 'PRODUCT_COPY_FILES is missing android.software.freeform_window_management.xml (ADR-0018).'
+    for copy_entry in $product_copy_files; do
+        copy_src=${copy_entry%%:*}
+        if [[ $copy_src == device/openwsa/* || $copy_src == vendor/digitalis/* ]]; then
+            [[ -e $source_dir/$copy_src ]] ||
+                die "PRODUCT_COPY_FILES references missing staged file: $copy_src"
+        fi
+    done
     product_packages=$(get_build_var PRODUCT_PACKAGES)
     grep -Eq '(^|[[:space:]])com\.android\.hardware\.sensors($|[[:space:]])' <<< "$product_packages" ||
         die 'PRODUCT_PACKAGES is missing com.android.hardware.sensors (ADR-0018).'
@@ -307,13 +562,32 @@ if [[ $product == "$openwsa_product" ]]; then
 fi
 
 if [[ $action == preflight ]]; then
+    if [[ $preflight_soong == 1 ]]; then
+        printf 'Running zero-compile Soong/Kati graph verification (`m nothing`)...\n'
+        m nothing
+    fi
+    if [[ ${#patched_projects[@]} -gt 0 ]]; then
+        trap - EXIT INT TERM
+        restore_aosp_patches
+    fi
     printf 'AOSP preflight passed for %s\n' "$lunch_target"
     exit 0
 fi
 
 dist_dir=$(mktemp -d "$source_dir/$OUT_DIR/m2-dist.XXXXXX")
 export DIST_DIR=$dist_dir
-repo manifest -r -o "$dist_dir/source-manifest.xml"
+mv -- "$manifest_snapshot" "$dist_dir/source-manifest.xml"
+manifest_snapshot=
+sha_inputs=(source-manifest.xml)
+if [[ -n $patches_record ]]; then
+    if [[ -s $patches_record ]]; then
+        mv -- "$patches_record" "$dist_dir/applied-patches.txt"
+        sha_inputs+=(applied-patches.txt)
+    else
+        rm -f -- "$patches_record"
+    fi
+    patches_record=
+fi
 
 if [[ ${OPENWSA_SKIP_HOST_PACKAGE:-0} == 1 ]]; then
     # Incremental image rebuild: reuse cvd-host_package.tar.gz from a previous build.
@@ -321,6 +595,11 @@ if [[ ${OPENWSA_SKIP_HOST_PACKAGE:-0} == 1 ]]; then
 else
     # droid includes dist_files, which exports the Cuttlefish host package.
     m droid dist updatepackage
+fi
+
+trap - EXIT INT TERM
+if [[ ${#patched_projects[@]} -gt 0 ]]; then
+    restore_aosp_patches
 fi
 
 if [[ $product == "$openwsa_product" ]]; then
@@ -334,11 +613,11 @@ fi
     [[ ${#image_zips[@]} == 1 && -f ${image_zips[0]} ]] || die "Expected one $product-img-*.zip in $dist_dir"
     if [[ ${OPENWSA_SKIP_HOST_PACKAGE:-0} == 1 ]]; then
         verify_archives "${image_zips[0]}"
-        sha256sum -- "${image_zips[0]}" source-manifest.xml > SHA256SUMS.tmp
+        sha256sum -- "${image_zips[0]}" "${sha_inputs[@]}" > SHA256SUMS.tmp
     else
         host_tarball=cvd-host_package.tar.gz
         verify_archives "${image_zips[0]}" "$host_tarball"
-        sha256sum -- "${image_zips[0]}" "$host_tarball" source-manifest.xml > SHA256SUMS.tmp
+        sha256sum -- "${image_zips[0]}" "$host_tarball" "${sha_inputs[@]}" > SHA256SUMS.tmp
     fi
     mv -- SHA256SUMS.tmp SHA256SUMS
 )

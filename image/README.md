@@ -44,15 +44,15 @@ intel_pstate=disable cpuidle.off=1 cpufreq.default_governor=performance
 
 ## OpenWSA 设备树与自编内核接入
 
-[`device/openwsa_x86_64`](device/README.md) 已按 [ADR-0018](../docs/adr/0018-device-tree-desktop-and-hal.md) 切向桌面产品配置（`PRODUCT_CHARACTERISTICS := desktop`、`large_screen_common.mk`、自由窗口特性），采用 Cuttlefish PC Vendor 基底与 `com.android.hardware.sensors` 静态默认 APEX（解除对 20 路 `virtio-console` 与外部 `sensors-host.py` 的依赖），移除电话/NFC/生物识别等手机专属用户态服务，设置 `ro.vendor.disable_rename_eth0=true` 与 `DEVICE_VIRTWIFI_PORT := eth0` 去掉 `buried_eth0` 障碍，并接入 Digitalis `digitalis-prebuilts.mk` 继承位（跳过 `phone` 过渡版云端构建，待云构建机恢复且放入 Digitalis 预编译包后合批执行一次云端构建）。`stage` 把设备树源码和内核产物（以及可选 `--digitalis` 预编译目录）一起放进 AOSP 源码树（默认拒绝带 `-dirty` 后缀的内核），构建前先用 `preflight` 在秒级校验 `lunch` 变量、桌面/HAL/网络配置、内核命令行与第一阶段模块列表：
+[`device/openwsa_x86_64`](device/README.md) 已按 [ADR-0018](../docs/adr/0018-device-tree-desktop-and-hal.md) 切向桌面产品配置（`PRODUCT_CHARACTERISTICS := desktop`、`large_screen_common.mk`、自由窗口特性），采用 Cuttlefish PC Vendor 基底与 `com.android.hardware.sensors` 静态默认 APEX（解除对 20 路 `virtio-console` 与外部 `sensors-host.py` 的依赖），移除电话/NFC/生物识别等手机专属用户态服务，设置 `ro.vendor.disable_rename_eth0=true` 与 `DEVICE_VIRTWIFI_PORT := eth0` 去掉 `buried_eth0` 障碍，并接入 Digitalis `digitalis-prebuilts.mk` 继承位（跳过 `phone` 过渡版云端构建，待云构建机恢复且放入 Digitalis 预编译包后合批执行一次云端构建）。`stage` 先在临时目录完成校验后再增量同步进 AOSP 源码树，内容未变化的文件保留原有时间戳（避免增量云端构建重复打包 `boot.img` / DLKM / `super.img`），并默认拒绝带 `-dirty` 后缀的内核；构建前先用 `preflight` 校验 `lunch` 变量、桌面/HAL/网络配置、已暂存 `PRODUCT_COPY_FILES` 源文件、内核命令行与第一阶段模块列表（在完整源码树上可加 `--soong` 执行 `m nothing` 零编译校验 Soong/Kati 依赖图）：
 
 ```bash
 bash image/aosp17.sh stage "$HOME/openwsa-aosp17" "$HOME/openwsa-kernel/out/kernel-openwsa.XXXXXX" [--digitalis "$HOME/digitalis-prebuilts"]
-bash image/aosp17.sh preflight "$HOME/openwsa-aosp17" openwsa_x86_64
+OPENWSA_REQUIRE_DIGITALIS=1 bash image/aosp17.sh preflight "$HOME/openwsa-aosp17" openwsa_x86_64 --soong
 bash image/aosp17.sh build "$HOME/openwsa-aosp17" openwsa_x86_64
 ```
 
-如果同一次 AOSP 同步已经产出了 `cvd-host_package.tar.gz`，后续增量重编镜像时可设置 `OPENWSA_SKIP_HOST_PACKAGE=1` 跳过重复打包 host tarball。
+如果同一次 AOSP 同步已经产出了 `cvd-host_package.tar.gz`，后续增量重编镜像时可设置 `OPENWSA_SKIP_HOST_PACKAGE=1` 跳过重复打包 host tarball。后续（M3/M4/M6）若需对上游 Repo 项目打补丁，可通过 `--patches <目录>`（按 AOSP 项目相对路径存放 `*.patch`，如 `frameworks/base/0001-*.patch`）在干净检出基础上临时应用补丁，构建与预检结束后自动复位并把补丁哈希记入 `applied-patches.txt`。
 
 `stage` 校验内核产物的 vermagic，要求产物里的 `modules.builtin` 与模块目录不重叠，然后把 `bzImage` 写成 `kernel/kernel-6.12`，把 `system_dlkm/` 的 GKI 模块放在 `kernel/` 下，把虚拟设备模块放在 `kernel/vendor_dlkm/`。生成的内核版本、校验和与模块数量写入 `kernel/staged-kernel.txt`，`kernel-release.txt`、`kernel.config` 和 `modules.builtin` 一并保留。设备树与内核都在 AOSP 的 `device/openwsa/` 下，不属于任何 Repo 项目，因此 `repo sync` 不会删除，也不会影响 `build` 的干净检出检查。
 
