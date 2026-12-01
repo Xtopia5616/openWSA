@@ -88,7 +88,7 @@ M1 已按四项标准在 crosvm 与 gameDroid 的 VMM 之间定案：
 
 - [ ] 启动器与工程收敛：引入 `windows-sys`（配合 `cargo vendor` 保持离线可构建），把 `run-direct.ps1` 与外部 Python 辅助脚本收归 `openwsa` 原生编排，动态下发显示 DPI，去除对 PowerShell 7 与 Python 3 运行时的依赖。
 - [ ] `openwsa doctor` 补强：增加系统可用提交内存（`available_page_file`，提前拦截 `Win32 1455`）检查、区分硬件 Vulkan 物理设备与软件 ICD、识别非 Hyper-V 的第三方监控程序签名。
-- [ ] crosvm 分支整理与管道修复：把 `vmm/crosvm/` 下的 18 个实验补丁收敛为独立仓库的主题提交栈；修复 `0009` 串口读线程的事件句柄重复创建并补齐 `DisconnectNamedPipe` 客户端重连；在 CI 中加入 Linux 端脚本静态检查与补丁 `git apply --check`。
+- [ ] crosvm 分支整理与管道修复：把 `vmm/crosvm/` 下的 18 个实验补丁收敛为独立仓库的主题提交栈；修复 `0009` 串口读线程的事件句柄重复创建并补齐 `DisconnectNamedPipe` 客户端重连。（Linux 端脚本 `shellcheck`、`image/tests` 单元测试与 crosvm 补丁检查已先期接入 `.github/workflows/ci.yml`）
 - [ ] WHP 合成时钟与 doorbell 前移（[ADR-0020](adr/0020-whp-enlightenment-schedule.md)）：在 crosvm WHP 后端注入 `"Microsoft Hv"` CPUID 签名与特性位以启用参考 TSC 页和合成定时器（去掉 `no_timer_check`），并将 `register_ioevent` 对接 `WHvCreateNotificationPort`；逐项对照启动耗时、空闲 CPU 与 VM exit。
 - [ ] 多窗口原型（[ADR-0015](adr/0015-multi-window-scanout.md)）：打通每应用窗口动态增减 scanout、输入焦点路由与独立 DPI；压测 8 路以上并发 scanout 的显存与宿主提交内存占用；实现主屏 `Display 0` 系统弹窗检测与兜底展示。
 - [ ] 输入法、音频、网络与桌面通道：落地宿主 `WM_IME_COMPOSITION` / `WM_IME_CHAR` 上屏提交桥加 `virtio-input` 按键直通（[ADR-0014](adr/0014-ime-guest-side.md)）；接通 `virtio-snd` 扬声器与麦克风；网络向安卓框架上报未计费 `TRANSPORT_WIFI` 并同步宿主代理与 DNS；打通双向剪贴板与 APK 安装。

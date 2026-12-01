@@ -39,3 +39,29 @@ jobs:
 
       - name: Doctor smoke test
         run: cargo run --release -p openwsa-launcher -- doctor
+
+  linux:
+    name: Linux scripts & patches
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check shell scripts
+        run: |
+          bash -n image/aosp17.sh image/kernel.sh image/lib.sh
+          shellcheck -x image/aosp17.sh image/kernel.sh image/lib.sh
+
+      - name: Test image Python helpers
+        run: python3 -m unittest discover -s image/tests -v
+
+      - name: Check crosvm patch stack against pinned commit
+        run: |
+          crosvm_dir=$(mktemp -d)
+          git init -q "$crosvm_dir"
+          git -C "$crosvm_dir" remote add origin https://chromium.googlesource.com/crosvm/crosvm
+          git -C "$crosvm_dir" fetch --depth 1 --filter=blob:none origin 573d0db04bf77a7ed439d03b2c5619004bffd1c4
+          git -C "$crosvm_dir" checkout -q FETCH_HEAD
+          for patch in vmm/crosvm/*.patch; do
+            echo "Checking $patch"
+            git -C "$crosvm_dir" apply --intent-to-add "$PWD/$patch"
+          done

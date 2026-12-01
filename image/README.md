@@ -44,15 +44,19 @@ intel_pstate=disable cpuidle.off=1 cpufreq.default_governor=performance
 
 ## OpenWSA 设备树与自编内核接入
 
-[`device/openwsa_x86_64`](device/README.md) 已按 [ADR-0018](../docs/adr/0018-device-tree-desktop-and-hal.md) 切向桌面产品配置（`PRODUCT_CHARACTERISTICS := desktop`、`large_screen_common.mk`、自由窗口特性），采用 Cuttlefish PC Vendor 基底与 `com.android.hardware.sensors` 静态默认 APEX（解除对 20 路 `virtio-console` 与外部 `sensors-host.py` 的依赖），移除电话/NFC/生物识别等手机专属用户态服务，设置 `ro.vendor.disable_rename_eth0=true` 与 `DEVICE_VIRTWIFI_PORT := eth0` 去掉 `buried_eth0` 障碍，并接入 Digitalis `digitalis-prebuilts.mk` 继承位（跳过 `phone` 过渡版云端构建，待云构建机恢复且放入 Digitalis 预编译包后合批执行一次云端构建）。`stage` 先在临时目录完成校验后再增量同步进 AOSP 源码树，内容未变化的文件保留原有时间戳（避免增量云端构建重复打包 `boot.img` / DLKM / `super.img`），并默认拒绝带 `-dirty` 后缀的内核；构建前先用 `preflight` 校验 `lunch` 变量、桌面/HAL/网络配置、已暂存 `PRODUCT_COPY_FILES` 源文件、内核命令行与第一阶段模块列表（在完整源码树上可加 `--soong` 执行 `m nothing` 零编译校验 Soong/Kati 依赖图）：
+[`device/openwsa_x86_64`](device/README.md) 已按 [ADR-0018](../docs/adr/0018-device-tree-desktop-and-hal.md) 切向桌面产品配置（`PRODUCT_CHARACTERISTICS := desktop`、`large_screen_common.mk`、自由窗口特性），采用 Cuttlefish PC Vendor 基底与 `com.android.hardware.sensors` 静态默认 APEX（解除对 20 路 `virtio-console` 与外部 `sensors-host.py` 的依赖），移除电话/NFC/生物识别等手机专属用户态服务，设置 `ro.vendor.disable_rename_eth0=true` 与 `DEVICE_VIRTWIFI_PORT := eth0` 去掉 `buried_eth0` 障碍，并同时预留 Digitalis `digitalis-prebuilts.mk` 与解耦客机桌面代理 `openwsa-agent-prebuilts.mk` 继承位（跳过 `phone` 过渡版云端构建，待云构建机恢复且放入 Digitalis 预编译包后合批执行一次云端构建）。`stage` 先在临时目录完成校验后再增量同步进 AOSP 源码树，内容未变化的文件保留原有时间戳（避免增量云端构建重复打包 `boot.img` / DLKM / `super.img`），并默认拒绝带 `-dirty` 后缀的内核；构建前先用 `preflight` 校验 `lunch` 变量、桌面/HAL/网络配置、已暂存 `PRODUCT_COPY_FILES` 源文件、内核命令行与第一阶段模块列表（在完整源码树上可加 `--soong` 执行 `m nothing` 零编译校验 Soong/Kati 依赖图）：
 
 ```bash
-bash image/aosp17.sh stage "$HOME/openwsa-aosp17" "$HOME/openwsa-kernel/out/kernel-openwsa.XXXXXX" [--digitalis "$HOME/digitalis-prebuilts"]
+bash image/aosp17.sh stage "$HOME/openwsa-aosp17" "$HOME/openwsa-kernel/out/kernel-openwsa.XXXXXX" [--digitalis "$HOME/digitalis-prebuilts"] [--agent "$HOME/openwsa-agent-prebuilts"]
 OPENWSA_REQUIRE_DIGITALIS=1 bash image/aosp17.sh preflight "$HOME/openwsa-aosp17" openwsa_x86_64 --soong
 bash image/aosp17.sh build "$HOME/openwsa-aosp17" openwsa_x86_64
 ```
 
-如果同一次 AOSP 同步已经产出了 `cvd-host_package.tar.gz`，后续增量重编镜像时可设置 `OPENWSA_SKIP_HOST_PACKAGE=1` 跳过重复打包 host tarball。后续（M3/M4/M6）若需对上游 Repo 项目打补丁，可通过 `--patches <目录>`（按 AOSP 项目相对路径存放 `*.patch`，如 `frameworks/base/0001-*.patch`）在干净检出基础上临时应用补丁，构建与预检结束后自动复位并把补丁哈希记入 `applied-patches.txt`。
+云端构建效率与次数收敛约定：
+
+- **解耦客机代理迭代**：M3/M4 的桌面集成代理、极简辅助 IME 与 vsock 文件提供者可在本地用 Android SDK/Gradle 独立构建并在现有 M2 镜像上快速迭代，无需每次触发云端 AOSP 重编；到 M3 收口（同时预埋 M4 所需特权权限与 SELinux 策略）及 M4 首发封版时，再通过 `--agent <目录>`（强制门禁用 `OPENWSA_REQUIRE_AGENT=1`）合批固化进系统镜像与 AOT 产物。
+- **增量缓存与算力复用**：如果同一次 AOSP 同步已经产出了 `cvd-host_package.tar.gz`，后续增量重编镜像时可设置 `OPENWSA_SKIP_HOST_PACKAGE=1` 跳过重复打包 host tarball；保留云盘源码与 `out/` 时可设置 `OPENWSA_CCACHE=1` 复用主机 `ccache`，按需拉起高核数抢占式实例完成增量编译后立即关机以降低算力费用。
+- **上游补丁与 M6 预审**：后续（M3/M4/M6）若需对上游 Repo 项目打补丁，可通过 `--patches <目录>`（按 AOSP 项目相对路径存放 `*.patch`，如 `frameworks/base/0001-*.patch`）在干净检出基础上临时应用补丁，构建与预检结束后自动复位并把补丁哈希记入 `applied-patches.txt`。M6 启用摄像头与硬件解码前先核查 `device/google/cuttlefish/shared/pc/device_vendor.mk` 中已内置的 Camera/Codec2 HAL 能力，无需改镜像时直接复用现有构建。
 
 `stage` 校验内核产物的 vermagic，要求产物里的 `modules.builtin` 与模块目录不重叠，然后把 `bzImage` 写成 `kernel/kernel-6.12`，把 `system_dlkm/` 的 GKI 模块放在 `kernel/` 下，把虚拟设备模块放在 `kernel/vendor_dlkm/`。生成的内核版本、校验和与模块数量写入 `kernel/staged-kernel.txt`，`kernel-release.txt`、`kernel.config` 和 `modules.builtin` 一并保留。设备树与内核都在 AOSP 的 `device/openwsa/` 下，不属于任何 Repo 项目，因此 `repo sync` 不会删除，也不会影响 `build` 的干净检出检查。
 

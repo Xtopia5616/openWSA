@@ -79,6 +79,12 @@ PRODUCT_PRODUCT_PROPERTIES += \
 $(call inherit-product-if-exists, device/openwsa/openwsa_x86_64/digitalis/digitalis-prebuilts.mk)
 $(call inherit-product-if-exists, vendor/digitalis/prebuilts/digitalis-prebuilts.mk)
 
+# Decoupled guest desktop integration agent, IME bridge, and vsock file provider
+# (ADR-0013, ADR-0014, ADR-0015). Built independently with Android SDK/Gradle
+# during M3/M4 iteration and staged as prebuilts via `aosp17.sh stage --agent`.
+$(call inherit-product-if-exists, device/openwsa/openwsa_x86_64/agent/openwsa-agent-prebuilts.mk)
+$(call inherit-product-if-exists, vendor/openwsa/agent/openwsa-agent-prebuilts.mk)
+
 # Keep release builds Soong-only when RELEASE_SOONG_ONLY_CUTTLEFISH is enabled.
 ifeq ($(TARGET_PRODUCT),openwsa_x86_64)
 PRODUCT_SOONG_ONLY := $(RELEASE_SOONG_ONLY_CUTTLEFISH)

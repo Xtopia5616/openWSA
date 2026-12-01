@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# shellcheck shell=bash
 # Shared helpers for image/aosp17.sh and image/kernel.sh. Source this file; do not run it.
 
 die() {
@@ -116,6 +117,7 @@ PY
 
 # Fail unless every Repo project is checked out at its manifest revision without local changes.
 require_clean_checkout() {
+    # shellcheck disable=SC2016
     repo forall -e -c '
         expected=$(git rev-parse --verify "$REPO_LREV^{commit}") &&
             current=$(git rev-parse --verify HEAD) &&

@@ -2,9 +2,9 @@
 
 本目录是 OpenWSA 的 Android 设备树源码，按 `image/aosp17.sh stage` 复制到 AOSP 源码树的 `device/openwsa/openwsa_x86_64/`。仓库本身不是 AOSP 检出，设备树放在这里便于评审和版本管理。
 
-`openwsa_x86_64` 首版曾从 Cuttlefish 的 `aosp_cf_x86_64_only_phone` 派生以验证自编内核与 DLKM 分区接入；现已按 [ADR-0018](../../docs/adr/0018-device-tree-desktop-and-hal.md) 切向桌面产品配置（`PRODUCT_CHARACTERISTICS := desktop`、`large_screen_common.mk`、`android.software.freeform_window_management`），Vendor 层基于 Cuttlefish PC 配置（移除电话、`com.google.cf.rild`、`com.google.cf.nfc`、生物识别、振动器、IR、UWB 与 Thread），将传感器替换为客机内自包含的 `com.android.hardware.sensors` APEX（解除对 `/dev/hvc18`、`/dev/hvc19` 与外部 `sensors-host.py` 的启动依赖），设置 `ro.vendor.disable_rename_eth0=true` 与 `DEVICE_VIRTWIFI_PORT := eth0` 去掉 `buried_eth0` 重命名障碍，并预留 Digitalis `digitalis-prebuilts.mk` 接入位（[ADR-0004](../../docs/adr/0004-arm-translation-digitalis.md)）。
+`openwsa_x86_64` 首版曾从 Cuttlefish 的 `aosp_cf_x86_64_only_phone` 派生以验证自编内核与 DLKM 分区接入；现已按 [ADR-0018](../../docs/adr/0018-device-tree-desktop-and-hal.md) 切向桌面产品配置（`PRODUCT_CHARACTERISTICS := desktop`、`large_screen_common.mk`、`android.software.freeform_window_management`），Vendor 层基于 Cuttlefish PC 配置（移除电话、`com.google.cf.rild`、`com.google.cf.nfc`、生物识别、振动器、IR、UWB 与 Thread），将传感器替换为客机内自包含的 `com.android.hardware.sensors` APEX（解除对 `/dev/hvc18`、`/dev/hvc19` 与外部 `sensors-host.py` 的启动依赖），设置 `ro.vendor.disable_rename_eth0=true` 与 `DEVICE_VIRTWIFI_PORT := eth0` 去掉 `buried_eth0` 重命名障碍，并同时预留 Digitalis `digitalis-prebuilts.mk`（[ADR-0004](../../docs/adr/0004-arm-translation-digitalis.md)）与解耦客机桌面代理 `openwsa-agent-prebuilts.mk` 接入位（M3/M4 开发期独立编译迭代，合批收口时打包进镜像）。
 
-`stage` 把内核产物按 Cuttlefish 的预编译布局写进设备树的 `kernel/`（传入 `--digitalis <目录>` 时同步写入 `digitalis/`）：
+`stage` 把内核产物按 Cuttlefish 的预编译布局写进设备树的 `kernel/`（传入 `--digitalis <目录>` 时同步写入 `digitalis/`，传入 `--agent <目录>` 时同步写入 `agent/`）：
 
 | 路径 | 内容 |
 |---|---|

@@ -38,9 +38,10 @@ EOF
 
 # Repo stores a standalone manifest as .repo/manifests/default.xml.
 require_pinned_manifest() {
-    [[ -n $(git config --file .repo/manifests.git/config manifest.standalone) ]] &&
-        cmp -s -- .repo/manifests/default.xml "$manifest" ||
+    if [[ -z $(git config --file .repo/manifests.git/config manifest.standalone) ]] ||
+        ! cmp -s -- .repo/manifests/default.xml "$manifest"; then
         die "$source_dir does not use image/kernel/manifest_15076761.xml. Use a dedicated checkout."
+    fi
 }
 
 # Check for =m/=y conflicts between openwsa_defconfig and upstream fragments before
@@ -200,6 +201,7 @@ release=$(read_kernel_release "$dist_dir")
 check_kernel_dist "$dist_dir" | tee "$dist_dir/kernel-release.txt"
 (
     cd -- "$dist_dir"
+    # shellcheck disable=SC2094
     find . -type f ! -name SHA256SUMS ! -name SHA256SUMS.tmp -printf '%P\0' | sort -z |
         xargs -0 sha256sum -- > SHA256SUMS.tmp
     mv -- SHA256SUMS.tmp SHA256SUMS
