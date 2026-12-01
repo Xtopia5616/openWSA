@@ -44,10 +44,10 @@ intel_pstate=disable cpuidle.off=1 cpufreq.default_governor=performance
 
 ## OpenWSA 设备树与自编内核接入
 
-[`device/openwsa_x86_64`](device/README.md) 首版从 `aosp_cf_x86_64_only_phone` 派生以验证自编内核与 DLKM 分区接入，产品名为 `openwsa_x86_64`；为减少云端重型构建次数，**跳过** `phone` 过渡版的云端全量构建，待按 [ADR-0018](../docs/adr/0018-device-tree-desktop-and-hal.md) 切向桌面产品配置（`PRODUCT_CHARACTERISTICS := desktop`、自由窗口特性）、替换客机内静态默认传感器 HAL、移除手机专属用户态服务并集成 Digitalis 后，再合批执行一次云端构建。`stage` 把设备树源码和内核产物一起放进 AOSP 源码树（默认拒绝带 `-dirty` 后缀的内核），构建前先用 `preflight` 在秒级校验 `lunch` 变量、内核命令行与第一阶段模块列表：
+[`device/openwsa_x86_64`](device/README.md) 已按 [ADR-0018](../docs/adr/0018-device-tree-desktop-and-hal.md) 切向桌面产品配置（`PRODUCT_CHARACTERISTICS := desktop`、`large_screen_common.mk`、自由窗口特性），采用 Cuttlefish PC Vendor 基底与 `com.android.hardware.sensors` 静态默认 APEX（解除对 20 路 `virtio-console` 与外部 `sensors-host.py` 的依赖），移除电话/NFC/生物识别等手机专属用户态服务，设置 `ro.vendor.disable_rename_eth0=true` 与 `DEVICE_VIRTWIFI_PORT := eth0` 去掉 `buried_eth0` 障碍，并接入 Digitalis `digitalis-prebuilts.mk` 继承位（跳过 `phone` 过渡版云端构建，待云构建机恢复且放入 Digitalis 预编译包后合批执行一次云端构建）。`stage` 把设备树源码和内核产物（以及可选 `--digitalis` 预编译目录）一起放进 AOSP 源码树（默认拒绝带 `-dirty` 后缀的内核），构建前先用 `preflight` 在秒级校验 `lunch` 变量、桌面/HAL/网络配置、内核命令行与第一阶段模块列表：
 
 ```bash
-bash image/aosp17.sh stage "$HOME/openwsa-aosp17" "$HOME/openwsa-kernel/out/kernel-openwsa.XXXXXX"
+bash image/aosp17.sh stage "$HOME/openwsa-aosp17" "$HOME/openwsa-kernel/out/kernel-openwsa.XXXXXX" [--digitalis "$HOME/digitalis-prebuilts"]
 bash image/aosp17.sh preflight "$HOME/openwsa-aosp17" openwsa_x86_64
 bash image/aosp17.sh build "$HOME/openwsa-aosp17" openwsa_x86_64
 ```

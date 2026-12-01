@@ -61,7 +61,7 @@ M0 与 M1 已完成。M1 在 Intel Arc B390 上验证了 gfxstream 的 Vulkan �
 | 启动器脚手架与 `openwsa doctor` | 已完成基线，2026-11-25；M3 补齐提交内存、硬件 Vulkan 与启动编排 |
 | M0：crosvm 与 gameDroid VMM 的 WHP 基线 | 已完成。两个 VMM 在 WHP 上启动同一镜像，多核时钟达标，启动时间和空闲 CPU 已记录，crosvm 已采集 VM exit。最终交替 Geekbench 5 复测中，crosvm 的单核 / 多核中位数为 942 / 1777，gameDroid 为 893 / 1844。见 [M0 基线记录](docs/status/2026-11-25-m0-baseline.md) |
 | M1：gfxstream 与 VMM 底座定案 | 已完成，2026-11-29 收口。Intel 上两种 VMM 通过 Vulkan 与 GLES，已有 AVD 和原生 Windows 的 GLES 对照。crosvm 已验证 scanout 热插拔、受限 GPU 子进程和 WHP 回报页复用；四项标准已满足，[ADR-0002](docs/adr/0002-vmm-base-selection.md) 已定案 crosvm。参考机的 Google Play Games PC 对照标记为无法启动，不再尝试。参考机之外的显卡由 [GPU 兼容性矩阵](docs/gpu-compatibility.md)跟踪。见 [M1 VMM 评估](docs/status/2026-11-26-m1-vmm.md) |
-| M2 自建镜像流水线 | 进行中。自编 `stock` 与 `openwsa` 内核已在 Windows crosvm/WHP 验证启动、Vulkan 与 GLES，`openwsa` 另通过气球、空闲页回报和空闲停滴答测试。AOSP 17 Cuttlefish 基线镜像已从源码构建并在 WHP 验收；OpenWSA 设备树与自编内核接入已提交，下一步切向桌面产品配置并替换为客机内静态传感器 HAL，等构建机恢复后做完整构建验收。见 [系统镜像构建](image/README.md) |
+| M2 自建镜像流水线 | 进行中。干净版本号的最终 `openwsa` 内核已在本地 WSL2 完成合批编译与校验（`6.12.74-android16-6-g5d97738d6b33`，无 `-dirty` 后缀）；`openwsa_x86_64` 设备树已完成桌面产品配置、静态 `com.android.hardware.sensors` APEX、手机服务裁剪、`buried_eth0` 禁用与 Digitalis 接入位改造，并在试同步检出完成 `stage`、GNU Make 解析与模块校验；待云构建机恢复并放入 Digitalis 预编译包后执行 1 次合批完整构建与 WHP 验收。见 [系统镜像构建](image/README.md) |
 
 参考机器（Intel Arc 核显、WHP 已启用）的探测结果记录在 [docs/status/2026-11-25-environment.md](docs/status/2026-11-25-environment.md)。这台机器也是显卡适配的验收基线，其他显卡的结果记录在 [GPU 兼容性矩阵](docs/gpu-compatibility.md)。
 

@@ -16,16 +16,17 @@ openwsa_device_dir=device/openwsa/openwsa_x86_64
 usage() {
     cat <<'EOF'
 Usage: bash image/aosp17.sh {check|init|sync} AOSP_DIR
-       bash image/aosp17.sh stage AOSP_DIR KERNEL_DIST
+       bash image/aosp17.sh stage AOSP_DIR KERNEL_DIST [--digitalis DIGITALIS_DIR]
        bash image/aosp17.sh {preflight|build} AOSP_DIR [PRODUCT]
        bash image/aosp17.sh verify IMAGE_ZIP [HOST_TARBALL]
 
 check      Print Linux build host and filesystem resources and check tool availability.
 init       Initialize and verify the pinned manifest without downloading the source projects.
 sync       Initialize and sync the pinned Android 17 source tree (requires >=250 GiB free).
-stage      Install the OpenWSA device tree and a kernel.sh dist directory into AOSP_DIR.
-preflight  Run lunch and validate product/board variables, kernel cmdline, and module
-           lists without starting a multi-hour build.
+stage      Install the OpenWSA device tree, a kernel.sh dist directory, and optional
+           Digitalis prebuilts (containing digitalis-prebuilts.mk) into AOSP_DIR.
+preflight  Run lunch and validate product/board variables, kernel cmdline, desktop/HAL
+           invariants, and module lists without starting a multi-hour build.
 build      Compile a Cuttlefish baseline (default) or openwsa_x86_64, and record the
            source manifest and SHA-256. Set OPENWSA_SKIP_HOST_PACKAGE=1 on incremental
            image rebuilds to reuse an existing cvd-host_package.tar.gz.
@@ -66,9 +67,10 @@ verify_product_kernel() {
     python3 "$script_dir/verify-modules.py" "$product_out" "$staged_dir" "$release"
 }
 
-# Copy the OpenWSA device tree and a kernel.sh dist directory into the AOSP tree.
+# Copy the OpenWSA device tree, a kernel.sh dist directory, and optional
+# Digitalis prebuilts into the AOSP tree.
 stage_kernel() {
-    local source_dir=$1 kernel_dist=$2
+    local source_dir=$1 kernel_dist=$2 digitalis_dir=${3:-}
     local stage_root=$source_dir/$openwsa_device_dir
     local release kernel_sha256 gki_count vendor_count expected_count staged_count
 
@@ -133,6 +135,14 @@ stage_kernel() {
     printf '  kernel-6.12  %s\n' "$kernel_sha256"
     printf '  system_dlkm  %s modules\n' "$gki_count"
     printf '  vendor_dlkm  %s modules\n' "$vendor_count"
+
+    if [[ -n $digitalis_dir ]]; then
+        [[ -f $digitalis_dir/digitalis-prebuilts.mk ]] ||
+            die "Digitalis prebuilt directory is missing digitalis-prebuilts.mk: $digitalis_dir"
+        mkdir -p -- "$stage_root/digitalis"
+        cp -a -- "$digitalis_dir/." "$stage_root/digitalis/"
+        printf '  digitalis    %s\n' "$digitalis_dir"
+    fi
 }
 
 if [[ $# == 1 && $1 == --help ]]; then
@@ -144,10 +154,15 @@ if [[ ($# == 2 || $# == 3) && $1 == verify ]]; then
     printf 'Cuttlefish archive layout verified.\n'
     exit 0
 fi
-if [[ $# == 3 && $1 == stage ]]; then
+digitalis_dir=
+if [[ ($# == 3 || $# == 5) && $1 == stage ]]; then
     action=stage
     source_dir=$(realpath -m -- "$2")
     kernel_dist=$(realpath -m -- "$3")
+    if [[ $# == 5 ]]; then
+        [[ $4 == --digitalis ]] || { usage >&2; exit 2; }
+        digitalis_dir=$(realpath -m -- "$5")
+    fi
     product=$openwsa_product
 elif [[ $# -ge 2 && $# -le 3 && ($1 == build || $1 == preflight) ]]; then
     action=$1
@@ -222,7 +237,7 @@ fi
 [[ -f build/envsetup.sh ]] || die 'AOSP sources are missing. Run the sync command first.'
 
 if [[ $action == stage ]]; then
-    stage_kernel "$source_dir" "$kernel_dist"
+    stage_kernel "$source_dir" "$kernel_dist" "$digitalis_dir"
     exit 0
 fi
 
@@ -257,6 +272,37 @@ if [[ $product == "$openwsa_product" ]]; then
     ramdisk_modules=$(get_build_var BOARD_VENDOR_RAMDISK_KERNEL_MODULES)
     if grep -Eq '(^|[[:space:]])[^[:space:]]*/dummy-cpufreq\.ko($|[[:space:]])' <<< "$ramdisk_modules"; then
         die 'BOARD_VENDOR_RAMDISK_KERNEL_MODULES must not include dummy-cpufreq.ko (ADR-0011).'
+    fi
+    product_characteristics=$(get_build_var PRODUCT_CHARACTERISTICS)
+    grep -Fq -- 'desktop' <<< "$product_characteristics" ||
+        die "PRODUCT_CHARACTERISTICS must include desktop, got: $product_characteristics (ADR-0018)"
+    product_copy_files=$(get_build_var PRODUCT_COPY_FILES)
+    grep -Fq -- 'android.software.freeform_window_management.xml' <<< "$product_copy_files" ||
+        die 'PRODUCT_COPY_FILES is missing android.software.freeform_window_management.xml (ADR-0018).'
+    product_packages=$(get_build_var PRODUCT_PACKAGES)
+    grep -Eq '(^|[[:space:]])com\.android\.hardware\.sensors($|[[:space:]])' <<< "$product_packages" ||
+        die 'PRODUCT_PACKAGES is missing com.android.hardware.sensors (ADR-0018).'
+    for forbidden_pkg in android.hardware.sensors@2.1-impl.cuttlefish com.google.cf.rild com.google.cf.nfc Dialer CarrierConfig EmergencyInfo com.android.hardware.uwb com.android.hardware.threadnetwork; do
+        if grep -Eq "(^|[[:space:]])${forbidden_pkg//./\\.}(\$|[[:space:]])" <<< "$product_packages"; then
+            die "PRODUCT_PACKAGES must not include $forbidden_pkg (ADR-0018)."
+        fi
+    done
+    vendor_props=$(get_build_var PRODUCT_VENDOR_PROPERTIES)
+    for prop in ro.vendor.disable_rename_eth0=true ro.vendor.virtwifi.port=eth0; do
+        grep -Fq -- "$prop" <<< "$vendor_props" ||
+            die "PRODUCT_VENDOR_PROPERTIES is missing $prop (ADR-0018)."
+    done
+    if [[ -f $source_dir/$openwsa_device_dir/digitalis/digitalis-prebuilts.mk || -f $source_dir/vendor/digitalis/prebuilts/digitalis-prebuilts.mk ]]; then
+        all_props=$(printf '%s %s %s' \
+            "$(get_build_var PRODUCT_SYSTEM_PROPERTIES)" \
+            "$(get_build_var PRODUCT_PROPERTY_OVERRIDES)" \
+            "$(get_build_var PRODUCT_PRODUCT_PROPERTIES)")
+        grep -Fq -- 'ro.dalvik.vm.native.bridge=libberberis_arm64.so' <<< "$all_props" ||
+            die 'Digitalis prebuilts are present but ro.dalvik.vm.native.bridge=libberberis_arm64.so is not set (ADR-0004).'
+    elif [[ ${OPENWSA_REQUIRE_DIGITALIS:-0} == 1 ]]; then
+        die 'Digitalis prebuilts are not staged or present under vendor/digitalis/prebuilts (ADR-0004).'
+    else
+        printf 'Warning: Digitalis prebuilts not staged yet; continuing without NativeBridge binary bundle (set OPENWSA_REQUIRE_DIGITALIS=1 to require).\n' >&2
     fi
 fi
 

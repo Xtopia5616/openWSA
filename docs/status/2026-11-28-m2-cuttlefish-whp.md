@@ -110,3 +110,20 @@ Windows crosvm/WHP 使用 2 vCPU、2048 MiB 内存和 gfxstream guest ANGLE。�
 这说明电话产品也能在运行时撑起自由窗口，但它没有桌面优先的任务栏与桌面窗口特性，仍保留手机的状态栏、导航栏和锁屏布局。真正的桌面窗口模式要按 Cuttlefish 的 desktop 产品配置（`PRODUCT_CHARACTERISTICS := desktop`、`large_screen_common.mk`、桌面任务栏等）构建，属于下一轮镜像构建的工作；本轮只留下运行时探针和日志。
 
 日志、截图与探针脚本位于 `.m2/whp-desktop-freeform/20261129-214725-3d8365fd75354dd2a70c591917eea848/` 与 [`tools/m2/desktop-freeform.script`](../../tools/m2/desktop-freeform.script)。该轮控制台与 VMM 退出码均为 0，宿主侧 47.95 秒观察到 `sys.boot_completed=1`，任务栈里有两个 `mode=freeform` 任务。复现命令见 [M2 客机验证工具](../../tools/m2/README.md)。
+
+## 2026-12-01 最终内核合批重编与桌面设备树本地校验
+
+### 干净版本号 `openwsa` 内核
+
+在本地 Debian WSL2 执行 `bash image/kernel.sh preflight ~/openwsa-kernel openwsa`（30.8 秒通过）与 `bash image/kernel.sh build ~/openwsa-kernel openwsa --jobs=6`（543.0 秒完成），产出目录为 `~/openwsa-kernel/out/kernel-openwsa.Gtevbi`：
+
+- 版本号：`6.12.74-android16-6-g5d97738d6b33`（无 `-dirty` 后缀），132 个模块通过 `image/kernel.sh verify` 校验。
+- 提取的 `kernel.config` 确认：`CONFIG_HYPERV=y`、`CONFIG_HYPERV_TIMER=y`、`CONFIG_NO_HZ_IDLE=y`、`CONFIG_PAGE_REPORTING=y`、`# CONFIG_IA32_EMULATION is not set`，且 `VIRTIO_BLK`、`VIRTIO_PCI`、`VIRTIO_CONSOLE`、`VIRTIO_NET`、`VIRTIO_BALLOON` 均为 `y`。
+
+### 桌面设备树改造与试同步检出校验
+
+`image/device/openwsa_x86_64/openwsa_x86_64.mk` 切向桌面产品配置与 Cuttlefish PC Vendor 基底：
+
+- 系统与产品层使用 `core_64_bit_only.mk`、`generic_system.mk`、`handheld_system_ext.mk`、`handheld_product.mk`、`large_screen_common.mk`，设置 `PRODUCT_CHARACTERISTICS := desktop` 并安装 `android.software.freeform_window_management.xml`，不再继承 `telephony_system_ext.mk` 与 `aosp_product.mk`（`telephony_product.mk`）。
+- Vendor 层基于 `device/google/cuttlefish/shared/pc/device_vendor.mk`，提前设置 `LOCAL_SENSOR_PRODUCT_PACKAGE := com.android.hardware.sensors`、`CF_VENDOR_NO_UWB := true`、`CF_VENDOR_NO_THREADNETWORK := true`、`DEVICE_VIRTWIFI_PORT := eth0`，并写入 `ro.vendor.disable_rename_eth0=true`；预留 `device/openwsa/openwsa_x86_64/digitalis/digitalis-prebuilts.mk` 与 `vendor/digitalis/prebuilts/digitalis-prebuilts.mk` 继承位，`image/aosp17.sh` 同步增加 `stage --digitalis` 与 `preflight` 不变量校验。
+- 在本地 `~/openwsa-aosp17-pilot` 试同步检出执行 `image/aosp17.sh stage` 写入上述干净内核并经 GNU Make 求值校验：`BoardConfig.mk` 解析出 90 个 GKI 模块、34 个第二阶段虚拟设备模块、11 个第一阶段模块（不含 `dummy-cpufreq.ko` 与已内置的 virtio 驱动）；`openwsa_x86_64.mk` 求值确认 `PRODUCT_CHARACTERISTICS=desktop`、`com.android.hardware.sensors` 已启用、手机/传感器旧包已移除、`ro.vendor.disable_rename_eth0=true` 与 `ro.vendor.virtwifi.port=eth0` 到位。
