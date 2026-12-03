@@ -833,7 +833,7 @@ if [[ $product == "$openwsa_product" ]]; then
     product_packages=$(get_build_var PRODUCT_PACKAGES)
     grep -Eq '(^|[[:space:]])com\.android\.hardware\.sensors($|[[:space:]])' <<< "$product_packages" ||
         die 'PRODUCT_PACKAGES is missing com.android.hardware.sensors (ADR-0018).'
-    for forbidden_pkg in android.hardware.sensors@2.1-impl.cuttlefish com.google.cf.rild com.google.cf.nfc NfcNci Dialer CarrierConfig EmergencyInfo com.android.hardware.uwb com.android.hardware.threadnetwork; do
+    for forbidden_pkg in android.hardware.sensors@2.1-impl.cuttlefish com.google.cf.rild com.google.cf.nfc NfcNci Dialer CarrierConfig EmergencyInfo com.android.hardware.uwb com.android.hardware.threadnetwork Bluetooth; do
         if grep -Eq "(^|[[:space:]])${forbidden_pkg//./\\.}(\$|[[:space:]])" <<< "$product_packages"; then
             die "PRODUCT_PACKAGES must not include $forbidden_pkg (ADR-0018)."
         fi

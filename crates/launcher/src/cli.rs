@@ -120,6 +120,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Command, ParseErr
             "--no-clipboard" => cfg.clipboard_enabled = false,
             "--mic" => cfg.mic_capture = true,
             "--no-mic" => cfg.mic_capture = false,
+            "--host-proxy" => cfg.host_proxy = true,
             "--restore" => cfg.restore = Some(PathBuf::from(next_value(&mut args, "--restore")?)),
             "--fixed-memory" | "--lock-guest-memory" => cfg.fixed_memory = true,
             "--hugepages" => cfg.hugepages = true,
@@ -592,6 +593,8 @@ run 常用选项:
   --guest-ime                     禁用宿主 IME 上屏桥并切回客机输入法
   --no-clipboard                  禁用双向剪贴板桥接
   --no-mic                        禁用宿主麦克风采集（默认开启 virtio-snd 采集）
+  --host-proxy                    把 Windows 代理同步到客机（默认关闭；仅当代理在
+                                  客机可达的 10.0.2.2 上监听时打开，否则联机探测会失败）
   --restore <目录>                从快照恢复运行（M5）
   --fixed-memory                  禁用 virtio-balloon 页回收，锁定固定内存配额（M5/M7）
   --hugepages                     向内核建议大页映射（M5）
@@ -841,6 +844,7 @@ mod tests {
         assert!(!r.host_ime);
         assert!(!r.clipboard_enabled);
         assert_eq!(r.share_dirs, vec![r"work=D:\tmp"]);
+        assert!(!r.host_proxy, "宿主代理默认不同步给客机");
     }
 
     #[test]
@@ -860,6 +864,7 @@ mod tests {
             "--fair-mode",
             "--location",
             "31.23,121.47",
+            "--host-proxy",
         ]) else {
             panic!("expected Run");
         };
@@ -872,6 +877,7 @@ mod tests {
         assert_eq!(r.keymap.as_deref(), Some(Path::new(r"D:\game.toml")));
         assert!(r.fair_mode);
         assert_eq!(r.location.as_deref(), Some("31.23,121.47"));
+        assert!(r.host_proxy);
 
         assert!(matches!(
             parse_args(&["snapshot", "take", r"D:\snap", "--compress"]),

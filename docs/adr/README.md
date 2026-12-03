@@ -25,7 +25,7 @@
 | [ADR-0019](0019-gpu-matrix-crosvm-only.md) | 社区 GPU 兼容性矩阵只验收 crosvm | 已接受 |
 | [ADR-0020](0020-whp-enlightenment-schedule.md) | WHP 合成时钟与通知端口前移至首发前落地 | 已接受 |
 | [ADR-0021](0021-microg-default-restricted-spoofing.md) | microG 默认编入镜像，签名伪造限定在固定包名与证书 | 已接受（2026-12-04 修订：`signingInfo` 也伪造），待重建验证 |
-| [ADR-0022](0022-per-app-window-frame-transport.md) | 保留单窗口直上屏，多窗口改用宿主侧窗口加客机虚拟显示回传，帧不做编解码 | 提议 |
+| [ADR-0022](0022-per-app-window-frame-transport.md) | 保留单窗口直上屏，多窗口改用宿主侧窗口加客机虚拟显示回传，帧不做编解码 | 已接受（首发只启用单窗口） |
 
 ## 写一条新 ADR
 

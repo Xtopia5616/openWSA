@@ -1,6 +1,6 @@
 # ADR-0022：保留单窗口直上屏，多窗口模式改用宿主侧窗口加客机虚拟显示回传
 
-- 状态：提议
+- 状态：已接受（2026-12-04）。首发（M4）只启用单窗口；多窗口模式按本文实现，排在首发之后
 - 日期：2026-12-04
 - 来源：[第五批验收第 6 项](../status/2026-12-03-image-batch-5-acceptance.md)、[全黑窗口定位](../status/2026-12-03-gfxstream-runtime-display-black.md)；部分替代 [ADR-0015](0015-multi-window-scanout.md)
 
@@ -23,7 +23,7 @@ ADR-0015 定的多窗口路线是"每个应用窗口对应客机一个虚拟显�
 | **单窗口**（默认） | 一个 Win32 窗口 | 一块 scanout（`Display 0`） | gfxstream 直上屏，不经回传 |
 | **多窗口** | 主窗口 + 每个应用窗口一个 Win32 窗口 | 主屏一块 scanout；每个应用窗口一个**可信虚拟显示** | 主窗口照旧直上屏；应用窗口的帧经 vsock 数据通道回传，宿主呈现 |
 
-- **单窗口模式一行不动**：它是游戏、视频与空闲功耗的基线，也是"只要一块屏"的绝大多数用法。`--window-mode single` 是默认值。
+- **单窗口模式一行不动**：它是游戏、视频与空闲功耗的基线，也是"只要一块屏"的绝大多数用法。`--window-mode single` 是默认值。首发只承诺这一种模式：客机的窗口会话（`WindowHost`）、`WINDOW_*`/`EVENT_POLL`/`FRAME_POLL` 与宿主侧的 `--window-mode` 都排在首发之后，避免把未实现的协议写进发布范围。
 - **多窗口模式只给额外窗口换路径**：`openwsa run --window-mode multi` 后，`openwsa launch <包名> --window` 创建宿主窗口，客机侧用 `VirtualDisplayConfig`（`VIRTUAL_DISPLAY_FLAG_TRUSTED`，凭 `ADD_TRUSTED_DISPLAY`，不弹 MediaProjection 授权）建虚拟显示，应用用 `ActivityOptions.setLaunchDisplayId` 起在上面；输入经 `INJECT_EVENTS` 带 `display_id` 注入，DPI 与分辨率随窗口变化走 `VirtualDisplay.resize`。
 - **帧不做编解码。** 沿用[客机代理协议](../design/guest-agent.md)的"NDJSON 头 + 二进制载荷"约定新增窗口会话与帧流操作；首版传原始 RGBA 且只发损坏区域（空载没有帧），阶段二把传输与呈现换成共享缓冲（客机 GPU 写入的 buffer 经 virtio-gpu 导出、宿主以 D3D11/Vulkan 共享纹理呈现），与 M7 的 `VK_KHR_external_memory_win32` + DXGI 评估合流。MediaCodec 编解码流继续不做，只作对照参考。
 - **不再用运行期新增 scanout 做应用窗口**：`openwsa display add` 的多屏语义退为兼容入口，不再是应用窗口机制；多窗口模式下也不要求 gfxstream 支持多窗口。

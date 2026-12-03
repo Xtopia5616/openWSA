@@ -39,7 +39,7 @@
 | 15 | microG 自检 | **部分通过**（旧补丁）。自检页“microG 服务已安装”“伴侣/Play 商店已安装”“已授予权限（前后台定位）”都是勾；“系统签名伪造”与“包含正确签名”两项未勾（见下）。2026-12-04 已改补丁，待重建镜像后复测 |
 | 16 | 定位提供程序 | **通过**。`dumpsys location` 里 network 与 fused 提供程序都绑定到 `com.google.android.gms`（`org.microg.gms.location.provider.*`）；`openwsa location 31.2304,121.4737` 之后 `dumpsys location` 出现 `last location=Location[gps 31.230400,121.473700 hAcc=5.0 … mock]`，宿主下发的模拟定位已落到客机 |
 | 17 | 空闲 CPU 与工作集 | **未达标**。见下 |
-| 18 | 联网验证 | **基本通过**。三个 URL 已写入且运行期生效：`NetworkMonitor/100: checkAndRenewResourceConfig: update captive portal {http,https,fallback} urls to [...]` 逐个打印了 miui/hicloud 地址；DNS 解析成功（`PROBE_DNS connect.rom.miui.com … OK`）。探测本身失败，因为客机的全局代理是宿主下发的 `10.0.2.2:7897`，从客机连不上（`Failed to connect to /10.0.2.2:7897`），所以网络没有 `VALIDATED`；这属于宿主代理环境，不是镜像问题 |
+| 18 | 联网验证 | **基本通过**。客机网络本身是通的：`eth0` 由 slirp 提供，DHCP 拿到 `10.0.2.4/24`、网关 `10.0.2.2`、DNS `10.0.2.3`，默认路由与 DNS 解析都正常（`PROBE_DNS connect.rom.miui.com … OK`）。三个 URL 也已写入且运行期生效。失败出在宿主代理：启动器当时无条件把 Windows 代理同步成客机的全局 `http_proxy`（`10.0.2.2:7897`），该端口从客机连不上（`Failed to connect to /10.0.2.2:7897`），于是 HTTP/HTTPS/Fallback 三个探测全部改走这条死路、网络停在未验证。2026-12-04 起代理改为默认不同步、由 `--host-proxy` 显式开启，见[第七批记录](2026-12-04-image-batch-7.md) |
 | 19 | 强制可调整大小 | **基本通过**。`force_resizable_activities=1`；固定竖屏的 Clock 在新增显示上以每应用窗口打开（`mBounds=Rect(67,114 - 507,690)`，显示为 480×800），任务 `resizeMode=RESIZE_MODE_RESIZEABLE_VIA_SDK_VERSION`。没有做实际拖拽手势（新增显示画面全黑，无法目视确认） |
 | 20 | 不熄屏修正 | **通过**。`stay_on_while_plugged_in=1` |
 
@@ -155,7 +155,7 @@ ADR-0021 已按此更新，`tools/dev/sig-probe` 也改为同时核对两个字�
 ## 未完成项
 
 - **`openwsa location` 的客机侧生效**：下发后代理没有在 20 秒内回报，命令通道也在同一时刻静默，未确认坐标；SAF 与 ARM64 已补测通过（见第 11 项）。
-- **第 18 项的 `VALIDATED`**：启动器没有 `--net`，没有可用网络。
+- **第 18 项的 `VALIDATED`**：客机网络（eth0/DHCP/DNS）已验证可用；失败原因是宿主代理被无条件下发且从客机不可达。代理已改为默认不同步、`--host-proxy` 显式开启（2026-12-04），复测只需在默认配置下重跑三条探测，见[第七批记录](2026-12-04-image-batch-7.md)。
 - **第 15 项的两项签名检查**：已决定一并伪造 `signingInfo`（见上），补丁与探针都已改，待下一次镜像构建后复测。
 
 ## 验收工具与流程

@@ -132,10 +132,13 @@ $(call inherit-product-if-exists, vendor/openwsa/agent/openwsa-agent-prebuilts.m
 # staged beside them. Present unless the tree was staged with --no-microg.
 $(call inherit-product-if-exists, device/openwsa/openwsa_x86_64/microg/microg-prebuilts.mk)
 
-# The AOSP handheld baseline pulls in the NFC stack. A desktop product has no NFC
-# hardware, and ADR-0018 keeps phone-only user-space services out of the image, so
-# drop the app and its Cuttlefish overlay after every inherit has been evaluated.
-PRODUCT_PACKAGES := $(filter-out NfcNci cuttlefish_overlay_nfc,$(PRODUCT_PACKAGES))
+# The AOSP handheld baseline pulls in the NFC stack and the Bluetooth app. A desktop
+# product has neither radio: ADR-0018 keeps phone-only user-space services out of the
+# image. Bluetooth also crash-loops without a host HCI transport (crosvm only wires
+# the virtio-consoles to sinks), so every boot paid an ART abort plus a tombstone every
+# 25 s. Drop both apps after every inherit has been evaluated; the com.android.bt APEX
+# stays because framework-bluetooth.jar is on BOOTCLASSPATH.
+PRODUCT_PACKAGES := $(filter-out NfcNci cuttlefish_overlay_nfc Bluetooth,$(PRODUCT_PACKAGES))
 
 # Keep release builds Soong-only when RELEASE_SOONG_ONLY_CUTTLEFISH is enabled.
 ifeq ($(TARGET_PRODUCT),openwsa_x86_64)

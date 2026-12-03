@@ -75,6 +75,10 @@ pub struct RunConfig {
     pub host_ime: bool,
     pub clipboard_enabled: bool,
     pub mic_capture: bool,
+    /// 把 Windows 的 HTTP 代理同步给客机（默认关闭）。见 `bridge::PROXY_INFO`：
+    /// 客机经 slirp 只能到达 `10.0.2.2`，宿主代理必须在该网关上可连，否则全局
+    /// `http_proxy` 会让联机探测全部失败、网络停在“未验证”。
+    pub host_proxy: bool,
     pub restore: Option<PathBuf>,
     pub fixed_memory: bool,
     pub trim_devices: bool,
@@ -116,6 +120,7 @@ impl Default for RunConfig {
             host_ime: true,
             clipboard_enabled: true,
             mic_capture: true,
+            host_proxy: false,
             restore: None,
             fixed_memory: false,
             trim_devices: false,
@@ -650,6 +655,7 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
             height,
             effective_dpi,
             cfg.clipboard_enabled,
+            cfg.host_proxy,
             notify::Notifier::new().map(Arc::new),
         );
         bridge::HostBridge::spawn(

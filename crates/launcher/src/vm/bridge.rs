@@ -453,13 +453,15 @@ pub struct BridgeEnv {
     pub window_height: u32,
     pub window_dpi: u32,
     pub clipboard_enabled: bool,
+    /// 是否把宿主代理下发给客机；关闭时 `PROXY_INFO` 恒为 disabled。
+    pub host_proxy: bool,
     pub notifier: Option<Arc<Notifier>>,
     pub staged_apk: Mutex<Option<PathBuf>>,
     pub staged_drops: Mutex<(u64, VecDeque<StagedDrop>)>,
 }
 
 impl BridgeEnv {
-    // 八个字段都是 `run` 里现成的独立值，包成中间结构只会多一层搬运。
+    // 九个字段都是 `run` 里现成的独立值，包成中间结构只会多一层搬运。
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         run_dir: Option<PathBuf>,
@@ -469,6 +471,7 @@ impl BridgeEnv {
         window_height: u32,
         window_dpi: u32,
         clipboard_enabled: bool,
+        host_proxy: bool,
         notifier: Option<Arc<Notifier>>,
     ) -> Self {
         Self {
@@ -479,6 +482,7 @@ impl BridgeEnv {
             window_height,
             window_dpi,
             clipboard_enabled,
+            host_proxy,
             notifier,
             staged_apk: Mutex::new(None),
             staged_drops: Mutex::new((0, VecDeque::new())),
@@ -508,7 +512,17 @@ impl BridgeEnv {
 
     #[cfg(test)]
     pub fn for_tests(clipboard_enabled: bool) -> Self {
-        Self::new(None, None, None, 480, 800, 240, clipboard_enabled, None)
+        Self::new(
+            None,
+            None,
+            None,
+            480,
+            800,
+            240,
+            clipboard_enabled,
+            false,
+            None,
+        )
     }
 
     pub(super) fn log_line(&self, file: &str, line: &str) {
@@ -1254,9 +1268,16 @@ pub fn handle_control_request(line: &str, state: &Mutex<BridgeState>, env: &Brid
             format!("{{\"ok\":{ok}}}\n")
         }
         "PROXY_INFO" => {
+            // 客机到宿主只有 slirp 的 10.0.2.2 一跳；宿主代理没监听在可达地址时，
+            // 把 http_proxy 写进客机会让全部联机探测改走这条死路，网络停在“未验证”。
+            // 所以默认不下发，只有显式 `--host-proxy` 才同步。
+            if !env.host_proxy {
+                return "{\"ok\":true,\"enabled\":false,\"server\":\"\",\"transport\":\"ethernet\"}\n"
+                    .to_string();
+            }
             let (enabled, server) = query_host_proxy_settings();
             format!(
-                "{{\"ok\":true,\"enabled\":{},\"server\":{},\"transport\":\"wifi_unmetered\"}}\n",
+                "{{\"ok\":true,\"enabled\":{},\"server\":{},\"transport\":\"ethernet\"}}\n",
                 enabled,
                 json_escape(&server)
             )
@@ -2001,6 +2022,18 @@ mod tests {
         assert!(reply.starts_with("{\"ok\":true,\"locale\":"), "{reply}");
         assert!(reply.contains("\"timezone\":"), "{reply}");
         assert!(reply.ends_with("}\n"), "{reply}");
+    }
+
+    #[test]
+    fn proxy_info_is_disabled_unless_the_host_asks_for_it() {
+        // 客机只能经 slirp 的 10.0.2.2 到宿主；默认下发宿主代理会让联机探测
+        // 改走死路（第五批第 18 项），所以只有 --host-proxy 才允许同步。
+        let state = Mutex::new(BridgeState::default());
+        let env = BridgeEnv::for_tests(false);
+        let reply = handle_control_request("{\"op\":\"PROXY_INFO\"}\n", &state, &env);
+        assert!(reply.contains("\"enabled\":false"), "{reply}");
+        assert!(reply.contains("\"server\":\"\""), "{reply}");
+        assert!(reply.contains("\"transport\":\"ethernet\""), "{reply}");
     }
 
     #[test]

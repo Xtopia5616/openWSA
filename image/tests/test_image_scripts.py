@@ -472,5 +472,25 @@ class CameraBridgeCmdlineTests(unittest.TestCase):
         self.assertIn("must not set v4l2loopback.card_label", script)
 
 
+class DesktopAppPruningTests(unittest.TestCase):
+    """Phone-only apps that ADR-0018 keeps out of the desktop image."""
+
+    def test_product_drops_the_bluetooth_app(self) -> None:
+        # com.android.bluetooth aborts every 25 s without a host HCI transport
+        # (hci_hal_impl_android.cc: "Can't start HAL"); see batch 7 notes.
+        mk = (IMAGE_DIR / "device/openwsa_x86_64/openwsa_x86_64.mk").read_text(encoding="utf-8")
+        filtered = [line for line in mk.splitlines() if "filter-out" in line]
+        self.assertTrue(filtered, "no PRODUCT_PACKAGES filter-out in the product makefile")
+        self.assertIn("Bluetooth", filtered[0])
+        # The com.android.bt APEX must stay: framework-bluetooth.jar is on BOOTCLASSPATH.
+        self.assertNotIn("com.android.bt", filtered[0])
+
+    def test_preflight_forbids_the_bluetooth_app(self) -> None:
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        forbidden = [line for line in script.splitlines() if "for forbidden_pkg in" in line]
+        self.assertTrue(forbidden)
+        self.assertIn("Bluetooth", forbidden[0])
+
+
 if __name__ == "__main__":
     unittest.main()

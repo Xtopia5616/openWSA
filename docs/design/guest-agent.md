@@ -31,7 +31,7 @@
 | `FOCUS_GET` | — | `{"ok":true,"focused_scanout":N}` |
 | `CLIPBOARD_GET` | — | `{"ok":true,"text":"…"}`；宿主禁用剪贴板时 `{"ok":false,"error":"clipboard_disabled"}` |
 | `CLIPBOARD_SET` | `text` | `{"ok":bool}` |
-| `PROXY_INFO` | — | `{"ok":true,"enabled":bool,"server":"…","transport":"wifi_unmetered"}` |
+| `PROXY_INFO` | — | `{"ok":true,"enabled":bool,"server":"…","transport":"ethernet"}`。宿主默认不同步代理，只有 `openwsa run --host-proxy` 才可能回 `enabled:true`；客机只经 slirp 的 `10.0.2.2` 到达宿主，代理不可达时全局 `http_proxy` 会让联机探测全部失败 |
 | `DISPLAY0_ALERT` | `package`,`title` | `{"ok":true,"id":N,"focused_scanout":N,"needs_fallback":bool}` |
 | `DISPLAY0_PENDING` | — | `{"ok":true,"alerts":[{"id":N,"package":"…","title":"…","timestamp_ms":N}]}` |
 | `DISPLAY0_DISMISS` | `id` | `{"ok":true,"removed":bool}` |
@@ -92,6 +92,8 @@
 ## 3.1 多窗口会话与帧流（[ADR-0022](../adr/0022-per-app-window-frame-transport.md)）
 
 多窗口模式（`openwsa run --window-mode multi`）下，每个应用窗口是一个宿主 Win32 窗口加客机一个**可信虚拟显示**。单窗口模式不涉及本节，帧仍走 gfxstream 直上屏。
+
+首发（M4）只启用单窗口（[ADR-0022](../adr/0022-per-app-window-frame-transport.md) 已接受，多窗口排到首发后）：本节是目标协议，`WindowHost` 与 `WINDOW_*` / `EVENT_POLL` / `FRAME_POLL` 尚未实现，宿主也没有 `--window-mode`。
 
 宿主 → 客机的即时事件沿用"客机发起"的既有模型：控制通道新增长轮询 `EVENT_POLL`，宿主一有事件立刻应答，避免 250 ms 的 `CMD_POLL` 节奏拖慢输入。
 
