@@ -334,6 +334,10 @@ class MicroGTests(unittest.TestCase):
         for package in {a["package"] for a in lock["assets"]}:
             self.assertIn(f'"{package}"', patch)
         self.assertEqual({a["install_as"] for a in lock["assets"]}, {"GmsCore.apk", "FakeStore.apk"})
+        # microG 0.3.18 的自检同时比较 GET_SIGNATURES 与 GET_SIGNING_CERTIFICATES 的摘要，
+        # 只伪造旧接口会让自检判签名不符；两个字段都必须替换。
+        self.assertIn("info.signingInfo = fakeSigningInfo;", patch)
+        self.assertIn("PackageManager.GET_SIGNING_CERTIFICATES", patch)
 
     def test_integration_xml_is_well_formed_and_consistent(self) -> None:
         import xml.etree.ElementTree as ET

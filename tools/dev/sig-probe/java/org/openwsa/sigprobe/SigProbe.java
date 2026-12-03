@@ -13,28 +13,37 @@ import android.widget.TextView;
 import java.security.MessageDigest;
 
 /**
- * 签名伪造范围的验收探针（第四、五批验收清单第 13、14 项）。
+ * 签名伪造范围的验收探针（第四、五批验收清单第 13、14 项，以及第 15 项的前提）。
  *
  * <p>对 {@code com.google.android.gms}（microG 的 GmsCore）、{@code com.android.vending}
- * （FakeStore）与自身各打印三组 SHA-256：
+ * （FakeStore）、{@code com.google.android.gsf} 与自身各打印以下 SHA-256：
  *
  * <ul>
- *   <li>{@code sig}：{@code PackageInfo.signatures}，也就是旧接口返回的证书。补丁生效时
- *       这里是包自己声明的 {@code fake-signature}；</li>
- *   <li>{@code signer}：{@code PackageInfo.signingInfo}，补丁刻意不动它，应始终是磁盘上
- *       的真实证书；</li>
- *   <li>{@code fake}：包元数据里 {@code fake-signature} 声明的证书，用来核对
- *       {@code sig} 是否真的换成它。</li>
+ *   <li>{@code legacy}：{@code PackageInfo.signatures}，旧接口返回的证书；</li>
+ *   <li>{@code signing}：{@code PackageInfo.signingInfo} 的证书链（单签名者是
+ *       {@code getSigningCertificateHistory()}，多签名者是 {@code getApkContentsSigners()}）；</li>
+ *   <li>{@code fake}：包元数据里 {@code fake-signature} 声明的证书。</li>
  * </ul>
  *
- * <p>本应用自己也在清单里声明了同一个 {@code fake-signature} 元数据与
- * {@code android.permission.FAKE_PACKAGE_SIGNATURE} 权限。它不是系统特权应用，所以
- * {@code sig} 必须仍是它自己的调试证书——这条就是“补丁只对 microG 生效”的反证。
+ * <p>补丁生效时 microG 两个包的 {@code legacy} 与 {@code signing} 都必须等于 {@code fake}：
+ * microG 0.3.18 的自检把两个接口的摘要分别与 Google 证书比较，缺一个就判“签名伪造”不通过。
+ * 补丁不生效时两者都应是磁盘上的真实证书。
+ *
+ * <p>本应用自己也在清单里声明了 {@code fake-signature} 元数据与
+ * {@code android.permission.FAKE_PACKAGE_SIGNATURE} 权限。它不是系统特权应用，所以两个字段
+ * 必须仍是它自己的调试证书——这条就是“补丁只对 microG 生效”的反证。
  *
  * <p>结果同时写 logcat（tag {@code OpenWSASig}）与界面，便于用 logcat 或截图取证。
  */
 public class SigProbe extends Activity {
     private static final String TAG = "OpenWSASig";
+
+    /** 这三个包的 legacy 与 signing 都必须是 fake-signature 声明的证书。 */
+    private static final String[] SPOOFED = {
+        "com.google.android.gms",
+        "com.android.vending",
+        "com.google.android.gsf",
+    };
 
     private static final String[] TARGETS = {
         "com.google.android.gms",
@@ -71,14 +80,31 @@ public class SigProbe extends Activity {
 
     private String report(String pkg) {
         PackageManager pm = getPackageManager();
-        String legacy = "<none>";
-        String signer = "<none>";
-        String fake = "<none>";
+        String legacy = "none";
+        String signing = "none";
+        String fake = "none";
+        boolean multi = false;
+        boolean past = false;
+        String error = null;
         try {
-            PackageInfo info = pm.getPackageInfo(
-                    pkg, PackageManager.GET_SIGNATURES | PackageManager.GET_META_DATA);
+            PackageInfo info = pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES
+                    | PackageManager.GET_SIGNING_CERTIFICATES | PackageManager.GET_META_DATA);
             if (info.signatures != null && info.signatures.length > 0) {
                 legacy = sha256(info.signatures[0]);
+            }
+            SigningInfo signingInfo = info.signingInfo;
+            if (signingInfo != null) {
+                multi = signingInfo.hasMultipleSigners();
+                past = signingInfo.hasPastSigningCertificates();
+                Signature[] signers = multi
+                        ? signingInfo.getApkContentsSigners()
+                        : signingInfo.getSigningCertificateHistory();
+                if (signers != null && signers.length > 0) {
+                    signing = sha256(signers[0]);
+                    if (signers.length > 1) {
+                        signing += "+" + (signers.length - 1);
+                    }
+                }
             }
             if (info.applicationInfo != null && info.applicationInfo.metaData != null) {
                 Object value = info.applicationInfo.metaData.get("fake-signature");
@@ -86,33 +112,40 @@ public class SigProbe extends Activity {
                     fake = sha256(new Signature(String.valueOf(value)));
                 }
             }
+        } catch (PackageManager.NameNotFoundException e) {
+            // gsf 不一定编入镜像；缺它不算失败，其余包缺失要显式报出来。
+            error = "com.google.android.gsf".equals(pkg) ? "SKIP" : "MISSING";
         } catch (Exception e) {
-            legacy = "ERR:" + e.getClass().getSimpleName() + ":" + e.getMessage();
+            error = "ERR:" + e.getClass().getSimpleName() + ":" + e.getMessage();
         }
-        try {
-            PackageInfo info = pm.getPackageInfo(
-                    pkg, PackageManager.GET_SIGNING_CERTIFICATES);
-            SigningInfo signing = info.signingInfo;
-            if (signing != null) {
-                Signature[] signers = signing.hasMultipleSigners()
-                        ? signing.getApkContentsSigners()
-                        : signing.getSigningCertificateHistory();
-                if (signers != null && signers.length > 0) {
-                    signer = sha256(signers[0]);
-                    if (signers.length > 1) {
-                        signer += "+" + (signers.length - 1);
-                    }
-                }
-            }
-        } catch (Exception e) {
-            signer = "ERR:" + e.getClass().getSimpleName() + ":" + e.getMessage();
+
+        String verdict;
+        if (error != null) {
+            verdict = error;
+        } else if (isSpoofedTarget(pkg)) {
+            // microG 的包：两个接口都必须是声明的假证书，且没有多签名/轮换历史。
+            boolean ok = legacy.equals(fake) && signing.equals(fake) && !multi && !past;
+            verdict = ok ? "OK" : "MISMATCH";
+        } else {
+            // 探针自己：两个接口都必须仍是真实证书，不能被补丁碰到。
+            boolean ok = legacy.equals(signing) && !legacy.equals(fake);
+            verdict = ok ? "OK" : "MISMATCH";
         }
-        if (!legacy.startsWith("ERR") && legacy.equals(fake)) {
-            legacy += " (=fake)";
-        }
-        String line = "PKG " + pkg + " sig=" + legacy + " signer=" + signer + " fake=" + fake;
+
+        String line = "PKG " + pkg + " verdict=" + verdict
+                + " legacy=" + legacy + " signing=" + signing
+                + " multi=" + multi + " past=" + past + " fake=" + fake;
         Log.i(TAG, line);
         return line;
+    }
+
+    private static boolean isSpoofedTarget(String pkg) {
+        for (String spoofed : SPOOFED) {
+            if (spoofed.equals(pkg)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String sha256(Signature signature) {

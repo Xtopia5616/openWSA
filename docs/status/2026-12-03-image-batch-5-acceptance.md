@@ -35,8 +35,8 @@
 | 11 | 现有回归 | **基本通过**。冷启动 19.26 s / 19.52 s（compact 432×960@192，与 dist7 的 19.2 s 一致）；`openwsa status` 为 `ime_ready=true`、`accessibility=true`、`notification=true`、`native_bridge=libberberis_arm64.so`；SAF 探针 `SAF_READ_OK:openwsa share probe`、`SAF_WRITE_OK`（宿主共享目录里的 `hello.txt` 被改写）；ARM64 探针 `ABI: arm64-v8a`、`WORKLOAD: 60000299994`；`openwsa location` 的客机侧生效未确认 |
 | 12 | 补丁与构建 | **通过**（构建期）：`applied-patches.txt` 记录 `9b92f649…`，`source-manifest.xml` 无 `-dirty` |
 | 13 | microG 安装 | **通过**。`codePath=/system_ext/priv-app/GmsCore`、`versionName=0.3.18.252432`、`primaryCpuAbi=x86_64`、`privateFlags` 含 `PRIVILEGED`/`SYSTEM_EXT`；`INSTALL_LOCATION_PROVIDER` 与 `FAKE_PACKAGE_SIGNATURE` 均 `granted=true`；FakeStore 在 `/system_ext/priv-app/FakeStore` |
-| 14 | 签名伪造只对 microG 生效 | **通过**。`tools/dev/sig-probe` 实测：`com.google.android.gms` 与 `com.android.vending` 的 `signatures` 都是 `f0fd6c5b…`（=包内 `fake-signature`），`signingInfo` 仍是 microG 证书 `9bd06727…`；探针自己声明了同样的元数据与权限，但 `sig == signer`（真实调试证书），没有被伪造 |
-| 15 | microG 自检 | **部分通过**。自检页“microG 服务已安装”“伴侣/Play 商店已安装”“已授予权限（前后台定位）”都是勾；“系统签名伪造”与“包含正确签名”两项未勾（见下） |
+| 14 | 签名伪造只对 microG 生效 | **通过**（旧补丁）。`tools/dev/sig-probe` 实测：`com.google.android.gms` 与 `com.android.vending` 的 `signatures` 都是 `f0fd6c5b…`（=包内 `fake-signature`），`signingInfo` 仍是 microG 证书 `9bd06727…`；探针自己声明了同样的元数据与权限，但 `sig == signer`（真实调试证书），没有被伪造。2026-12-04 起 `signingInfo` 也一并替换，见第 15 项后的修订说明 |
+| 15 | microG 自检 | **部分通过**（旧补丁）。自检页“microG 服务已安装”“伴侣/Play 商店已安装”“已授予权限（前后台定位）”都是勾；“系统签名伪造”与“包含正确签名”两项未勾（见下）。2026-12-04 已改补丁，待重建镜像后复测 |
 | 16 | 定位提供程序 | **通过**。`dumpsys location` 里 network 与 fused 提供程序都绑定到 `com.google.android.gms`（`org.microg.gms.location.provider.*`）；`openwsa location 31.2304,121.4737` 之后 `dumpsys location` 出现 `last location=Location[gps 31.230400,121.473700 hAcc=5.0 … mock]`，宿主下发的模拟定位已落到客机 |
 | 17 | 空闲 CPU 与工作集 | **未达标**。见下 |
 | 18 | 联网验证 | **基本通过**。三个 URL 已写入且运行期生效：`NetworkMonitor/100: checkAndRenewResourceConfig: update captive portal {http,https,fallback} urls to [...]` 逐个打印了 miui/hicloud 地址；DNS 解析成功（`PROBE_DNS connect.rom.miui.com … OK`）。探测本身失败，因为客机的全局代理是宿主下发的 `10.0.2.2:7897`，从客机连不上（`Failed to connect to /10.0.2.2:7897`），所以网络没有 `VALIDATED`；这属于宿主代理环境，不是镜像问题 |
@@ -97,12 +97,31 @@ v4l2_open:v4l2 open /dev/video10 640x480 failed errno=13
 
 安装、伴侣、前后台定位权限都是勾，而“系统签名伪造”与“microG 服务/伴侣包含正确签名”没勾。
 这与第 14 项的探针结果并不矛盾：探针读的是 `PackageInfo.signatures`（补丁替换的对象），microG 0.3.18 的自检读的是
-`PackageInfo.signingInfo`（补丁刻意不动，保持 microG 真实证书）。也就是说受限签名伪造只覆盖了旧接口，
+`PackageInfo.signingInfo`（当时的补丁刻意不动，保持 microG 真实证书）。也就是说受限签名伪造只覆盖了旧接口，
 凡是用 `signingInfo` 校验的调用方仍会看到 microG 证书。
 
 要不要把 `signingInfo` 也一起伪造是设计取舍（ADR-0021 的“只替换 signatures、保留 signingInfo”是有意为之，
 好处是系统与其他应用仍能识别真实签名）。在决定之前，第 15 项按“部分通过”记；用旧接口校验的 Play 服务客户端
 不受影响。
+
+#### 2026-12-04 修订：`signingInfo` 一并伪造
+
+看过 microG 0.3.18 的自检源码后，这个取舍没有中间选项：`RomSpoofSignatureChecks.addSystemSpoofsSignature()`
+与 `InstalledPackagesChecks.addPackageSignedResult()` 都要求同一个 `GMS_PACKAGE_SIGNATURE_SHA1` 同时等于
+`PackageUtils.firstSignatureDigest(..., true)` 与 `(..., false)` 的结果；`true` 走
+`GET_SIGNING_CERTIFICATES`，读 `signingInfo.getSigningCertificateHistory()[0]`，`false` 走 `GET_SIGNATURES`。
+只替换旧接口时前一项必然失败，两项检查因此都判阴性——第 15 项不可能靠“部分通过”收敛。假证书本身也对得上：
+microG 的 `fake_signature` 资源是一张 SHA-1 为 `38918a45…`、SHA-256 为 `f0fd6c5b…` 的证书，正好是
+`GMS_PACKAGE_SIGNATURE_SHA1` 与探针第 14 项看到的 `signatures`。
+
+所以补丁扩到 `signingInfo`：同一守卫（三个包名、系统特权、单一签名者为 microG 发布证书）下，
+`PackageInfo.signatures` 与 `PackageInfo.signingInfo` 各自只在调用方请求时替换；`signingInfo` 用同一份假证书
+重建为单签名、无轮换历史，公钥由假证书导出。真实 `SigningDetails` 仍留在 `PackageStateInternal`，
+签名权限与 `checkSignatures` 继续按 microG 证书判定；变化的只是公开 API 的可观察结果。
+ADR-0021 已按此更新，`tools/dev/sig-probe` 也改为同时核对两个字段（microG 必须都等于 `fake-signature`，
+探针自己必须都等于真实证书）。
+
+待下一次镜像构建后复测第 14、15 项：探针应输出 `verdict=OK`，自检页两项应转为勾选。
 
 ### 4. 新增显示窗口全黑（第 6 项）
 
@@ -131,7 +150,7 @@ v4l2_open:v4l2 open /dev/video10 640x480 failed errno=13
 
 - **`openwsa location` 的客机侧生效**：下发后代理没有在 20 秒内回报，命令通道也在同一时刻静默，未确认坐标；SAF 与 ARM64 已补测通过（见第 11 项）。
 - **第 18 项的 `VALIDATED`**：启动器没有 `--net`，没有可用网络。
-- **第 15 项的两项签名检查**：等 `signingInfo` 是否一并伪造的决定。
+- **第 15 项的两项签名检查**：已决定一并伪造 `signingInfo`（见上），补丁与探针都已改，待下一次镜像构建后复测。
 
 ## 验收工具与流程
 
@@ -143,7 +162,7 @@ v4l2_open:v4l2 open /dev/video10 640x480 failed errno=13
 
 `tools/m0/console.py` 的 `run` 也改了：命令与结束标记合并成一行发送，没看到开始标记就整行重发，结束标记缺失时短重发；串口读取线程退出或读到 EOF 时打印原因。8250 的输入侧没有流控，按原来的“命令一行、结束标记一行”写，标记经常整行丢，只能等超时。
 
-新增 `tools/dev/sig-probe/`：一个只依赖公开 API 的探针 APK，打印 microG 包与自身的 `PackageInfo.signatures`、`signingInfo` 与 `fake-signature` 元数据的 SHA-256，用来核对第 14 项。装机走 `openwsa install`，结果从 `logcat -s OpenWSASig` 取。
+新增 `tools/dev/sig-probe/`：一个只依赖公开 API 的探针 APK，打印 microG 包与自身的 `PackageInfo.signatures`、`signingInfo` 与 `fake-signature` 元数据的 SHA-256，并按包给出 `verdict`：microG 两个包要求两个字段都等于 `fake`（单签名、无轮换历史），探针自己要求两个字段相等且不等于 `fake`。用来核对第 14 项与第 15 项的前提。装机走 `openwsa install`，结果从 `logcat -s OpenWSASig` 取。
 
 另外记录两个与本轮改动无关的现象：`droid.bluetooth` 一直在 `SIGABRT` 重启（上一版镜像同样如此，`lead-accept4` 的 logcat 里有 890 行），`/sys/module/v4l2loopback/parameters/card_label` 这个参数在 0.12.7 里不存在（命令行传了，模块忽略，只影响卡片名）。
 
@@ -151,7 +170,7 @@ v4l2_open:v4l2 open /dev/video10 640x480 failed errno=13
 
 1. 语言修复已进源码（代理清单加 `WRITE_SETTINGS`、白名单同步、异常打根因），随下一次镜像构建生效；在那之前本地验收可以继续用“平台签名覆盖安装”的办法。
 2. 摄像头视频流：已选定按节点权限方案处理（`ueventd.rc` 把 `/dev/video10` 放开到 0666，SELinux neverallow 豁免仍是写入门），随下一次镜像改动生效，见[摄像头视频流的 SELinux 方案](2026-12-03-camera-stream-selinux.md)；厂商辅助进程持写端留在后续加固。
-3. 决定签名伪造是否覆盖 `signingInfo`：不覆盖时 microG 自检与所有用 `signingInfo` 的客户端都会判签名不符；覆盖则 ADR-0021 里“系统仍能识别真实签名”的边界消失。要么接受第 15 项部分通过，要么改补丁并重写 ADR。
+3. 签名伪造已扩到 `signingInfo`（2026-12-04，见第 15 项后的修订说明）：下一次镜像构建后跑 `sig-probe`，确认 microG 两个包的 `signatures` 与 `signingInfo` 都等于 `fake-signature`、探针自己仍等于真实证书，并确认 microG 自检的两项签名检查转为勾选。ADR-0021 已同步。
 4. 单独立项查 gfxstream 运行期新增 scanout 全黑的问题。
 5. 单独立项查 2D 后端 `surfaceflinger` 起不来的回归。
 6. 用 `--no-microg` 构建同源代码，在相同显示配置下复测空闲 CPU 与工作集，给第 17 项一个可比结论。
