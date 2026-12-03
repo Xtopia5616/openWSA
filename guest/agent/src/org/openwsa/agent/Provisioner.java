@@ -184,7 +184,14 @@ final class Provisioner {
             regionDone = true;
             Log.i(Agent.TAG, "region applied: locale=" + tag + " timezone=" + zone);
         } catch (ReflectiveOperationException | RuntimeException e) {
-            Log.w(Agent.TAG, "region apply failed: " + e);
+            // The reflection wrapper hides the interesting part: log the root cause and the tag
+            // that was rejected, so a failed locale call can be diagnosed from logcat alone.
+            Throwable cause = e;
+            while (cause.getCause() != null && cause.getCause() != cause) {
+                cause = cause.getCause();
+            }
+            Log.w(Agent.TAG, "region apply failed: " + e + " cause=" + cause
+                    + " locale=" + tag + " timezone=" + zone);
             if (++regionAttempts >= REGION_MAX_ATTEMPTS) {
                 regionDone = true;
             }

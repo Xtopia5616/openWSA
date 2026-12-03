@@ -28,15 +28,15 @@
 | 4 | loopback 节点 | **通过**。`/dev/video10` 为 `crw-rw---- system camera`；`v4l2loopback` 与 `v4l2_tpg` 已加载；`exclusive_caps=Y,N,…`、`video_nr=10,-1,…` |
 | 5 | `dumpsys media.camera` | **通过**。没有生产者时 2282 行输出里没有 `video10`/`external` |
 | 6 | 扩展屏 | **部分通过**。`settings get secure mirror_built_in_display=0`；`openwsa display add` 后新增显示为 desktop-first（`Display 3 is desktop-first and needs a default desk`），应用在该显示上启动且不再被 `canHostTasks=false` 拒绝。**但新增显示的窗口整幅全黑**，画面没有呈现 |
-| 7 | 区域设置 | **部分通过**。`persist.sys.timezone=Asia/Shanghai`；语言没有生效：`logcat` 里 `W OpenWSA: region apply failed: java.lang.reflect.InvocationTargetException` 出现三次后放弃，`settings get system system_locales` 为 `null`，`persist.sys.locale` 为空 |
+| 7 | 区域设置 | **通过**（修复后）。`persist.sys.timezone=Asia/Shanghai`，`settings get system system_locales=zh-CN`，界面变中文，`logcat` 有 `I OpenWSA: region applied: locale=zh-CN timezone=Asia/Shanghai`。镜像里的代理版本仍会失败，见下面“区域语言”一节；修复已在源码里，用平台签名覆盖安装验证通过 |
 | 8 | 锁屏与休眠 | **通过**。`logcat` 里 `ShellDesktopMode … keyguardLocked=false`，`dumpsys window` 抓到 `mKeyguardOccluded=false`；`stay_on_while_plugged_in=1`、`screen_off_timeout=1800000`；截图里没有锁屏 |
-| 9 | 语言包 | **部分通过**。`ro.product.locale=en-US`；宿主为中文时界面仍是英文，原因同第 7 项 |
+| 9 | 语言包 | **通过**（修复后）。`ro.product.locale=en-US`；宿主为中文时系统界面变中文（“图库”“microG 设置”“自我检查”），前提同第 7 项 |
 | 10 | 摄像头视频流（客机侧） | **失败**。`am broadcast … CAMERA_STREAM … source test` 返回 `v4l2_open:v4l2 open /dev/video10 640x480 failed errno=13`（EACCES） |
 | 11 | 现有回归 | **部分通过**。冷启动 20.68 s（compact 432×960@192，与 dist7 的 19.2 s 同量级）；`openwsa status` 为 `ime_ready=true`、`accessibility=true`、`notification=true`、`native_bridge=libberberis_arm64.so`、`display_count=3`；SAF 与 Digitalis ARM64 探针这轮没有重跑 |
 | 12 | 补丁与构建 | **通过**（构建期）：`applied-patches.txt` 记录 `9b92f649…`，`source-manifest.xml` 无 `-dirty` |
 | 13 | microG 安装 | **通过**。`codePath=/system_ext/priv-app/GmsCore`、`versionName=0.3.18.252432`、`primaryCpuAbi=x86_64`、`privateFlags` 含 `PRIVILEGED`/`SYSTEM_EXT`；`INSTALL_LOCATION_PROVIDER` 与 `FAKE_PACKAGE_SIGNATURE` 均 `granted=true`；FakeStore 在 `/system_ext/priv-app/FakeStore` |
 | 14 | 签名伪造只对 microG 生效 | **通过**。`tools/dev/sig-probe` 实测：`com.google.android.gms` 与 `com.android.vending` 的 `signatures` 都是 `f0fd6c5b…`（=包内 `fake-signature`），`signingInfo` 仍是 microG 证书 `9bd06727…`；探针自己声明了同样的元数据与权限，但 `sig == signer`（真实调试证书），没有被伪造 |
-| 15 | microG 自检 | **未完成**。宿主侧抓窗口失败（见下），没有读到自检页 |
+| 15 | microG 自检 | **部分通过**。自检页“microG 服务已安装”“伴侣/Play 商店已安装”“已授予权限（前后台定位）”都是勾；“系统签名伪造”与“包含正确签名”两项未勾（见下） |
 | 16 | 定位提供程序 | **部分通过**。`dumpsys location` 里 network 与 fused 提供程序都绑定到 `com.google.android.gms`（`org.microg.gms.location.provider.*`）；`openwsa location` 下发后代理没有在 20 秒内回报，未确认客机侧读到坐标 |
 | 17 | 空闲 CPU 与工作集 | **未达标**。见下 |
 | 18 | 联网验证 | **部分通过**。`captive_portal_http_url=http://connect.rom.miui.com/generate_204`、`https_url=https://connect.rom.miui.com/generate_204`、`fallback_url=http://connectivitycheck.platform.hicloud.com/generate_204`。本次启动器没有 `--net`，没有真实网络，`VALIDATED` 无法核对；`connectivity probes set` 只在首启写一次，这次是第三次启动，日志里没有这行属于预期 |
@@ -45,15 +45,39 @@
 
 ## 失败项与根因
 
-### 1. 区域语言（第 7、9 项）
+### 1. 区域语言（第 7、9 项）：已定位并修好，镜像里还是旧代理
 
-时区生效、语言没生效。代理的三次尝试都在 `LocaleManager.setSystemLocales(LocaleList)` 的反射调用里抛
-`InvocationTargetException`，日志只打了异常类型，没有打 `getCause()`，所以框架侧的真实原因还没定住。已排除的：
+镜像自带的代理两次启动都在 `LocaleManager.setSystemLocales(LocaleList)` 的反射调用里失败，日志只有
+`W OpenWSA: region apply failed: java.lang.reflect.InvocationTargetException`，没有原因。给 catch 补上根因后复现，拿到：
 
-- `CHANGE_CONFIGURATION`、`SET_TIME_ZONE` 两项特权权限在 `dumpsys package org.openwsa.agent` 里都是 `granted=true`，白名单没有问题；
-- 白名单里也有这两项，`system_server` 没有报未列入白名单的权限。
+```text
+W OpenWSA : region apply failed: java.lang.reflect.InvocationTargetException
+        cause=android.os.RemoteException: Remote stack trace:
+            at com.android.server.am.ActivityManagerService.enforceWriteSettingsPermission(ActivityManagerService.java:15880)
+            at com.android.server.am.ActivityManagerService.updatePersistentConfigurationWithAttribution(ActivityManagerService.java:15832)
+            at com.android.server.am.ActivityManagerService.updatePersistentConfiguration(ActivityManagerService.java:15824)
+ locale=zh-CN timezone=Asia/Shanghai
+```
 
-下一步：在 `Provisioner.applyRegionOnce` 的 `catch` 里打出 `e.getCause()`（或改成 `Log.w(TAG, "…", e)`），再用同样方法重跑一次就能定位是 `IllegalArgumentException`（语言不在系统支持列表）还是 `SecurityException`。改动只涉及代理 APK，可以本地重编、平台密钥签名后 `pm install -r` 覆盖验证，不必重编镜像。
+`setSystemLocales` 最终走 `ActivityManager.updatePersistentConfiguration`，除了 `CHANGE_CONFIGURATION`
+还要过 `enforceWriteSettingsPermission` 的 `WRITE_SETTINGS` app-op。代理只声明了 `WRITE_SECURE_SETTINGS`，
+没有声明 `WRITE_SETTINGS`，app-op 是 `default`，于是被拒；时区走 `AlarmManager.setTimeZone`，不受影响，
+所以表现为“时区对、语言不对”。`CHANGE_CONFIGURATION` 与 `SET_TIME_ZONE` 本身都已 `granted=true`，
+白名单没有问题，前一轮的猜测可以排除。
+
+修法：清单加 `android.permission.WRITE_SETTINGS`，并把同名项加进 `privapp-permissions-openwsa-agent.xml`。
+验证不走云端重建：本地重编代理、用 AOSP 测试平台密钥（`tools/dev/saf-probe/keys/platform.*`）重签，
+经 `openwsa install` 覆盖安装后重启实例，`logcat` 出现
+
+```text
+I OpenWSA : region applied: locale=zh-CN timezone=Asia/Shanghai
+```
+
+`settings get system system_locales=zh-CN`，界面变中文：
+
+![覆盖安装修复后的中文界面](2026-12-03-image-batch-5-locale-zh.png)
+
+这些改动已进源码，下一次镜像构建会带上；当前 `.artifacts/image-batch5` 的镜像仍需覆盖安装才有语言。
 
 ### 2. 摄像头视频流（第 10 项）
 
@@ -63,15 +87,35 @@
 v4l2_open:v4l2 open /dev/video10 640x480 failed errno=13
 ```
 
-`errno=13` 是 EACCES，节点本身在（第 4 项通过）。代理进程的 `Groups: 1079 3003 9997 20039 50039` 里没有 `camera`（1006）：Android 9 之后 `CAMERA` 权限不再给进程加 `camera` 组，`/dev/video10` 的 `system:camera 0660` 因此打不开。这正是第四批记录里“写节点要改由厂商辅助进程完成”的退路，SELinux 那条 `allow … video_device` 也已经被 `neverallow` 拿掉。`logcat` 里 `avc: denied` 为 0，所以这次是 DAC 而不是 SEAndroid。
+`errno=13` 是 EACCES，节点本身在（第 4 项通过）。代理进程的 `Groups: 1079 3003 9997 20039 50039` 里没有 `camera`（1006）：Android 9 之后 `CAMERA` 权限不再给进程加 `camera` 组，`/dev/video10` 的 `system:camera 0660` 因此打不开。`logcat` 里 `avc: denied` 为 0，所以这次是 DAC 而不是 SEAndroid。这条与[摄像头视频流的 SELinux 方案](2026-12-03-camera-stream-selinux.md)里“靠 CAMERA 拿到 camera 组”的假设矛盾，已在该文补了实测更正；具体方案由相机那条线继续。
 
-结论：客机侧视频流在当前设计下不可用，要恢复必须引入一个属于 `camera` 组的厂商辅助进程（或改节点权限），两者都改镜像。
+### 3. microG 自检的两项签名检查（第 15 项）
 
-### 3. 新增显示窗口全黑（第 6 项）
+自检页截图：
+
+![microG 自检页](2026-12-03-image-batch-5-microg-selfcheck.png)
+
+安装、伴侣、前后台定位权限都是勾，而“系统签名伪造”与“microG 服务/伴侣包含正确签名”没勾。
+这与第 14 项的探针结果并不矛盾：探针读的是 `PackageInfo.signatures`（补丁替换的对象），microG 0.3.18 的自检读的是
+`PackageInfo.signingInfo`（补丁刻意不动，保持 microG 真实证书）。也就是说受限签名伪造只覆盖了旧接口，
+凡是用 `signingInfo` 校验的调用方仍会看到 microG 证书。
+
+要不要把 `signingInfo` 也一起伪造是设计取舍（ADR-0021 的“只替换 signatures、保留 signingInfo”是有意为之，
+好处是系统与其他应用仍能识别真实签名）。在决定之前，第 15 项按“部分通过”记；用旧接口校验的 Play 服务客户端
+不受影响。
+
+### 4. 新增显示窗口全黑（第 6 项）
 
 `display add` 之后客机侧一切正常（新增显示 desktop-first、`Settings` 在 display 3 上 `Displayed`、没有再触发 `canHostTasks=false` 回退），但该显示对应的 crosvm 窗口整幅全黑，连续两次截图一致；同一时刻 display 0 的窗口正常显示桌面且状态栏出现两条（两个显示的内容叠在一起）。看起来是 gfxstream 在运行期新增 scanout 的呈现没有接上，需要单独在 GPU 路径上查，与第四批的窗口管理改动无关。
 
-### 4. 空闲 CPU 与工作集（第 17 项）
+### 5. 2D 呈现起不来
+
+同一份镜像用 `--gpu 2d` 启动时，`surfaceflinger` 反复 `SIGABRT`，`init` 在 118 秒处报
+`process with updatable components 'surfaceflinger' exited 4 times before boot completed`，启动探测 120 秒超时。
+第 17 项原计划的“2D 对照”因此做不了，这也是这批镜像的一个回归：默认的 gfxstream 能起，2D 后端不行。
+需要单独定位是 desktop 产品配置还是 AIDL composer 的问题。
+
+### 6. 空闲 CPU 与工作集（第 17 项）
 
 同一实例上测得（16 逻辑核，2 vCPU / 3072 MiB 客机，compact 显示，gfxstream）：
 
@@ -85,10 +129,10 @@ v4l2_open:v4l2 open /dev/video10 640x480 failed errno=13
 
 ## 未完成项
 
-- **第 15 项 microG 自检页**：验收用的窗口抓取在 23:34 之后开始超时，`openwsa launch com.google.android.gms --display 0` 也被 `java.lang.RuntimeException: Failure from system` 拒绝，没有拿到自检页截图。microG 侧的客观证据（签名伪造、定位提供程序绑定、权限授予）已经单独取到，见第 13、14、16 项。
 - **第 19 项的拖拽缩放**：只核对了 `force_resizable_activities=1`，没有做窗口拖拽。
-- **第 11 项的 SAF、`openwsa location` 生效、Digitalis ARM64 探针**：这轮没有重跑；`location` 下发后代理 20 秒内没有回报，需要重试。
+- **第 11 项的 SAF、`openwsa location` 生效、Digitalis ARM64 探针**：这轮没有重跑；`location` 下发后代理 20 秒内没有回报，需要重试。冷启动已复测：compact 432×960@192 为 19.26 s / 19.52 s，与 dist7 的 19.2 s 一致。
 - **第 18 项的 `VALIDATED`**：启动器没有 `--net`，没有可用网络。
+- **第 15 项的两项签名检查**：等 `signingInfo` 是否一并伪造的决定。
 
 ## 验收工具与流程
 
@@ -106,8 +150,10 @@ v4l2_open:v4l2 open /dev/video10 640x480 failed errno=13
 
 ## 后续动作
 
-1. 代理 `Provisioner.applyRegionOnce` 打出 `getCause()`，本地重编代理、平台密钥重签后覆盖安装，定位并修掉语言设置失败。
+1. 语言修复已进源码（代理清单加 `WRITE_SETTINGS`、白名单同步、异常打根因），随下一次镜像构建生效；在那之前本地验收可以继续用“平台签名覆盖安装”的办法。
 2. 摄像头视频流：已选定按节点权限方案处理（`ueventd.rc` 把 `/dev/video10` 放开到 0666，SELinux neverallow 豁免仍是写入门），随下一次镜像改动生效，见[摄像头视频流的 SELinux 方案](2026-12-03-camera-stream-selinux.md)；厂商辅助进程持写端留在后续加固。
-3. 单独立项查 gfxstream 运行期新增 scanout 全黑的问题。
-4. 用 `--no-microg` 构建同源代码，在相同显示配置下复测空闲 CPU 与工作集，给第 17 项一个可比结论。
-5. 宿主窗口抓取在长时间运行后会超时（与客机无关的宿主侧问题），做 UI 验收时改用更稳的方式，或把抓图放到一次性进程里重试。
+3. 决定签名伪造是否覆盖 `signingInfo`：不覆盖时 microG 自检与所有用 `signingInfo` 的客户端都会判签名不符；覆盖则 ADR-0021 里“系统仍能识别真实签名”的边界消失。要么接受第 15 项部分通过，要么改补丁并重写 ADR。
+4. 单独立项查 gfxstream 运行期新增 scanout 全黑的问题。
+5. 单独立项查 2D 后端 `surfaceflinger` 起不来的回归。
+6. 用 `--no-microg` 构建同源代码，在相同显示配置下复测空闲 CPU 与工作集，给第 17 项一个可比结论。
+7. 第 19 项的拖拽缩放、第 11 项的 SAF/定位/ARM64 探针在第 2 条要改的镜像上一起补测。
