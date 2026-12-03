@@ -49,10 +49,11 @@ preflight  Run lunch and validate product/board variables, kernel cmdline, deskt
            invariants, staged copy sources, and module lists without starting a build.
            Pass --soong (or OPENWSA_PREFLIGHT_SOONG=1) on a full tree to run the
            full-tree verification: `m nothing` for the Kati/Soong dependency graph,
-           then the two fail-fast compiles that otherwise fail near the end of a
+           then the fail-fast compiles that otherwise fail near the end of a
            multi-hour build — `m system_ext_sepolicy.cil` (neverallow rules, e.g.
-           video_device) and `m services` (microG's presigned APKs and the
-           signature-spoofing patch). Pass --no-failfast (or
+           video_device), `m services` (microG's presigned APKs and the
+           signature-spoofing patch) and `m se_freeze_test` (new public policy
+           attributes against the frozen vendor API). Pass --no-failfast (or
            OPENWSA_PREFLIGHT_FAILFAST=0) to keep --soong zero-compile.
 build      Compile a Cuttlefish baseline (default) or openwsa_x86_64, and record the
            source manifest and SHA-256. Zero-byte build artifacts left by an
@@ -1014,11 +1015,13 @@ if [[ $action == preflight ]]; then
     fi
     if [[ $preflight_failfast == 1 ]]; then
         # A framework- or product-level mistake re-plans ~100k ninja steps and only
-        # shows up at the end of a multi-hour build. These two targets are the ones
-        # that did: a SELinux neverallow (2026-12-03, stopped at 99%) and microG's
-        # presigned APK checks. Both run in minutes on a warm out/.
-        printf 'Compiling fail-fast targets: SELinux policy and services...\n'
+        # shows up at the end of a multi-hour build. These anyway-cheap targets are the
+        # ones that did: a SELinux neverallow (2026-12-03, stopped at 99%), microG's
+        # presigned APK checks, and the vendor API freeze test (2026-12-04, stopped at
+        # 98% because a new public attribute is not in the frozen 202604 prebuilt).
+        printf 'Compiling fail-fast targets: SELinux policy, services and the freeze test...\n'
         m system_ext_sepolicy.cil
+        m se_freeze_test
         m services
     fi
     if [[ ${#patched_projects[@]} -gt 0 ]]; then

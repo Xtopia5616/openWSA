@@ -1,7 +1,36 @@
+diff --git a/prebuilts/api/202604/public/attributes b/prebuilts/api/202604/public/attributes
+index c510092..01b6d5c 100644
+--- a/prebuilts/api/202604/public/attributes
++++ b/prebuilts/api/202604/public/attributes
+@@ -517,3 +517,11 @@ starting_at_board_api(202604, `
+ attribute wrapfd_hal_domain;
+ expandattribute wrapfd_hal_domain false;
+ ') # starting_at_board_api(202604)
++
++starting_at_board_api(202604, `
++# OpenWSA: the platform image ships its own vendor implementation, so this attribute is
++# part of the 202604 public baseline instead of a new board API level. Upstream guards
++# such additions with starting_at_board_api(<next>) and bumps BOARD_API_LEVEL, which
++# also needs a matching prebuilt mapping; a self-contained product has no such mapping.
++attribute openwsa_camera_writer_domain;
++') # starting_at_board_api(202604)
+diff --git a/private/app.te b/private/app.te
+index a8a3c04..1c089dc 100644
+--- a/private/app.te
++++ b/private/app.te
+@@ -836,6 +836,7 @@ neverallow appdomain {
+ neverallow {
+     appdomain
+     -device_as_webcam
++    -openwsa_camera_writer_domain
+ } video_device:chr_file { read write };
+ 
+ # Prevent calling inotify on APKs. This can be used as a side channel
 diff --git a/public/attributes b/public/attributes
+index 68b7792..37b986c 100644
 --- a/public/attributes
 +++ b/public/attributes
-@@ -504,3 +504,9 @@
+@@ -504,3 +504,9 @@ expandattribute crosvm_domain false;
  # HALs that use wrapfds should use this attribute
  attribute wrapfd_hal_domain;
  expandattribute wrapfd_hal_domain false;
@@ -11,14 +40,3 @@ diff --git a/public/attributes b/public/attributes
 +# private/app.te the same way AOSP carves out the DeviceAsWebcam service. The
 +# attribute is set on the agent domain by device/openwsa/.../agent/sepolicy.
 +attribute openwsa_camera_writer_domain;
-diff --git a/private/app.te b/private/app.te
---- a/private/app.te
-+++ b/private/app.te
-@@ -836,6 +836,7 @@
- neverallow {
-     appdomain
-     -device_as_webcam
-+    -openwsa_camera_writer_domain
- } video_device:chr_file { read write };
- 
- # Prevent calling inotify on APKs. This can be used as a side channel

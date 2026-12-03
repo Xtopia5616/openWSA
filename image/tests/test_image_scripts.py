@@ -396,6 +396,8 @@ class MicroGTests(unittest.TestCase):
         gated = body.index("preflight_failfast == 1")
         self.assertLess(gated, body.index("m system_ext_sepolicy.cil"))
         self.assertLess(gated, body.index("m services"))
+        # The vendor API freeze test failed at 98% on 2026-12-04; it belongs here.
+        self.assertLess(gated, body.index("m se_freeze_test"))
 
     def test_cloud_build_preflight_asks_for_the_full_tree_verification(self) -> None:
         script = (IMAGE_DIR.parent / "tools" / "cloud" / "build-image.sh").read_text(encoding="utf-8")
