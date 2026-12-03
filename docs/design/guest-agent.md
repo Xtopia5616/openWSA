@@ -89,6 +89,27 @@
 路径语义：`<alias>/<相对路径>`；`alias` 必须是宿主 `--share` 明确授权的根，越权由宿主拒绝
 （`{"ok":false,"error":"…"}`），客机侧只做展示，不做信任判断。
 
+## 3.1 多窗口会话与帧流（[ADR-0022](../adr/0022-per-app-window-frame-transport.md)）
+
+多窗口模式（`openwsa run --window-mode multi`）下，每个应用窗口是一个宿主 Win32 窗口加客机一个**可信虚拟显示**。单窗口模式不涉及本节，帧仍走 gfxstream 直上屏。
+
+宿主 → 客机的即时事件沿用"客机发起"的既有模型：控制通道新增长轮询 `EVENT_POLL`，宿主一有事件立刻应答，避免 250 ms 的 `CMD_POLL` 节奏拖慢输入。
+
+| `op` | 通道 | 请求字段 | 应答 |
+|---|---|---|---|
+| `WINDOW_CREATE` | 控制（宿主命令） | `window_id`,`package`,`activity`（可空）,`width`,`height`,`dpi` | 执行后 `CMD_RESULT` 带 `display_id`；失败 `error=trusted_display_denied` 等，宿主据此把应用起回 `Display 0` |
+| `WINDOW_RESIZE` | 控制（宿主命令） | `window_id`,`width`,`height`,`dpi` | `VirtualDisplay.resize` 后 `CMD_RESULT` |
+| `WINDOW_CLOSE` | 控制（宿主命令） | `window_id` | 释放虚拟显示与帧队列后 `CMD_RESULT` |
+| `EVENT_POLL` | 控制（客机请求） | `wait_ms`（上限 50） | `{"ok":true,"events":[{"window_id":N,"kind":"pointer\|key\|wheel","…":…}]}`；无事件时等满 `wait_ms` 返回空数组 |
+| `FRAME_POLL` | 数据（客机请求） | `window_id`,`seq`,`wait_ms` | 有新帧：`{"ok":true,"seq":S,"bytes":N,"width":W,"height":H,"rect":[x,y,w,h],"stride":N}` + 紧随的载荷；无新帧：`{"ok":true,"bytes":0}`；宿主跟不上：同样返回 `bytes":0`，客机丢旧帧只留最新一帧 |
+
+- **像素格式**：`ImageReader` 的 `RGBA_8888`，字节序 R、G、B、A；宿主转成 32 位 DIB 直接贴。载荷只含 `rect` 覆盖的像素，行宽 `stride` 由客机给出。
+- **脏区**：代理按帧累积损坏矩形，能合并成一个矩形就合并，合并后面积超过整屏 60% 直接发整帧。全静态画面没有新帧，空载不占带宽。
+- **背压**：宿主呈现未完成时回 `bytes:0`，客机不重发同一帧；`seq` 单调递增，宿主丢掉跳号的旧帧。
+- **输入**：坐标是虚拟显示像素空间，`kind=pointer` 带 `action`（`down`/`move`/`up`）、`x`、`y`、`button`；`kind=key` 带 `keycode` 与 `down`；`kind=wheel` 带 `x`、`y`、`delta`。代理用 `INJECT_EVENTS` 带 `display_id` 注入。
+- **DPI 与缩放**：宿主窗口缩放时先只改窗口，攒到 100 ms 无变化或尺寸变化超过 10% 再发 `WINDOW_RESIZE`，避免拖动过程中反复重建虚拟显示。
+- **回退**：`WINDOW_CREATE` 失败、`FRAME_POLL` 连续 5 s 无帧、或代理断开，宿主把该应用起回 `Display 0`（现有 `DISPLAY0_ALERT` 机制不变）。
+
 ## 4. 客机组件
 
 | 组件 | 文件 | 职责 |
@@ -108,6 +129,7 @@
 | `V4l2Sink` / `CameraStream` | `V4l2Sink.java`、`CameraStream.java`、`jni/agentbridge.c` | v4l2loopback 输出端：JNI 协商格式并整帧写入；`CameraStream` 驱动 `host` 拉流或 `test` 色条 |
 | `CameraTestReceiver` | `CameraTestReceiver.java` | 在客机 shell 里启停视频流的广播入口，受 `android.permission.DUMP` 保护，用法见类注释 |
 | `Provisioner` | `Provisioner.java` | 首次启动设置默认输入法、通知监听、无障碍、代理 |
+| `WindowHost` | `WindowHost.java` | 多窗口：可信虚拟显示、`ImageReader` 取帧、脏区合并与帧队列、输入注入（[ADR-0022](../adr/0022-per-app-window-frame-transport.md)） |
 | `AgentReceiver` | `AgentReceiver.java` | `BOOT_COMPLETED` / 包变更广播入口 |
 | `Json` | `Json.java` | 基于 `org.json` 的收发辅助与转义 |
 
@@ -117,9 +139,13 @@
 ## 5. 权限与集成
 
 - 清单权限：`RECEIVE_BOOT_COMPLETED`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_SPECIAL_USE`、
-  `POST_NOTIFICATIONS`、`WRITE_SECURE_SETTINGS`、`BIND_NOTIFICATION_LISTENER_SERVICE`、
+  `POST_NOTIFICATIONS`、`WRITE_SECURE_SETTINGS`、`WRITE_SETTINGS`、`BIND_NOTIFICATION_LISTENER_SERVICE`、
   `BIND_ACCESSIBILITY_SERVICE`、`BIND_INPUT_METHOD`、`MANAGE_DOCUMENTS`、`INSTALL_PACKAGES`、
-  `QUERY_ALL_PACKAGES`、`INTERACT_ACROSS_USERS`、`REQUEST_INSTALL_PACKAGES`。
+  `QUERY_ALL_PACKAGES`、`INTERACT_ACROSS_USERS`、`REQUEST_INSTALL_PACKAGES`、
+  `ADD_TRUSTED_DISPLAY`（多窗口，[ADR-0022](../adr/0022-per-app-window-frame-transport.md)）、
+  `INJECT_EVENTS`（多窗口输入注入）。
+  `WRITE_SETTINGS` 是 `setSystemLocales` 路径上 `enforceWriteSettingsPermission` 的 app-op 要求，
+  缺它表现为"时区生效、语言不生效"（第五批验收第 7、9 项）。
 - 系统应用安装到 `/system/priv-app/OpenWSAAgent/`，平台签名，`android:sharedUserId` 不设；
   privileged 权限由 `privapp-permissions` 白名单放行。
 - SELinux：集成时在设备树 `sepolicy/` 里为代理域开放 vsock socket 与剪贴板、设置写入所需的
@@ -146,9 +172,10 @@ pwsh guest/agent/make-agent-disk.ps1        # 产物 guest/agent/build/openwsa-a
 1. 客机启动后代理自动运行，`STATUS_REPORT` 在宿主日志中可见，`PING` 协议名正确。
 2. 宿主输入法输入中文，客机聚焦输入框收到 `commitText` 文本。
 3. 宿主复制文本 → 客机剪贴板可粘贴；客机复制文本 → 宿主剪贴板可粘贴。
-4. `openwsa apps` 能看到客机应用清单；`openwsa launch <包名>` 在独立 scanout 显示上打开应用。
+4. `openwsa apps` 能看到客机应用清单；`openwsa launch <包名>` 在单窗口模式下打开主窗口，多窗口模式下每应用一个宿主窗口（[ADR-0022](../adr/0022-per-app-window-frame-transport.md)）。
 5. 客机通知出现在宿主 Windows 通知里。
 6. 权限弹窗落在 `Display 0` 时宿主收到 `DISPLAY0_ALERT`（`needs_fallback`）。
 7. 系统文件选择器能看到「OpenWSA 共享」，能浏览与读写 `--share` 授权的目录。
 8. `openwsa install <apk>` 经数据通道完成静默安装。
 9. 客机内 `settings get global http_proxy` 与宿主 `PROXY_INFO` 一致（宿主启用代理时）。
+10. 多窗口模式下应用窗口能拖拽缩放、键鼠可交互、关闭后虚拟显示释放；帧流 5 s 无帧时代理应把应用起回 `Display 0`。
