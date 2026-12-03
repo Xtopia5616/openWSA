@@ -88,6 +88,16 @@ fi
 # USE_CCACHE, and re-plans the whole build graph when either flips between runs.
 export OPENWSA_CCACHE=${OPENWSA_CCACHE:-1}
 
+# Two runs sharing out/ corrupt ninja's state and each other's zero-byte repair, and a
+# collision at the start of a paid instance hour wastes the whole run. Hold an exclusive
+# lock for the whole stage/preflight/build sequence; re-running after an interruption is
+# fine because the previous process is gone and the lock is free.
+exec 9>"$source_dir/.openwsa-build.lock"
+if ! flock -n 9; then
+    echo "another build is already running for $source_dir" >&2
+    exit 1
+fi
+
 stamp=$source_dir/.openwsa-staged
 if [[ -n $log ]]; then
     mkdir -p -- "$(dirname -- "$log")"

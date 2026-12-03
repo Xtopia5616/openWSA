@@ -424,6 +424,25 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(root.find("bool[@name='def_stay_on_while_plugged_in']").text, "true")
         self.assertEqual(tags["def_screen_off_timeout"], "integer")
 
+    def test_preflight_overlay_paths_mirror_the_overlay_tree(self) -> None:
+        # PRODUCT_PACKAGE_OVERLAYS maps overlay/<path> onto <source>/<path>, so a
+        # preflight entry that does not exist under the overlay root is both a typo and
+        # an AOSP path that will not be found: batch-8 spent a run on
+        # "packages/SettingsProvider/..." because the framework copy lives at
+        # frameworks/base/packages/SettingsProvider.
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        block = script.split("<<'OVERLAYS'\n", 1)[1].split("\nOVERLAYS", 1)[0]
+        root = IMAGE_DIR / "device/openwsa_x86_64/overlay"
+        checked = 0
+        for line in block.splitlines():
+            parts = line.split()
+            if not parts:
+                continue
+            self.assertEqual(len(parts), 3, line)
+            self.assertTrue((root / parts[0]).is_file(), parts[0])
+            checked += 1
+        self.assertGreaterEqual(checked, 3)
+
 
 class CameraStreamPolicyTests(unittest.TestCase):
     """The agent may write /dev/video10 only through the AOSP neverallow carve-out."""
