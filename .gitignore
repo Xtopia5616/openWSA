@@ -19,3 +19,7 @@ slirp_capture.pcap
 
 /vendor/
 /.cargo/config.toml
+
+# 本地验收脚本与临时输出
+/.work/
+/.work-robocopy.log

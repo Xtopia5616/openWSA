@@ -7,10 +7,10 @@
 # the build, which is resumable. image/aosp17.sh already removes empty build
 # artifacts left by a killed run, so this script does not repeat that.
 #
-# Preflight runs the fail-fast compiles by default (`m system_ext_sepolicy.cil`
-# and `m services`), so a SELinux neverallow or a broken microG prebuilt fails in
-# minutes instead of at the end of the build. Export OPENWSA_PREFLIGHT_FAILFAST=0
-# to skip them.
+# Preflight runs the fail-fast compiles as part of `--soong` (`m
+# system_ext_sepolicy.cil` and `m services`), so a SELinux neverallow or a broken
+# microG prebuilt fails in minutes instead of at the end of the build. Export
+# OPENWSA_PREFLIGHT_FAILFAST=0 to keep preflight zero-compile.
 #
 # Typical cloud use:
 #   tools/cloud/build-image.sh --source "$HOME/openwsa-aosp17" \
@@ -99,13 +99,11 @@ if [[ $force_stage == 1 || ! -f $stamp ]]; then
     [[ -z $agent_dir ]] || stage_args+=(--agent "$(realpath -m -- "$agent_dir")")
     [[ $no_microg == 0 ]] || stage_args+=(--no-microg)
     bash image/aosp17.sh stage "$source_dir" "$kernel_dist" "${stage_args[@]}"
-    preflight_args=(--soong)
-    # The two cheap compiles that otherwise fail hours into the build: SELinux
-    # neverallow rules and microG's presigned APK checks. Set
-    # OPENWSA_PREFLIGHT_FAILFAST=0 to skip them (e.g. while iterating on a tree
-    # that is known to break both).
-    [[ ${OPENWSA_PREFLIGHT_FAILFAST:-1} == 0 ]] || preflight_args+=(--failfast)
-    bash image/aosp17.sh preflight "$source_dir" "$product" "${preflight_args[@]}"
+    # --soong runs the full-tree verification, which includes the fail-fast compiles
+    # (SELinux neverallow, microG presigned APKs) before the long build.
+    # OPENWSA_PREFLIGHT_FAILFAST=0 keeps preflight zero-compile.
+    echo "preflight:   --soong"
+    bash image/aosp17.sh preflight "$source_dir" "$product" --soong
     date -Is >"$stamp"
     echo "stage and preflight recorded in $stamp"
 else

@@ -46,7 +46,7 @@ intel_pstate=disable cpuidle.off=1 cpufreq.default_governor=performance
 
 ## OpenWSA 设备树与自编内核接入
 
-[`device/openwsa_x86_64`](device/README.md) 已按 [ADR-0018](../docs/adr/0018-device-tree-desktop-and-hal.md) 切向桌面产品配置（`PRODUCT_CHARACTERISTICS := desktop`、`large_screen_common.mk`、自由窗口特性），采用 Cuttlefish PC Vendor 基底与 `com.android.hardware.sensors` 静态默认 APEX（解除对 20 路 `virtio-console` 与外部 `sensors-host.py` 的依赖），移除电话/NFC/生物识别等手机专属用户态服务，设置 `ro.vendor.disable_rename_eth0=true` 与 `DEVICE_VIRTWIFI_PORT := eth0` 去掉 `buried_eth0` 障碍，并同时预留 Digitalis `digitalis-prebuilts.mk` 与解耦客机桌面代理 `openwsa-agent-prebuilts.mk` 继承位（跳过 `phone` 过渡版云端构建，待云构建机恢复且放入 Digitalis 预编译包后合批执行一次云端构建）。`stage` 先在临时目录完成校验后再增量同步进 AOSP 源码树，内容未变化的文件保留原有时间戳（避免增量云端构建重复打包 `boot.img` / DLKM / `super.img`），并默认拒绝带 `-dirty` 后缀的内核；构建前先用 `preflight` 校验 `lunch` 变量、桌面/HAL/网络配置、已暂存 `PRODUCT_COPY_FILES` 源文件、内核命令行与第一阶段模块列表（在完整源码树上可加 `--soong` 执行 `m nothing` 零编译校验 Soong/Kati 依赖图）：
+[`device/openwsa_x86_64`](device/README.md) 已按 [ADR-0018](../docs/adr/0018-device-tree-desktop-and-hal.md) 切向桌面产品配置（`PRODUCT_CHARACTERISTICS := desktop`、`large_screen_common.mk`、自由窗口特性），采用 Cuttlefish PC Vendor 基底与 `com.android.hardware.sensors` 静态默认 APEX（解除对 20 路 `virtio-console` 与外部 `sensors-host.py` 的依赖），移除电话/NFC/生物识别等手机专属用户态服务，设置 `ro.vendor.disable_rename_eth0=true` 与 `DEVICE_VIRTWIFI_PORT := eth0` 去掉 `buried_eth0` 障碍，并同时预留 Digitalis `digitalis-prebuilts.mk` 与解耦客机桌面代理 `openwsa-agent-prebuilts.mk` 继承位（跳过 `phone` 过渡版云端构建，待云构建机恢复且放入 Digitalis 预编译包后合批执行一次云端构建）。`stage` 先在临时目录完成校验后再增量同步进 AOSP 源码树，内容未变化的文件保留原有时间戳（避免增量云端构建重复打包 `boot.img` / DLKM / `super.img`），并默认拒绝带 `-dirty` 后缀的内核；构建前先用 `preflight` 校验 `lunch` 变量、桌面/HAL/网络配置、已暂存 `PRODUCT_COPY_FILES` 源文件、内核命令行与第一阶段模块列表（在完整源码树上可加 `--soong` 做整树验证：先 `m nothing` 校验 Soong/Kati 依赖图，再编译 `m system_ext_sepolicy.cil` 与 `m services` 这两项失败快的目标，把 SELinux neverallow 与 microG 预签名 APK 的问题从全量编译末尾提前到几分钟内；`--no-failfast` 或 `OPENWSA_PREFLIGHT_FAILFAST=0` 让它保持零编译）：
 
 ```bash
 OPENWSA_DIGITALIS_SOURCE=1 bash image/aosp17.sh sync "$HOME/openwsa-aosp17"
@@ -110,7 +110,7 @@ bash image/kernel.sh sync "$HOME/openwsa-kernel"
 
 一次完整的云端构建、产物校验与 WHP 启动验收记录见 [2026-12-02 M2 云端构建](../docs/status/2026-12-02-m2-cloud-build.md)。
 
-无人值守的构建机建议用 [`tools/cloud/build-image.sh`](../tools/cloud/build-image.sh) 驱动：它先复核内核产物，再跑一次 `stage` 与 `preflight` 并把结果记到源码目录的 `.openwsa-staged`，之后执行 `build`；中断后重复同一条命令即可，`stage`/`preflight` 会被跳过，ninja 从已有 `out/` 继续。
+无人值守的构建机建议用 [`tools/cloud/build-image.sh`](../tools/cloud/build-image.sh) 驱动：它先复核内核产物，再跑一次 `stage` 与 `preflight` 并把结果记到源码目录的 `.openwsa-staged`，之后执行 `build`；中断后重复同一条命令即可，`stage`/`preflight` 会被跳过，ninja 从已有 `out/` 继续。它的 `preflight` 带 `--soong`，因此 SELinux neverallow 与 microG 预签名 APK 的问题在几分钟内失败，而不是在全量编译末尾；调试一棵已知这两项都坏的树时用 `OPENWSA_PREFLIGHT_FAILFAST=0` 恢复零编译。
 
 ```bash
 tools/cloud/build-image.sh --source "$HOME/openwsa-aosp17" \

@@ -381,18 +381,19 @@ class MicroGTests(unittest.TestCase):
 
     def test_preflight_failfast_compiles_the_targets_that_fail_late(self) -> None:
         script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
-        self.assertIn("--failfast", script)
+        self.assertIn("--no-failfast", script)
         self.assertIn("OPENWSA_PREFLIGHT_FAILFAST", script)
-        # Both compiles sit behind the flag: preflight without --failfast stays
-        # a cheap validation pass over lunch variables and the patch stack.
-        gated = script.index("preflight_failfast == 1")
-        self.assertLess(gated, script.index("m system_ext_sepolicy.cil"))
-        self.assertLess(gated, script.index("m services"))
+        # --soong selects the full-tree verification; a bare preflight still compiles
+        # nothing, so the cheap path stays cheap.
+        self.assertIn("preflight_failfast=$preflight_soong", script)
+        body = script[script.index("if [[ $action == preflight ]]"):]
+        gated = body.index("preflight_failfast == 1")
+        self.assertLess(gated, body.index("m system_ext_sepolicy.cil"))
+        self.assertLess(gated, body.index("m services"))
 
-    def test_cloud_build_turns_on_failfast_preflight(self) -> None:
+    def test_cloud_build_preflight_asks_for_the_full_tree_verification(self) -> None:
         script = (IMAGE_DIR.parent / "tools" / "cloud" / "build-image.sh").read_text(encoding="utf-8")
-        self.assertIn("preflight_args+=(--failfast)", script)
-        self.assertIn('"${preflight_args[@]}"', script)
+        self.assertIn('preflight "$source_dir" "$product" --soong', script)
 
 
 class OverlayTests(unittest.TestCase):
