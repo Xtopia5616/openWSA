@@ -24,7 +24,7 @@ sysctl --system
 
 ## 全量编译前的 fail-fast 检查（强制）
 
-框架或产品级改动会让 Soong 重新规划近十万步、跑一个半小时。下面三项各只要几分钟，**必须先在长编译之前单独跑完**，否则代价是一整轮全量编译：
+框架或产品级改动会让 Soong 重新规划近十万步、跑一个半小时。下面两项各只要几分钟，现在由 `image/aosp17.sh preflight --soong` 自动执行（脚本里的 failfast 段），`run-aosp-build.sh` 与 `tools/cloud/build-image.sh` 走的都是 `--soong`，正常构建不必手工再跑一遍。只有在跳过了 preflight 的场合才需要单独执行——续跑时 `.staged-ok` / `.openwsa-staged` 存在会跳过 stage 与 preflight，或手工只跑了不带 `--soong` 的 preflight：
 
 ```bash
 # 1. SELinux：video_device 之类的 neverallow 只有在策略编译时才暴露

@@ -804,10 +804,15 @@ if [[ $product == "$openwsa_product" ]]; then
         grep -Fq -- "$arg" <<< "$board_cmdline" ||
             die "BOARD_KERNEL_CMDLINE is missing $arg (ADR-0011)"
     done
-    for arg in v4l2loopback.exclusive_caps=1 v4l2loopback.video_nr=10 v4l2loopback.card_label=OpenWSA_Camera; do
+    for arg in v4l2loopback.exclusive_caps=1 v4l2loopback.video_nr=10; do
         grep -Fq -- "$arg" <<< "$board_cmdline" ||
             die "BOARD_KERNEL_CMDLINE is missing $arg (camera bridge)"
     done
+    # v4l2loopback 0.12.7 has no card_label parameter: the option is silently ignored,
+    # so requiring it only made the camera-bridge check look like it did something.
+    if grep -Fq -- v4l2loopback.card_label <<< "$board_cmdline"; then
+        die 'BOARD_KERNEL_CMDLINE must not set v4l2loopback.card_label: the kernel module has no such parameter'
+    fi
     ramdisk_modules=$(get_build_var BOARD_VENDOR_RAMDISK_KERNEL_MODULES)
     if grep -Eq '(^|[[:space:]])[^[:space:]]*/dummy-cpufreq\.ko($|[[:space:]])' <<< "$ramdisk_modules"; then
         die 'BOARD_VENDOR_RAMDISK_KERNEL_MODULES must not include dummy-cpufreq.ko (ADR-0011).'

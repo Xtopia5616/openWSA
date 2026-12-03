@@ -53,7 +53,12 @@ BOARD_KERNEL_CMDLINE += intel_pstate=disable cpuidle.off=1 cpufreq.default_gover
 # camera; video_nr=10 avoids /dev/video0, which external_camera_config.xml
 # conventionally ignores as an internal device. Keep in sync with
 # image/prepare-whp.py.
-BOARD_KERNEL_CMDLINE += v4l2loopback.exclusive_caps=1 v4l2loopback.video_nr=10 v4l2loopback.card_label=OpenWSA_Camera
+#
+# Do not add v4l2loopback.card_label: the kernel's v4l2loopback is 0.12.7, which has
+# no such parameter. The option was silently ignored while `aosp17.sh preflight`
+# insisted on it, so the check looked like it did something; the node keeps the
+# module's default name (batch 4/5 acceptance, 2026-12-03).
+BOARD_KERNEL_CMDLINE += v4l2loopback.exclusive_caps=1 v4l2loopback.video_nr=10
 
 # ARM64 native bridge (ADR-0004). Declaring the bridge architecture here is what
 # makes Soong build the arm64 guest world under /system/lib64/arm64 and append

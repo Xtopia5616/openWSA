@@ -340,9 +340,9 @@ def write_boot_files(
             "cpuidle.off=1",
             "cpufreq.default_governor=performance",
             # v4l2loopback options for the host camera bridge; keep in sync with BoardConfig.mk.
+            # No card_label: v4l2loopback 0.12.7 has no such parameter (see BoardConfig.mk).
             "v4l2loopback.exclusive_caps=1",
             "v4l2loopback.video_nr=10",
-            "v4l2loopback.card_label=OpenWSA_Camera",
         ):
             if argument not in cmdline.split():
                 cmdline = f"{cmdline} {argument}".strip()

@@ -447,5 +447,26 @@ class CameraStreamPolicyTests(unittest.TestCase):
         )
 
 
+class CameraBridgeCmdlineTests(unittest.TestCase):
+    """v4l2loopback 0.12.7 has no card_label; the three sites must agree on that."""
+
+    def test_board_cmdline_keeps_only_the_loopback_options_that_exist(self) -> None:
+        board = (IMAGE_DIR / "device/openwsa_x86_64/BoardConfig.mk").read_text(encoding="utf-8")
+        cmdline = [line for line in board.splitlines()
+                   if line.startswith("BOARD_KERNEL_CMDLINE") and "v4l2loopback" in line]
+        self.assertEqual(len(cmdline), 1, cmdline)
+        for option in ("v4l2loopback.exclusive_caps=1", "v4l2loopback.video_nr=10"):
+            self.assertIn(option, cmdline[0])
+        self.assertNotIn("card_label", cmdline[0])
+
+    def test_prepare_whp_does_not_pass_the_unknown_parameter(self) -> None:
+        prep = (IMAGE_DIR / "prepare-whp.py").read_text(encoding="utf-8")
+        self.assertNotIn("v4l2loopback.card_label", prep)
+
+    def test_preflight_rejects_a_regressed_card_label(self) -> None:
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        self.assertIn("must not set v4l2loopback.card_label", script)
+
+
 if __name__ == "__main__":
     unittest.main()
