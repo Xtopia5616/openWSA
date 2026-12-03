@@ -4,8 +4,10 @@
 #
 # Wrap around image/aosp17.sh for machines that get interrupted: it verifies the
 # staged kernel, runs stage/preflight once (recorded by a stamp file), then runs
-# the build, which is resumable. image/aosp17.sh already removes empty build
-# artifacts left by a killed run, so this script does not repeat that.
+# the build, which is resumable. When the previous run did not finish (the
+# .openwsa-building marker is still there), it also repairs the empty objects and
+# half-written jars a hard stop leaves behind; on a normal resume that walk of out/
+# is skipped, which saves about three minutes.
 #
 # Preflight runs the fail-fast compiles as part of `--soong` (`m
 # system_ext_sepolicy.cil` and `m services`), so a SELinux neverallow or a broken
@@ -111,6 +113,55 @@ echo "kernel-dist: $kernel_dist"
 echo "product:     $product"
 echo "patches:     ${OPENWSA_AOSP_PATCH_DIR:-none}"
 
+# A hard stop (spot-instance preemption, instance stop, power loss) leaves zero-byte
+# objects and half-written jars that ninja treats as up to date; the build then fails
+# much later on unrelated modules. Repairing that costs a full walk of out/ (232 GB,
+# ~3 minutes), so only do it when the previous run did not finish: the marker below is
+# written before the first output and removed after the build completes.
+marker=$source_dir/.openwsa-building
+if [[ -f $marker ]]; then
+    echo "previous run did not finish ($(cat -- "$marker" 2>/dev/null || true)); repairing its outputs"
+    repaired=$(find "$source_dir/out" -type f \( -name '*.o' -o -name '*.a' -o -name '*.so' \
+        -o -name '*.bc' -o -name '*.rsp' \) -size 0 -print -delete 2>/dev/null | wc -l)
+    echo "removed $repaired empty build artifacts"
+    python3 - "$source_dir" "$marker" <<'PY'
+import os
+import sys
+import zipfile
+
+root = os.path.join(sys.argv[1], "out")
+try:
+    cutoff = os.stat(sys.argv[2]).st_mtime
+except OSError:
+    cutoff = 0
+bad = []
+for dirpath, _dirs, files in os.walk(root):
+    for name in files:
+        if not name.endswith((".jar", ".zip", ".srcjar", ".apk", ".apex")):
+            continue
+        path = os.path.join(dirpath, name)
+        try:
+            if os.stat(path).st_mtime < cutoff:
+                continue
+        except OSError:
+            continue
+        try:
+            with zipfile.ZipFile(path) as archive:
+                if archive.testzip() is not None:
+                    bad.append(path)
+        except Exception:
+            bad.append(path)
+for path in bad:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+print(f"removed {len(bad)} corrupt zip-like intermediates")
+PY
+    rm -f -- "$marker"
+fi
+date -Is >"$marker"
+
 bash image/kernel.sh verify "$kernel_dist"
 
 # Every run creates a new out/m2-dist.* directory (13 GB with the host package) and the
@@ -151,6 +202,8 @@ else
 fi
 
 bash image/aosp17.sh build "$source_dir" "$product"
+
+rm -f -- "$marker"
 
 dist=$(find "$source_dir/out" -maxdepth 1 -type d -name 'm2-dist.*' -printf '%T@ %p\n' 2>/dev/null |
     sort -rn | head -1 | cut -d' ' -f2-)

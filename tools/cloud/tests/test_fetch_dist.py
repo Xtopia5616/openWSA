@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for tools/cloud/fetch-dist.py (no network, no credentials)."""
+
+import importlib.util
+import tempfile
+import unittest
+from pathlib import Path
+
+TOOL = Path(__file__).resolve().parent.parent / "fetch-dist.py"
+
+
+def load_tool():
+    spec = importlib.util.spec_from_file_location("fetch_dist", TOOL)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+fetch_dist = load_tool()
+
+
+class LogStateTests(unittest.TestCase):
+    def test_running_log_is_not_complete(self) -> None:
+        text = "[ 42% 10/24] //frameworks/base:services\nninja: build stopped: subcommand failed? no\n"
+        self.assertEqual(fetch_dist.log_state(text), "running")
+
+    def test_batch_complete_marker_wins(self) -> None:
+        text = "===== batch-8 build complete 2026-12-04T02:40:00+08:00 =====\n"
+        self.assertEqual(fetch_dist.log_state(text), "complete")
+
+    def test_abort_marker_is_failure(self) -> None:
+        text = "===== ABORTED 2026-12-04T01:46:46+08:00 =====\n"
+        self.assertEqual(fetch_dist.log_state(text), "failed")
+
+    def test_ninja_failure_is_failure(self) -> None:
+        text = "01:46:46 ninja failed with: exit status 1\n"
+        self.assertEqual(fetch_dist.log_state(text), "failed")
+
+    def test_a_stray_failed_word_does_not_end_the_wait(self) -> None:
+        # Compiler diagnostics can contain "FAILED:" without the build having stopped.
+        text = "FAILED: out/foo\nwarning: treated as error\n[ 90% 90/100] ...\n"
+        self.assertEqual(fetch_dist.log_state(text), "running")
+
+
+class ParseSumsTests(unittest.TestCase):
+    def test_parses_two_column_lines(self) -> None:
+        text = (
+            "a" * 64 + "  openwsa_x86_64-img-builder.zip\n"
+            + "B" * 64 + "  cvd-host_package.tar.gz\n"
+        )
+        sums = fetch_dist.parse_sums(text)
+        self.assertEqual(sums["openwsa_x86_64-img-builder.zip"], "a" * 64)
+        self.assertEqual(sums["cvd-host_package.tar.gz"], "b" * 64)
+
+    def test_ignores_malformed_lines(self) -> None:
+        sums = fetch_dist.parse_sums("not a sum\n\n" + "c" * 64 + "  one\n")
+        self.assertEqual(list(sums), ["one"])
+
+
+class ReuseTests(unittest.TestCase):
+    def test_finds_a_matching_file_by_name_and_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nested = root / "image-batch5"
+            nested.mkdir()
+            payload = b"host package"
+            (nested / "cvd-host_package.tar.gz").write_bytes(payload)
+            import hashlib
+
+            digest = hashlib.sha256(payload).hexdigest()
+            found = fetch_dist.find_reusable("cvd-host_package.tar.gz", digest, [root])
+            self.assertEqual(found, nested / "cvd-host_package.tar.gz")
+            self.assertIsNone(fetch_dist.find_reusable("cvd-host_package.tar.gz", "0" * 64, [root]))
+
+    def test_ignores_missing_roots(self) -> None:
+        self.assertIsNone(fetch_dist.find_reusable("x", "0" * 64, [Path("does-not-exist")]))
+
+
+if __name__ == "__main__":
+    unittest.main()

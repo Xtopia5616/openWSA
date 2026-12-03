@@ -1,9 +1,10 @@
 # 云构建机工具
 
-本目录有两个脚本：
+本目录有三个脚本：
 
 - `ecs-bandwidth.py`：读写阿里云 ECS 实例的公网带宽与开关机状态。
 - `build-image.sh`：在无人值守的构建机上跑或续跑一次完整镜像构建，中断后重复执行同一条命令即可。
+- `fetch-dist.py`：在本机等一次云构建结束，把 dist 拉回来校验，可选地停机。
 
 ## 带宽与开关机
 
@@ -60,3 +61,21 @@ tools/cloud/build-image.sh --source "$HOME/openwsa-aosp17" \
 可选参数：`--product`（默认 `openwsa_x86_64`）、`--force-stage`（强制重跑 stage 与 preflight）、`--log`。环境变量 `OPENWSA_CCACHE` 未设置时默认开启 ccache。
 
 构建完成后 `out/` 下会出现新的 `m2-dist.*` 目录，脚本最后一行会打印它的路径。
+
+构建开始前会保留最新的、带 `SHA256SUMS` 的 `m2-dist.*` 并删掉更旧的（含失败留下的半成品）。一次完整 dist 约 13 GB，四轮批次就能把数据盘占到 90%；清掉之后 119 GB 的源码不再需要重同步。
+
+硬停（抢占式回收、停机、断电）之后，下一次运行会按 `.openwsa-building` 标记的时间只校验那一轮的产物；正常续跑不再整盘扫描 `out/`，省约三分钟。
+
+## 回传与停机
+
+`fetch-dist.py` 盯构建日志，等 `build complete` 之后找到最新一个带 `SHA256SUMS` 的 `m2-dist.*`，把其中列出的文件拉到本机并逐个核对哈希；`--stop` 会在校验通过后按节能停机停实例。
+
+```bash
+python tools/cloud/fetch-dist.py \
+    --log /data/builder/logs/build-b8.log \
+    --dest .artifacts/image-batch8 --stop
+```
+
+- `cvd-host_package.tar.gz` 在历次构建里哈希一致（`3e648383…`）。脚本会先在 `--reuse-root`（默认 `.artifacts`）里找同名同哈希的文件，找到就直接复用，省掉 858 MB 的传输；找不到才下载。
+- 构建失败时脚本以非零退出并打印日志尾部，**不会**停机——留出修完续跑的机会。
+- 停机后会复核 `StoppedMode=StopCharging`；看到别的模式直接报错。
