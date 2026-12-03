@@ -22,6 +22,9 @@ Copy-Item (Join-Path $int 'Android.bp.in') (Join-Path $Out 'Android.bp')
 Copy-Item (Join-Path $int 'openwsa-agent-prebuilts.mk') $Out
 Copy-Item (Join-Path $int 'privapp-permissions-openwsa-agent.xml') $Out
 Copy-Item (Join-Path $int 'default-permissions-openwsa-agent.xml') $Out
+# The manifest goes along so `aosp17.sh preflight` can check the agent's
+# signature|privileged permissions against the framework before compiling anything.
+Copy-Item (Join-Path $root 'AndroidManifest.xml') $Out
 Copy-Item (Join-Path $int 'sepolicy') (Join-Path $Out 'sepolicy') -Recurse
 
 $hash = (Get-FileHash (Join-Path $Out 'openwsa-agent.apk') -Algorithm SHA256).Hash.ToLower()

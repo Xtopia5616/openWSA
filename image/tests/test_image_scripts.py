@@ -5,6 +5,8 @@
 import importlib.util
 import io
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -497,6 +499,92 @@ class DesktopAppPruningTests(unittest.TestCase):
         forbidden = [line for line in script.splitlines() if "for forbidden_pkg in" in line]
         self.assertTrue(forbidden)
         self.assertIn("Bluetooth", forbidden[0])
+
+
+class PreflightStaticChecksTests(unittest.TestCase):
+    """Boot-time failures should surface in preflight (minutes), not after a rebuild."""
+
+    def _agent_perm_checker(self) -> str:
+        import re
+
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        match = re.search(r"<<'AGENTPERMS'\n(.*?)\nAGENTPERMS", script, re.S)
+        self.assertIsNotNone(match, "the agent permission check is not in aosp17.sh")
+        return match.group(1)
+
+    def _run(self, tmp: Path, agent_whitelist: str, agent_manifest: str) -> subprocess.CompletedProcess:
+        source = tmp / "source"
+        agent = tmp / "agent"
+        (source / "frameworks/base/core/res").mkdir(parents=True)
+        agent.mkdir()
+        (source / "frameworks/base/core/res/AndroidManifest.xml").write_text(
+            '<manifest>'
+            '<permission android:name="android.permission.WRITE_SECURE_SETTINGS" '
+            'android:protectionLevel="signature|privileged" />'
+            '<permission android:name="android.permission.CAMERA" '
+            'android:protectionLevel="dangerous" />'
+            '</manifest>',
+            encoding="utf-8",
+        )
+        (agent / "AndroidManifest.xml").write_text(agent_manifest, encoding="utf-8")
+        (agent / "privapp-permissions-openwsa-agent.xml").write_text(agent_whitelist, encoding="utf-8")
+        checker = tmp / "checker.py"
+        checker.write_text(self._agent_perm_checker(), encoding="utf-8")
+        return subprocess.run(
+            [sys.executable, str(checker), str(source), str(agent)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_privileged_permission_missing_from_allowlist_fails(self) -> None:
+        manifest = (
+            '<manifest>'
+            '<uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />'
+            '<uses-permission android:name="android.permission.CAMERA" />'
+            '</manifest>'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run(Path(tmp), "<permissions/>", manifest)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("WRITE_SECURE_SETTINGS", result.stderr)
+        self.assertNotIn("CAMERA", result.stderr)
+
+    def test_matching_allowlist_passes(self) -> None:
+        manifest = '<manifest><uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" /></manifest>'
+        whitelist = (
+            '<permissions><privapp-permissions package="org.openwsa.agent">'
+            '<permission name="android.permission.WRITE_SECURE_SETTINGS" />'
+            '</privapp-permissions></permissions>'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run(Path(tmp), whitelist, manifest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_orphan_allowlist_entry_fails(self) -> None:
+        manifest = '<manifest><uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" /></manifest>'
+        whitelist = (
+            '<permissions><privapp-permissions package="org.openwsa.agent">'
+            '<permission name="android.permission.WRITE_SECURE_SETTINGS" />'
+            '<permission name="android.permission.REMOVED_FROM_MANIFEST" />'
+            '</privapp-permissions></permissions>'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run(Path(tmp), whitelist, manifest)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("REMOVED_FROM_MANIFEST", result.stderr)
+
+    def test_overlay_resources_are_checked_against_the_framework(self) -> None:
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        for name in (
+            "config_disableLockscreenByDefault",
+            "config_canInternalDisplayHostDesktops",
+            "config_isDesktopModeSupported",
+            "def_stay_on_while_plugged_in",
+            "def_screen_off_timeout",
+        ):
+            self.assertIn(name, script)
+        self.assertIn("the overlay would be a no-op", script)
 
 
 if __name__ == "__main__":

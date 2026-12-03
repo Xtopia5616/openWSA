@@ -85,7 +85,7 @@ tools/cloud/build-image.sh --force-stage \
     --log /data/builder/logs/build-b7.log
 ```
 
-`preflight --soong` 会先挡下：microG 补丁对不上 Android 17、摄像头 neverallow、`m services`、`PRODUCT_PACKAGES` 里仍有 `Bluetooth`、`card_label` 回潮。同一实例里再编一份 `--no-microg` 作第 17 项的对照。
+`preflight --soong` 会先挡下：microG 补丁对不上 Android 17、摄像头 neverallow、`m services`、`PRODUCT_PACKAGES` 里仍有 `Bluetooth`、`card_label` 回潮。本轮还给预检补了两项启动期检查：覆盖资源名与类型对照 `frameworks/base`/`SettingsProvider` 源码，代理的 `signature|privileged` 权限对照框架 `protectionLevel` 与白名单（预编译包现在随带 `AndroidManifest.xml`）。排期与这些检查的对应关系见[剩余构建排期](2026-12-04-remaining-build-plan.md)。同一实例里再编一份 `--no-microg` 作第 17 项的对照。
 
 验收：
 

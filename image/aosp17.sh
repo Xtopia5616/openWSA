@@ -846,6 +846,67 @@ if [[ $product == "$openwsa_product" ]]; then
         grep -Eq "(^|[[:space:]])$locale($|[[:space:]])" <<< "$product_locales" ||
             die "PRODUCT_LOCALES is missing $locale."
     done
+    # Overlay resources are silent no-ops when the name or type does not match Android 17's:
+    # the build succeeds and the setting only "doesn't take" after boot. Check them against
+    # the checked-out framework here, where the answer costs a minute instead of a rebuild.
+    while read -r res_file res_type res_name; do
+        [[ -n $res_file ]] || continue
+        [[ -f $source_dir/$res_file ]] || die "Overlay target missing: $res_file"
+        grep -Eq "<$res_type[[:space:]]+name=\"$res_name\"" "$source_dir/$res_file" ||
+            die "Overlay $res_name is not a <$res_type> in $res_file; the overlay would be a no-op."
+    done <<'OVERLAYS'
+frameworks/base/core/res/res/values/config.xml bool config_disableLockscreenByDefault
+frameworks/base/core/res/res/values/config.xml bool config_canInternalDisplayHostDesktops
+frameworks/base/core/res/res/values/config.xml bool config_isDesktopModeSupported
+packages/SettingsProvider/res/values/defaults.xml bool def_stay_on_while_plugged_in
+packages/SettingsProvider/res/values/defaults.xml integer def_screen_off_timeout
+OVERLAYS
+    # A signature|privileged permission missing from the privapp allowlist crashes
+    # system_server during systemReady (tested in the M3 agent bring-up). The agent's
+    # manifest ships with its prebuilts so this can be checked before any compile.
+    agent_stage=$source_dir/$openwsa_device_dir/agent
+    if [[ -f $agent_stage/openwsa-agent-prebuilts.mk ]]; then
+        [[ -f $agent_stage/AndroidManifest.xml ]] ||
+            die "Staged agent has no AndroidManifest.xml: rerun make-agent-prebuilts.ps1 so the allowlist can be checked."
+        if ! python3 - "$source_dir" "$agent_stage" <<'AGENTPERMS'
+import pathlib
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+source = pathlib.Path(sys.argv[1])
+agent = pathlib.Path(sys.argv[2])
+manifest = (agent / "AndroidManifest.xml").read_text(encoding="utf-8")
+used = set(re.findall(r'<uses-permission[^>]*android:name="([^"]+)"', manifest))
+granted = {
+    node.get("name")
+    for node in ET.parse(agent / "privapp-permissions-openwsa-agent.xml").getroot().iter("permission")
+    if node.get("name")
+}
+framework = (source / "frameworks/base/core/res/AndroidManifest.xml").read_text(
+    encoding="utf-8", errors="replace"
+)
+levels = {}
+for tag in re.findall(r"<permission\b[^>]*>", framework):
+    name = re.search(r'android:name="([^"]+)"', tag)
+    level = re.search(r'android:protectionLevel="([^"]+)"', tag)
+    if name and level:
+        levels[name.group(1)] = level.group(1)
+errors = []
+missing = sorted(p for p in used if "privileged" in levels.get(p, "") and p not in granted)
+if missing:
+    errors.append("signature|privileged permissions missing from the allowlist: " + ", ".join(missing))
+orphans = sorted(p for p in granted if p not in used)
+if orphans:
+    errors.append("allowlist entries the agent does not request: " + ", ".join(orphans))
+for line in errors:
+    print(line, file=sys.stderr)
+sys.exit(1 if errors else 0)
+AGENTPERMS
+        then
+            die 'Agent privileged permissions do not match the allowlist.'
+        fi
+    fi
     vendor_props=$(get_build_var PRODUCT_VENDOR_PROPERTIES)
     for prop in ro.vendor.disable_rename_eth0=true ro.vendor.virtwifi.port=eth0; do
         grep -Fq -- "$prop" <<< "$vendor_props" ||
