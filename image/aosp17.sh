@@ -47,12 +47,13 @@ stage      Incrementally install the OpenWSA device tree, a kernel.sh dist direc
            preserving mtimes on unchanged files for incremental cloud builds.
 preflight  Run lunch and validate product/board variables, kernel cmdline, desktop/HAL
            invariants, staged copy sources, and module lists without starting a build.
-           Pass --soong (or OPENWSA_PREFLIGHT_SOONG=1) on a full tree to also run
-           `m nothing` for zero-compile Kati/Soong dependency verification.
-           Add --failfast (or OPENWSA_PREFLIGHT_FAILFAST=1) to also compile the two
-           targets that otherwise only fail near the end of a multi-hour build:
-           `m system_ext_sepolicy.cil` (neverallow rules, e.g. video_device) and
-           `m services` (microG's presigned APKs and the signature-spoofing patch).
+           Pass --soong (or OPENWSA_PREFLIGHT_SOONG=1) on a full tree to run the
+           full-tree verification: `m nothing` for the Kati/Soong dependency graph,
+           then the two fail-fast compiles that otherwise fail near the end of a
+           multi-hour build — `m system_ext_sepolicy.cil` (neverallow rules, e.g.
+           video_device) and `m services` (microG's presigned APKs and the
+           signature-spoofing patch). Pass --no-failfast (or
+           OPENWSA_PREFLIGHT_FAILFAST=0) to keep --soong zero-compile.
 build      Compile a Cuttlefish baseline (default) or openwsa_x86_64, and record the
            source manifest and SHA-256. Zero-byte build artifacts left by an
            interrupted run are removed first. Set OPENWSA_SKIP_HOST_PACKAGE=1 on
@@ -542,7 +543,7 @@ agent_dir=
 microg_dir=
 patch_dir=${OPENWSA_AOSP_PATCH_DIR:-}
 preflight_soong=${OPENWSA_PREFLIGHT_SOONG:-0}
-preflight_failfast=${OPENWSA_PREFLIGHT_FAILFAST:-0}
+preflight_failfast=${OPENWSA_PREFLIGHT_FAILFAST:-}
 microg_enabled=${OPENWSA_MICROG:-1}
 [[ $microg_enabled == 0 || $microg_enabled == 1 ]] || die "OPENWSA_MICROG must be 0 or 1, got: $microg_enabled"
 if [[ $# -ge 3 && $1 == stage ]]; then
@@ -602,6 +603,11 @@ elif [[ $# -ge 2 && ($1 == build || $1 == preflight) ]]; then
                 preflight_failfast=1
                 shift
                 ;;
+            --no-failfast)
+                [[ $action == preflight ]] || { usage >&2; exit 2; }
+                preflight_failfast=0
+                shift
+                ;;
             --patches)
                 [[ $# -ge 2 ]] || { usage >&2; exit 2; }
                 patch_dir=$2
@@ -627,6 +633,13 @@ if [[ -n $patch_dir ]]; then
     patch_dir=$(realpath -m -- "$patch_dir")
 elif [[ -d $script_dir/patches ]]; then
     patch_dir=$script_dir/patches
+fi
+# `--soong` asks for the full-tree verification, and that includes the two compiles
+# that otherwise fail hours into the build. Keep the cheap preflight cheap: without
+# --soong neither flag is set and nothing compiles. OPENWSA_PREFLIGHT_FAILFAST=0 or
+# --no-failfast opts out on a tree that is known to break both targets.
+if [[ -z $preflight_failfast ]]; then
+    preflight_failfast=$preflight_soong
 fi
 [[ $product =~ ^[a-z0-9_]+$ ]] || die "Invalid product name: $product"
 lunch_target=$product-aosp_current-userdebug
