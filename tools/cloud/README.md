@@ -29,9 +29,11 @@
 ```bash
 python3 tools/cloud/ecs-bandwidth.py show         # 状态、当前带宽、计费方式
 python3 tools/cloud/ecs-bandwidth.py stop         # 构建结束停实例
-python3 tools/cloud/ecs-bandwidth.py start        # 下次构建再起
+python3 tools/cloud/ecs-bandwidth.py start --wait-ssh  # 起实例并等到 sshd 可连，打印 ssh 目标
 python3 tools/cloud/ecs-bandwidth.py show --instance i-xxx --region ap-northeast-1
 ```
+
+停机后再启动公网 IP 会变，`--wait-ssh` 会等到实例 `Running` 且 22 端口可连，输出形如 `ssh root@8.x.x.x`，不用再去控制台抄地址。
 
 `set <Mbps>` 仍可改峰值带宽，但按约定只在用户明确要求时使用，见下一节。
 

@@ -16,6 +16,7 @@ is attached:
 Examples:
     python3 tools/cloud/ecs-bandwidth.py show
     python3 tools/cloud/ecs-bandwidth.py stop
+    python3 tools/cloud/ecs-bandwidth.py start --wait-ssh
     python3 tools/cloud/ecs-bandwidth.py set 20 --instance i-6wefrbu40sgfbfoxhtga
 
 Standard library only, so it runs on a bare build machine.
@@ -29,6 +30,7 @@ import hashlib
 import hmac
 import json
 import os
+import socket
 import sys
 import time
 import urllib.error
@@ -152,8 +154,55 @@ def stop_instance(instance: str, region: str, force: bool) -> None:
     print(json.dumps(call("StopInstance", params, region), indent=2, ensure_ascii=False))
 
 
-def start_instance(instance: str, region: str) -> None:
-    print(json.dumps(call("StartInstance", {"InstanceId": instance}, region), indent=2, ensure_ascii=False))
+def start_instance(instance: str, region: str, wait_ssh: bool, timeout: int) -> None:
+    status, ip = instance_status(instance, region)
+    if status != "Running":
+        print(json.dumps(call("StartInstance", {"InstanceId": instance}, region), indent=2, ensure_ascii=False))
+    else:
+        print("already running")
+    if not wait_ssh:
+        return
+    ip = wait_until_running(instance, region, timeout) or ip
+    wait_for_ssh(ip, timeout)
+    print(f"ssh root@{ip}")
+
+
+def instance_status(instance: str, region: str) -> tuple[str, str | None]:
+    data = call("DescribeInstances", {"InstanceIds": json.dumps([instance])}, region)
+    items = data.get("Instances", {}).get("Instance", [])
+    if not items:
+        raise SystemExit(f"Instance {instance} not found in {region}.")
+    info = items[0]
+    return str(info.get("Status")), public_ip_of(info)
+
+
+def public_ip_of(info: dict) -> str | None:
+    addresses = info.get("PublicIpAddress", {}).get("IpAddress", [])
+    return addresses[0] if addresses else None
+
+
+def wait_until_running(instance: str, region: str, timeout: int) -> str | None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        status, ip = instance_status(instance, region)
+        if status == "Running" and ip:
+            print(f"running, public ip {ip}")
+            return ip
+        time.sleep(5)
+    raise SystemExit(f"Instance {instance} did not reach Running with a public IP within {timeout}s.")
+
+
+def wait_for_ssh(ip: str, timeout: int) -> None:
+    """Wait for TCP 22. The instance reports Running before sshd is actually up."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with socket.create_connection((ip, 22), timeout=5):
+                print("ssh is accepting connections")
+                return
+        except OSError:
+            time.sleep(5)
+    raise SystemExit(f"sshd on {ip}:22 did not accept a connection within {timeout}s.")
 
 
 def main() -> int:
@@ -163,6 +212,12 @@ def main() -> int:
     parser.add_argument("--instance", default=DEFAULT_INSTANCE)
     parser.add_argument("--region", default=DEFAULT_REGION)
     parser.add_argument("--force", action="store_true", help="force stop, for stop")
+    parser.add_argument(
+        "--wait-ssh",
+        action="store_true",
+        help="for start: wait for Running and for sshd, then print the ssh target",
+    )
+    parser.add_argument("--timeout", type=int, default=300, help="seconds to wait with --wait-ssh")
     args = parser.parse_args()
 
     if args.command == "show":
@@ -176,7 +231,7 @@ def main() -> int:
     if args.command == "stop":
         stop_instance(args.instance, args.region, args.force)
         return 0
-    start_instance(args.instance, args.region)
+    start_instance(args.instance, args.region, args.wait_ssh, args.timeout)
     return 0
 
 

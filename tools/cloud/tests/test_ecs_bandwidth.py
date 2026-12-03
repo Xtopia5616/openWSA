@@ -34,6 +34,16 @@ class PercentEncodeTests(unittest.TestCase):
         self.assertEqual(ecs.percent_encode(20), "20")
 
 
+class PublicIpTests(unittest.TestCase):
+    def test_first_public_address(self) -> None:
+        info = {"PublicIpAddress": {"IpAddress": ["1.2.3.4", "5.6.7.8"]}}
+        self.assertEqual(ecs.public_ip_of(info), "1.2.3.4")
+
+    def test_no_address(self) -> None:
+        self.assertIsNone(ecs.public_ip_of({"PublicIpAddress": {}}))
+        self.assertIsNone(ecs.public_ip_of({}))
+
+
 class SignatureTests(unittest.TestCase):
     SECRET = "test-secret"
 
