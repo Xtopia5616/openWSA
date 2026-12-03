@@ -32,7 +32,7 @@
 | 8 | 锁屏与休眠 | **通过**。`logcat` 里 `ShellDesktopMode … keyguardLocked=false`，`dumpsys window` 抓到 `mKeyguardOccluded=false`；`stay_on_while_plugged_in=1`、`screen_off_timeout=1800000`；截图里没有锁屏 |
 | 9 | 语言包 | **通过**（修复后）。`ro.product.locale=en-US`；宿主为中文时系统界面变中文（“图库”“microG 设置”“自我检查”），前提同第 7 项 |
 | 10 | 摄像头视频流（客机侧） | **失败**。`am broadcast … CAMERA_STREAM … source test` 返回 `v4l2_open:v4l2 open /dev/video10 640x480 failed errno=13`（EACCES） |
-| 11 | 现有回归 | **部分通过**。冷启动 20.68 s（compact 432×960@192，与 dist7 的 19.2 s 同量级）；`openwsa status` 为 `ime_ready=true`、`accessibility=true`、`notification=true`、`native_bridge=libberberis_arm64.so`、`display_count=3`；SAF 与 Digitalis ARM64 探针这轮没有重跑 |
+| 11 | 现有回归 | **基本通过**。冷启动 19.26 s / 19.52 s（compact 432×960@192，与 dist7 的 19.2 s 一致）；`openwsa status` 为 `ime_ready=true`、`accessibility=true`、`notification=true`、`native_bridge=libberberis_arm64.so`；SAF 探针 `SAF_READ_OK:openwsa share probe`、`SAF_WRITE_OK`（宿主共享目录里的 `hello.txt` 被改写）；ARM64 探针 `ABI: arm64-v8a`、`WORKLOAD: 60000299994`；`openwsa location` 的客机侧生效未确认 |
 | 12 | 补丁与构建 | **通过**（构建期）：`applied-patches.txt` 记录 `9b92f649…`，`source-manifest.xml` 无 `-dirty` |
 | 13 | microG 安装 | **通过**。`codePath=/system_ext/priv-app/GmsCore`、`versionName=0.3.18.252432`、`primaryCpuAbi=x86_64`、`privateFlags` 含 `PRIVILEGED`/`SYSTEM_EXT`；`INSTALL_LOCATION_PROVIDER` 与 `FAKE_PACKAGE_SIGNATURE` 均 `granted=true`；FakeStore 在 `/system_ext/priv-app/FakeStore` |
 | 14 | 签名伪造只对 microG 生效 | **通过**。`tools/dev/sig-probe` 实测：`com.google.android.gms` 与 `com.android.vending` 的 `signatures` 都是 `f0fd6c5b…`（=包内 `fake-signature`），`signingInfo` 仍是 microG 证书 `9bd06727…`；探针自己声明了同样的元数据与权限，但 `sig == signer`（真实调试证书），没有被伪造 |
@@ -130,7 +130,7 @@ v4l2_open:v4l2 open /dev/video10 640x480 failed errno=13
 ## 未完成项
 
 - **第 19 项的拖拽缩放**：只核对了 `force_resizable_activities=1`，没有做窗口拖拽。
-- **第 11 项的 SAF、`openwsa location` 生效、Digitalis ARM64 探针**：这轮没有重跑；`location` 下发后代理 20 秒内没有回报，需要重试。冷启动已复测：compact 432×960@192 为 19.26 s / 19.52 s，与 dist7 的 19.2 s 一致。
+- **`openwsa location` 的客机侧生效**：下发后代理没有在 20 秒内回报，命令通道也在同一时刻静默，未确认坐标；SAF 与 ARM64 已补测通过（见第 11 项）。
 - **第 18 项的 `VALIDATED`**：启动器没有 `--net`，没有可用网络。
 - **第 15 项的两项签名检查**：等 `signingInfo` 是否一并伪造的决定。
 
