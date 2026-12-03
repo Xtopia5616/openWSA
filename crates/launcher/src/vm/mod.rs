@@ -1,6 +1,7 @@
 //! OpenWSA 原生 VM 进程编排（替代 PowerShell / Python 运行时脚本）。
 
 mod apps;
+mod bootconfig;
 mod bridge;
 pub mod camera;
 mod commands;
@@ -458,6 +459,25 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
     let run_id = unique_run_id();
     let run_dir = prepare_run_dir(&state_root, &run_id)?;
 
+    // crosvm 的 2D 后端（Rutabaga2D）不提供 gfxstream 上下文，而 media 是按
+    // gfxstream 组装的，客机 Vulkan 会指到 ranchu。把 bootconfig 里的 Vulkan 换成
+    // 镜像自带的 SwiftShader（pastel），SurfaceFlinger 才能在 2D 下拿到 EGLConfig。
+    // 详见 `bootconfig.rs`。
+    let initrd_path = if cfg.gpu == GpuMode::TwoD {
+        let bytes = fs::read(&media.initrd)
+            .map_err(|e| format!("读取 {} 失败：{e}", media.initrd.display()))?;
+        let patched = bootconfig::rewrite_for_2d(&bytes)?;
+        let path = run_dir.join("initrd.img");
+        fs::write(&path, patched).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
+        println!(
+            "openwsa：2D 模式，客机 Vulkan 已切到 SwiftShader（{}）",
+            bootconfig::TWO_D_VULKAN_DRIVER
+        );
+        path
+    } else {
+        media.initrd.clone()
+    };
+
     let control_pipe = format!(r"\\.\pipe\openwsa-ctl-{run_id}");
     let console_pipe = format!(r"\\.\pipe\openwsa-console-{run_id}");
     let ime_pipe = format!(r"\\.\pipe\openwsa-ime-{run_id}");
@@ -545,7 +565,7 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
 
     args.push(media.kernel.to_string_lossy().into_owned());
     args.push("-i".into());
-    args.push(media.initrd.to_string_lossy().into_owned());
+    args.push(initrd_path.to_string_lossy().into_owned());
     args.push("-p".into());
     args.push(kernel_params);
     args.push("--block".into());

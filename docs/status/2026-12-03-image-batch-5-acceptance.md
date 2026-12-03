@@ -134,6 +134,12 @@ ADR-0021 已按此更新，`tools/dev/sig-probe` 也改为同时核对两个字�
 第 17 项原计划的“2D 对照”因此做不了，这也是这批镜像的一个回归：默认的 gfxstream 能起，2D 后端不行。
 需要单独定位是 desktop 产品配置还是 AIDL composer 的问题。
 
+**已定位并修复（2026-12-04）**：两者都不是。媒体由 `assemble_cvd --gpu_mode=gfxstream_guest_angle` 组装，
+客机 `androidboot.hardware.vulkan` 固定成 gfxstream 的 `ranchu`；crosvm 的 `backend=2d`（Rutabaga2D）
+不提供 gfxstream 上下文，ANGLE 初始化 Vulkan 失败，SF 拿不到 EGLConfig 后 `LOG_ALWAYS_FATAL`。
+镜像的 Vulkan APEX 自带 SwiftShader（`vulkan.pastel.so`），启动器在 `--gpu 2d` 时把该属性换成 `pastel`
+即可，不需要重编镜像。验证见[记录](2026-12-04-2d-swiftshader-vulkan.md)。
+
 ### 6. 空闲 CPU 与工作集（第 17 项）
 
 同一实例上测得（16 逻辑核，2 vCPU / 3072 MiB 客机，compact 显示，gfxstream）：
@@ -172,7 +178,7 @@ ADR-0021 已按此更新，`tools/dev/sig-probe` 也改为同时核对两个字�
 2. 摄像头视频流：已选定按节点权限方案处理（`ueventd.rc` 把 `/dev/video10` 放开到 0666，SELinux neverallow 豁免仍是写入门），随下一次镜像改动生效，见[摄像头视频流的 SELinux 方案](2026-12-03-camera-stream-selinux.md)；厂商辅助进程持写端留在后续加固。
 3. 签名伪造已扩到 `signingInfo`（2026-12-04，见第 15 项后的修订说明）：下一次镜像构建后跑 `sig-probe`，确认 microG 两个包的 `signatures` 与 `signingInfo` 都等于 `fake-signature`、探针自己仍等于真实证书，并确认 microG 自检的两项签名检查转为勾选。ADR-0021 已同步。
 4. 单独立项查 gfxstream 运行期新增 scanout 全黑的问题。
-5. 单独立项查 2D 后端 `surfaceflinger` 起不来的回归。
+5. ~~单独立项查 2D 后端 `surfaceflinger` 起不来的回归。~~ 已修复（启动器在 2D 时改用客机 SwiftShader Vulkan），见[记录](2026-12-04-2d-swiftshader-vulkan.md)。
 6. 用 `--no-microg` 构建同源代码，在相同显示配置下复测空闲 CPU 与工作集，给第 17 项一个可比结论。
 7. 第 19 项的拖拽手势、第 18 项的 `VALIDATED` 需要在能看见新增显示、且宿主代理可达的环境里补做。
 8. 第 11 项的 SAF、`openwsa location`、ARM64 探针已补测通过；剩余只有第 19 项的拖拽手势与第 18 项的 `VALIDATED` 需要环境支持。
