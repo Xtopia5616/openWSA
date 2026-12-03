@@ -982,6 +982,19 @@ AGENTPERMS
     fi
 fi
 
+# Enable ccache for preflight as well as for the build. Soong records CC_WRAPPER and
+# USE_CCACHE in its environment and re-plans the whole build graph when either value
+# flips between runs. Preflight compiles the fail-fast targets (`m nothing`,
+# `m system_ext_sepolicy.cil`, `m services`), so it has to see the same environment as
+# `build`; otherwise every batch pays a full re-plan before the first compile.
+if [[ ${OPENWSA_CCACHE:-0} == 1 ]]; then
+    require_tools ccache
+    export USE_CCACHE=1
+    CCACHE_EXEC=$(command -v ccache)
+    export CCACHE_EXEC
+    printf 'Enabled ccache (%s) for incremental AOSP build.\n' "$CCACHE_EXEC"
+fi
+
 if [[ $action == preflight ]]; then
     if [[ $preflight_soong == 1 ]]; then
         printf 'Running zero-compile Soong/Kati graph verification (m nothing)...\n'
@@ -1017,14 +1030,6 @@ if [[ -n $patches_record ]]; then
         rm -f -- "$patches_record"
     fi
     patches_record=
-fi
-
-if [[ ${OPENWSA_CCACHE:-0} == 1 ]]; then
-    require_tools ccache
-    export USE_CCACHE=1
-    CCACHE_EXEC=$(command -v ccache)
-    export CCACHE_EXEC
-    printf 'Enabled ccache (%s) for incremental AOSP build.\n' "$CCACHE_EXEC"
 fi
 
 # A build that was killed mid-write (instance stop, power loss) can leave empty

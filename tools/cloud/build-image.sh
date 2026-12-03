@@ -103,6 +103,27 @@ echo "patches:     ${OPENWSA_AOSP_PATCH_DIR:-none}"
 
 bash image/kernel.sh verify "$kernel_dist"
 
+# Every run creates a new out/m2-dist.* directory (13 GB with the host package) and the
+# old ones stay behind: four batches filled 62 GB of the data disk. Keep the newest
+# *completed* directory -- the one with SHA256SUMS, which is what gets downloaded -- and
+# drop the rest, including partial directories left by a failed run. Without this the
+# disk fills up mid-batch and the only way back is a 119 GB source resync.
+shopt -s nullglob
+dists=("$source_dir"/out/m2-dist.*)
+keep=
+for dist in "${dists[@]}"; do
+    [[ -f $dist/SHA256SUMS ]] || continue
+    if [[ -z $keep || $dist -nt $keep ]]; then
+        keep=$dist
+    fi
+done
+for dist in "${dists[@]}"; do
+    [[ $dist == "$keep" ]] && continue
+    echo "pruning dist: $dist"
+    rm -rf -- "$dist"
+done
+shopt -u nullglob
+
 if [[ $force_stage == 1 || ! -f $stamp ]]; then
     stage_args=()
     [[ -z $agent_dir ]] || stage_args+=(--agent "$(realpath -m -- "$agent_dir")")
