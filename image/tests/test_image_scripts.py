@@ -409,6 +409,23 @@ class MicroGTests(unittest.TestCase):
         self.assertIn("image/patches", script)
 
 
+class BuildVariantTests(unittest.TestCase):
+    """The release build needs `user`; userdebug stays the default."""
+
+    def test_aosp17_defaults_to_userdebug_and_accepts_a_variant(self) -> None:
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        self.assertIn("build_variant=${OPENWSA_BUILD_VARIANT:-userdebug}", script)
+        self.assertIn("lunch_target=$product-aosp_current-$build_variant", script)
+        self.assertNotIn("lunch_target=$product-aosp_current-userdebug", script)
+        self.assertIn("--variant)", script)
+
+    def test_cloud_build_forwards_the_variant_to_preflight_and_build(self) -> None:
+        script = (IMAGE_DIR.parent / "tools" / "cloud" / "build-image.sh").read_text(encoding="utf-8")
+        self.assertIn('--variant "$variant"', script)
+        # A non-default variant must not reuse the userdebug preflight stamp.
+        self.assertIn('stamp=$stamp.$variant', script)
+
+
 class OverlayTests(unittest.TestCase):
     """Resource types must match the framework's, or the overlay silently does nothing."""
 

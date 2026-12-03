@@ -27,6 +27,7 @@ cd "$root"
 source_dir=${OPENWSA_AOSP_DIR:-$HOME/openwsa-aosp17}
 kernel_dist=${OPENWSA_KERNEL_DIST:-$HOME/openwsa-kernel-dist}
 product=openwsa_x86_64
+variant=userdebug
 agent_dir=
 no_microg=0
 force_stage=0
@@ -45,6 +46,9 @@ Options:
   --kernel-dist DIR   image/kernel.sh dist directory (default: $OPENWSA_KERNEL_DIST
                       or ~/openwsa-kernel-dist)
   --product NAME      lunch product suffix (default: openwsa_x86_64)
+  --variant V         lunch variant: user, userdebug (default) or eng. The release build
+                      is `--variant user`; it shares out/ and recompiles the
+                      variant-dependent modules, so budget the disk for a second set.
   --agent DIR         guest agent prebuilts (guest/agent/make-agent-prebuilts.ps1 output),
                       passed to `aosp17.sh stage --agent`; changing it needs --force-stage
   --no-microg         leave microG out of the image (ADR-0021); microG is staged by default
@@ -62,6 +66,7 @@ while [[ $# -gt 0 ]]; do
         --source) source_dir=$2; shift 2 ;;
         --kernel-dist) kernel_dist=$2; shift 2 ;;
         --product) product=$2; shift 2 ;;
+        --variant) variant=$2; shift 2 ;;
         --agent) agent_dir=$2; shift 2 ;;
         --no-microg) no_microg=1; shift ;;
         --force-stage) force_stage=1; shift ;;
@@ -101,6 +106,10 @@ if ! flock -n 9; then
 fi
 
 stamp=$source_dir/.openwsa-staged
+# The stamp records "stage and preflight passed for this source tree". A different
+# variant needs its own preflight (the fail-fast compiles are variant-specific), so it
+# gets its own stamp; userdebug keeps the original file name for existing checkouts.
+[[ $variant == userdebug ]] || stamp=$stamp.$variant
 if [[ -n $log ]]; then
     mkdir -p -- "$(dirname -- "$log")"
     exec >"$log" 2>&1
@@ -111,6 +120,7 @@ echo "repo:        $root"
 echo "source:      $source_dir"
 echo "kernel-dist: $kernel_dist"
 echo "product:     $product"
+echo "variant:     $variant"
 echo "patches:     ${OPENWSA_AOSP_PATCH_DIR:-none}"
 
 # A hard stop (spot-instance preemption, instance stop, power loss) leaves zero-byte
@@ -194,14 +204,14 @@ if [[ $force_stage == 1 || ! -f $stamp ]]; then
     # (SELinux neverallow, microG presigned APKs) before the long build.
     # OPENWSA_PREFLIGHT_FAILFAST=0 keeps preflight zero-compile.
     echo "preflight:   --soong"
-    bash image/aosp17.sh preflight "$source_dir" "$product" --soong
+    bash image/aosp17.sh preflight "$source_dir" "$product" --soong --variant "$variant"
     date -Is >"$stamp"
     echo "stage and preflight recorded in $stamp"
 else
     echo "stage/preflight skipped: $stamp exists (remove it or pass --force-stage)"
 fi
 
-bash image/aosp17.sh build "$source_dir" "$product"
+bash image/aosp17.sh build "$source_dir" "$product" --variant "$variant"
 
 rm -f -- "$marker"
 

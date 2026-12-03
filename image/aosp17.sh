@@ -35,8 +35,8 @@ usage() {
 Usage: bash image/aosp17.sh {check|init|sync} AOSP_DIR
        bash image/aosp17.sh stage AOSP_DIR KERNEL_DIST [--digitalis DIGITALIS_DIR] [--agent AGENT_DIR]
                                                        [--microg MICROG_DIR | --no-microg]
-       bash image/aosp17.sh preflight AOSP_DIR [PRODUCT] [--soong] [--patches PATCH_DIR]
-       bash image/aosp17.sh build AOSP_DIR [PRODUCT] [--patches PATCH_DIR]
+       bash image/aosp17.sh preflight AOSP_DIR [PRODUCT] [--soong] [--patches PATCH_DIR] [--variant V]
+       bash image/aosp17.sh build AOSP_DIR [PRODUCT] [--patches PATCH_DIR] [--variant V]
        bash image/aosp17.sh verify IMAGE_ZIP [HOST_TARBALL]
 
 check      Print Linux build host and filesystem resources and check tool availability.
@@ -61,6 +61,10 @@ build      Compile a Cuttlefish baseline (default) or openwsa_x86_64, and record
 verify     Check the required entries in an image ZIP and (optional) Cuttlefish host tarball.
 
 Optional flags / environment:
+  --variant user|userdebug|eng / OPENWSA_BUILD_VARIANT
+                         Lunch target variant (default userdebug). A release build uses
+                         `--variant user`; it shares out/ with userdebug, so it re-plans
+                         and recompiles the variant-dependent modules.
   --patches PATCH_DIR / OPENWSA_AOSP_PATCH_DIR
                          Apply per-project *.patch files (e.g. PATCH_DIR/frameworks/base/*.patch)
                          after verifying a clean checkout, and restore projects on exit.
@@ -542,6 +546,7 @@ digitalis_dir=
 agent_dir=
 microg_dir=
 patch_dir=${OPENWSA_AOSP_PATCH_DIR:-}
+build_variant=${OPENWSA_BUILD_VARIANT:-userdebug}
 preflight_soong=${OPENWSA_PREFLIGHT_SOONG:-0}
 preflight_failfast=${OPENWSA_PREFLIGHT_FAILFAST:-}
 microg_enabled=${OPENWSA_MICROG:-1}
@@ -613,6 +618,11 @@ elif [[ $# -ge 2 && ($1 == build || $1 == preflight) ]]; then
                 patch_dir=$2
                 shift 2
                 ;;
+            --variant)
+                [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+                build_variant=$2
+                shift 2
+                ;;
             *)
                 usage >&2
                 exit 2
@@ -642,7 +652,9 @@ if [[ -z $preflight_failfast ]]; then
     preflight_failfast=$preflight_soong
 fi
 [[ $product =~ ^[a-z0-9_]+$ ]] || die "Invalid product name: $product"
-lunch_target=$product-aosp_current-userdebug
+[[ $build_variant =~ ^(user|userdebug|eng)$ ]] ||
+    die "Invalid build variant: $build_variant (want user, userdebug or eng)"
+lunch_target=$product-aosp_current-$build_variant
 
 require_linux_x86_64
 [[ $source_dir != *[[:space:]]* ]] || die 'AOSP requires a source path without whitespace.'
