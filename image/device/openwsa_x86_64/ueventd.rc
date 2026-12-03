@@ -1,5 +1,12 @@
 # OpenWSA: DAC permissions for the host camera bridge node.
 #
+# This file is a fragment: `aosp17.sh stage` appends it to AOSP's
+# device/google/cuttlefish/shared/config/ueventd.rc and installs the result as
+# /vendor/etc/ueventd.rc. The product owns that file because the Cuttlefish
+# prebuilt_etc module that normally installs it is filtered out of
+# PRODUCT_PACKAGES in openwsa_x86_64.mk; two rules for one path fail the Soong
+# graph, and a second copy on /odm never reached the image (batch 8 acceptance).
+#
 # The platform-signed guest agent (org.openwsa.agent) writes frames into the
 # v4l2loopback node /dev/video10, and the external V4L2 camera provider reads them
 # back. AOSP's /system/etc/ueventd.rc creates video nodes as 0660 system:camera,
@@ -15,11 +22,7 @@
 # opening the mode here does not give other app domains write access to camera
 # nodes. The camera provider keeps its own access through the `camera` group.
 #
-# /system/etc/ueventd.rc imports /vendor/etc/ueventd.rc and then /odm/etc/ueventd.rc, and
-# DeviceHandler::GetDevicePermissions() scans the rule list in reverse order, so this
-# last-parsed rule overrides the vendor image's `/dev/video*  0660  system  camera`.
-#
-# The file therefore installs to /odm/etc/ueventd.rc, not /vendor: Cuttlefish's vendor
-# image ships its own /vendor/etc/ueventd.rc (device/google/cuttlefish/shared/config),
-# and two rules generating that one path fail the Soong build graph.
+# This rule must stay last: ueventd parses /vendor/etc/ueventd.rc after the platform
+# rules, and DeviceHandler::GetDevicePermissions() scans the rule list in reverse, so
+# the last matching rule wins over Cuttlefish's `/dev/video*  0660  system  camera`.
 /dev/video10    0666    system    camera

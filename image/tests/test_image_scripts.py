@@ -490,18 +490,29 @@ class CameraStreamPolicyTests(unittest.TestCase):
         self.assertEqual(len(video), 1, rules)
         self.assertEqual(video[0][1], "0666")
 
-    def test_product_ships_the_ueventd_rule_on_the_odm_partition(self) -> None:
-        # /vendor/etc/ueventd.rc already belongs to the Cuttlefish vendor image, so the
-        # override rule installs to /odm, which ueventd imports after /vendor.
+    def test_product_owns_the_vendor_ueventd_file(self) -> None:
+        # Cuttlefish's vendor image also installs /vendor/etc/ueventd.rc; a second rule for
+        # that path fails the Soong graph, so the product copies AOSP's staged file with the
+        # rule appended and drops the Cuttlefish module. The rule must not go to /odm: batch
+        # 8 addressed it there and the built odm image never contained it.
         mk = (IMAGE_DIR / "device/openwsa_x86_64/openwsa_x86_64.mk").read_text(encoding="utf-8")
         self.assertIn(
-            "device/openwsa/openwsa_x86_64/ueventd.rc:$(TARGET_COPY_OUT_ODM)/etc/ueventd.rc",
-            mk,
-        )
-        self.assertNotIn(
             "device/openwsa/openwsa_x86_64/ueventd.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc",
             mk,
         )
+        self.assertNotIn("$(TARGET_COPY_OUT_ODM)/etc/ueventd.rc", mk)
+        self.assertIn(
+            "filter-out device_google_cuttlefish_shared_config_ueventd_rc",
+            mk,
+        )
+
+    def test_stage_composes_the_aosp_file_with_the_fragment(self) -> None:
+        # The staged ueventd.rc has to be AOSP's rules plus ours, composed at stage time so
+        # an upstream change cannot silently drop the /dev/hvc* or /dev/dri permissions.
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        self.assertIn("device/google/cuttlefish/shared/config/ueventd.rc", script)
+        self.assertIn('cat -- "$ueventd_base" "$tmp_stage/ueventd.rc" >"$ueventd_merged"', script)
+        self.assertIn("vendor/etc/ueventd.rc in the product out lacks the /dev/video10", script)
 
 
 class CameraBridgeCmdlineTests(unittest.TestCase):

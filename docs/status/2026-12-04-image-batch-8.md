@@ -15,8 +15,8 @@
 
 ## 这一轮装了什么
 
-- 摄像头 DAC 规则改挂 `/odm/etc/ueventd.rc`：`/vendor/etc/ueventd.rc` 已被 Cuttlefish 的 vendor 镜像占用，同一个目标两条规则会让 Soong 图直接失败；`/odm` 在 `vendor` 之后被 import，规则表反向扫描，`/dev/video10 0666` 仍然覆盖 vendor 的 `0660 system camera`，而 Cuttlefish 的 `/dev/hvc*`、`/dev/dri` 规则保持不动。
-- `PRODUCT_PACKAGES` 过滤 `Bluetooth`（`com.android.bt` APEX 保留，`framework-bluetooth.jar` 在 `BOOTCLASSPATH` 上）。
+- 摄像头 DAC 规则改挂 `/odm/etc/ueventd.rc`：`/vendor/etc/ueventd.rc` 已被 Cuttlefish 的 vendor 镜像占用，同一个目标两条规则会让 Soong 图直接失败。**这条改动没有生效**：开机后 `/odm/etc/ueventd.rc` 不存在，`/dev/video10` 仍是 `0660 system camera`。[验收](2026-12-04-image-batch-8-acceptance.md)按 liblp 解出 odm 分区确认文件没进镜像；下一轮改为产品自己拥有 vendor 那个文件，并在构建结束时断言。
+- `PRODUCT_PACKAGES` 过滤 `Bluetooth`（`com.android.bt` APEX 保留，`framework-bluetooth.jar` 在 `BOOTCLASSPATH` 上）。**这条对开关机现象无效**：应用由 APEX 里的 `app/Bluetooth.apk` 提供，过滤掉同名模块不会让它消失，`droid.bluetooth` 的 25 秒崩溃循环仍在，见[验收](2026-12-04-image-batch-8-acceptance.md)。
 - 代理预编译包重打，清单含 `WRITE_SETTINGS`，`signature|privileged` 权限与白名单在预检里对照。
 - microG `signingInfo` 补丁。
 
@@ -50,6 +50,6 @@
 
 ## 未完成
 
-- **WHP 验收**：开机确认 `pm list packages` 无蓝牙、`dumpsys connectivity` 的 `eth0` 为 `ETHERNET&NOT_METERED&VALIDATED`、`http_proxy` 为空、音频输出设备存在、冷启动与空闲数字与第五批 19.2 s / 5.99% 对照。
+- **WHP 验收**：已完成，见[第八批验收](2026-12-04-image-batch-8-acceptance.md)。通过：启动、默认语区中文、`http_proxy=:0`、`eth0 … VALIDATED`、音频输出设备、microG 的 `signingInfo` 假装（`legacy=signing=fake`）。未通过：摄像头 DAC（odm 规则没进镜像）与蓝牙（应用在 `com.android.bt` APEX 里，`PRODUCT_PACKAGES` 过滤不掉，崩溃循环仍在）。冷启动 31.0 s，空闲 CPU 2.19%（宿主侧本实例进程树）。
 - **`user` 变体的磁盘**：`out/soong/.intermediates` 111 GB，其中 `android_x86_64*` 变体目录约 49 GB；切 `user` 预计再加 45–55 GB，当前空闲 99 GB，编前应先删旧 dist 并把 ccache 上限压到 12 GB 左右，或者扩盘。
 - **`--no-microg` 对照**：第 17 项空闲归因需要，未在本轮实例里编。

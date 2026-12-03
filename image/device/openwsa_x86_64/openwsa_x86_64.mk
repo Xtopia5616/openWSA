@@ -75,13 +75,12 @@ PRODUCT_COPY_FILES += \
 # allow it. SELinux still restricts video_device writes to openwsa_agent through the
 # neverallow carve-out in image/patches/system/sepolicy.
 #
-# The rule goes to /odm, not /vendor: the Cuttlefish vendor image already installs its
-# own /vendor/etc/ueventd.rc (device/google/cuttlefish/shared/config), and two rules for
-# one output path fail the Soong graph. /odm/etc/ueventd.rc is imported after the vendor
-# one and ueventd scans the rule list in reverse, so this rule still wins while the
-# Cuttlefish vendor rules (/dev/hvc* and /dev/dri) stay in place.
+# The staged ueventd.rc is AOSP's Cuttlefish file with this product's rule appended
+# (`aosp17.sh stage` composes them), and it owns /vendor/etc/ueventd.rc: the Cuttlefish
+# prebuilt_etc module that normally installs that path is filtered out of
+# PRODUCT_PACKAGES below, because two rules for one output path fail the Soong graph.
 PRODUCT_COPY_FILES += \
-    device/openwsa/openwsa_x86_64/ueventd.rc:$(TARGET_COPY_OUT_ODM)/etc/ueventd.rc
+    device/openwsa/openwsa_x86_64/ueventd.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc
 
 # Language packs. The host's language is applied at first boot (LOCALE_INFO), which only
 # changes the UI if the framework carries that locale's resources. Product variables from the
@@ -145,6 +144,12 @@ $(call inherit-product-if-exists, device/openwsa/openwsa_x86_64/microg/microg-pr
 # 25 s. Drop both apps after every inherit has been evaluated; the com.android.bt APEX
 # stays because framework-bluetooth.jar is on BOOTCLASSPATH.
 PRODUCT_PACKAGES := $(filter-out NfcNci cuttlefish_overlay_nfc Bluetooth,$(PRODUCT_PACKAGES))
+
+# The camera DAC rule ships as /vendor/etc/ueventd.rc, which the Cuttlefish vendor image
+# otherwise installs through device_google_cuttlefish_shared_config_ueventd_rc. Two
+# rules for one output path fail the Soong graph, so the product owns the file (aosp17.sh
+# stage composes AOSP's copy with the rule in ueventd.rc) and this module is dropped.
+PRODUCT_PACKAGES := $(filter-out device_google_cuttlefish_shared_config_ueventd_rc,$(PRODUCT_PACKAGES))
 
 # Keep release builds Soong-only when RELEASE_SOONG_ONLY_CUTTLEFISH is enabled.
 ifeq ($(TARGET_PRODUCT),openwsa_x86_64)
