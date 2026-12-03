@@ -76,6 +76,14 @@ done
 source_dir=$(realpath -m -- "$source_dir")
 kernel_dist=$(realpath -m -- "$kernel_dist")
 
+# The camera neverallow carve-out lives in image/patches/system/sepolicy; preflight and
+# build only apply per-project patches when OPENWSA_AOSP_PATCH_DIR is set, so default it
+# here instead of relying on every caller to export it. Without it the agent's own
+# sepolicy rule references a type that does not exist and the policy compile fails.
+if [[ -z ${OPENWSA_AOSP_PATCH_DIR:-} && -d $root/image/patches ]]; then
+    export OPENWSA_AOSP_PATCH_DIR=$root/image/patches
+fi
+
 # preflight and build must see the same environment: Soong records CC_WRAPPER and
 # USE_CCACHE, and re-plans the whole build graph when either flips between runs.
 export OPENWSA_CCACHE=${OPENWSA_CCACHE:-1}
@@ -91,6 +99,7 @@ echo "repo:        $root"
 echo "source:      $source_dir"
 echo "kernel-dist: $kernel_dist"
 echo "product:     $product"
+echo "patches:     ${OPENWSA_AOSP_PATCH_DIR:-none}"
 
 bash image/kernel.sh verify "$kernel_dist"
 

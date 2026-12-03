@@ -60,7 +60,32 @@ HAL 收到 `initialize` 之后没有任何进展，20 秒后被判定“起不�
 
 ## 构建与验收
 
-本轮镜像改动只有产品包过滤与文档，构建风险低；`preflight --soong` 会先校验 `PRODUCT_PACKAGES` 里不再有 `Bluetooth`。
+本轮镜像改动只有产品包过滤、代理开关与文档，但构建内容有两处容易漏：
+
+1. **代理预编译包要重打。** `.artifacts/openwsa-agent-prebuilts` 里的 APK 是 12-03 15:32 的，代理源码在 23:51 之后才加 `WRITE_SETTINGS` 与白名单。不重打就编，镜像里的代理仍是旧版，第 7、9 项会照旧失败。本轮已执行：
+
+   ```powershell
+   pwsh guest/agent/build-agent.ps1
+   pwsh guest/agent/make-agent-prebuilts.ps1
+   ```
+
+   新包 `SHA256SUMS` 为 `3e5442d3…`，`aapt2 dump badging` 已确认清单含 `WRITE_SETTINGS`。
+
+2. **`image/patches` 要进 `OPENWSA_AOSP_PATCH_DIR`。** 摄像头的 neverallow 豁免在 `image/patches/system/sepolicy/`，`aosp17.sh` 只在设置了该变量时才应用；以前靠调用方手工导出，漏掉时策略编译会因为代理 `.te` 引用未知类型而失败。`tools/cloud/build-image.sh` 现在默认导出仓库里的 `image/patches`（可用同名环境变量覆盖），构建日志会打印 `patches: …`。
+
+构建命令（云上）：
+
+```bash
+# 删掉旧 stamp，确保 stage/preflight 重跑并带上新代理包
+rm -f /data/builder/logs/.staged-ok
+tools/cloud/build-image.sh --force-stage \
+    --source /data/builder/openwsa-aosp17 \
+    --kernel-dist /data/builder/kernel-dist \
+    --agent <openwsa-agent-prebuilts 的 tar.gz 解包目录> \
+    --log /data/builder/logs/build-b7.log
+```
+
+`preflight --soong` 会先挡下：microG 补丁对不上 Android 17、摄像头 neverallow、`m services`、`PRODUCT_PACKAGES` 里仍有 `Bluetooth`、`card_label` 回潮。同一实例里再编一份 `--no-microg` 作第 17 项的对照。
 
 验收：
 

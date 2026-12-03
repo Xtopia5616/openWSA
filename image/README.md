@@ -110,7 +110,7 @@ bash image/kernel.sh sync "$HOME/openwsa-kernel"
 
 一次完整的云端构建、产物校验与 WHP 启动验收记录见 [2026-12-02 M2 云端构建](../docs/status/2026-12-02-m2-cloud-build.md)。
 
-无人值守的构建机建议用 [`tools/cloud/build-image.sh`](../tools/cloud/build-image.sh) 驱动：它先复核内核产物，再跑一次 `stage` 与 `preflight` 并把结果记到源码目录的 `.openwsa-staged`，之后执行 `build`；中断后重复同一条命令即可，`stage`/`preflight` 会被跳过，ninja 从已有 `out/` 继续。它的 `preflight` 带 `--soong`，因此 SELinux neverallow 与 microG 预签名 APK 的问题在几分钟内失败，而不是在全量编译末尾；调试一棵已知这两项都坏的树时用 `OPENWSA_PREFLIGHT_FAILFAST=0` 恢复零编译。
+无人值守的构建机建议用 [`tools/cloud/build-image.sh`](../tools/cloud/build-image.sh) 驱动：它先复核内核产物，再跑一次 `stage` 与 `preflight` 并把结果记到源码目录的 `.openwsa-staged`，之后执行 `build`；中断后重复同一条命令即可，`stage`/`preflight` 会被跳过，ninja 从已有 `out/` 继续。它的 `preflight` 带 `--soong`，因此 SELinux neverallow 与 microG 预签名 APK 的问题在几分钟内失败，而不是在全量编译末尾；调试一棵已知这两项都坏的树时用 `OPENWSA_PREFLIGHT_FAILFAST=0` 恢复零编译。它还默认把仓库的 `image/patches` 导出为 `OPENWSA_AOSP_PATCH_DIR`（摄像头的 neverallow 豁免在里面），可以用同名环境变量覆盖；构建日志开头会打印实际使用的补丁目录。
 
 ```bash
 tools/cloud/build-image.sh --source "$HOME/openwsa-aosp17" \

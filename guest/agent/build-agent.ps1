@@ -1,4 +1,4 @@
-﻿# Build the OpenWSA guest agent APK (docs/design/guest-agent.md section 6).
+# Build the OpenWSA guest agent APK (docs/design/guest-agent.md section 6).
 #
 #   pwsh guest/agent/build-agent.ps1
 #
@@ -36,10 +36,15 @@ foreach ($tool in @(
 }
 
 $out = Join-Path $root 'build'
+# Keep the debug signing key across rebuilds: the output directory is wiped below, and a
+# regenerated key would change the APK's signer on every build for no reason.
+$keystoreFile = Join-Path $out 'debug.keystore'
+$keystoreBytes = if (Test-Path $keystoreFile) { [System.IO.File]::ReadAllBytes($keystoreFile) } else { $null }
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 foreach ($d in 'lib\x86_64', 'classes', 'dex', 'gen', 'res-compiled') {
     New-Item -ItemType Directory -Force (Join-Path $out $d) | Out-Null
 }
+if ($keystoreBytes) { [System.IO.File]::WriteAllBytes($keystoreFile, $keystoreBytes) }
 
 Write-Host '== native library (x86_64 only) =='
 $lib = Join-Path $out 'lib\x86_64\libopenwsa_agent.so'
@@ -94,11 +99,13 @@ Write-Host '== sign =='
 $ErrorActionPreference = 'Continue'
 $env:JAVA_HOME = $jbr
 $keystore = Join-Path $root 'build\debug.keystore'
-& (Join-Path $jbr 'bin\keytool.exe') -genkeypair -keystore $keystore `
-    -storepass android -keypass android -alias androiddebugkey `
-    -dname 'CN=OpenWSA Agent Debug,O=OpenWSA,C=US' -keyalg RSA -keysize 2048 `
-    -validity 10000 2>&1 | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'keytool failed' }
+if (-not (Test-Path $keystore)) {
+    & (Join-Path $jbr 'bin\keytool.exe') -genkeypair -keystore $keystore `
+        -storepass android -keypass android -alias androiddebugkey `
+        -dname 'CN=OpenWSA Agent Debug,O=OpenWSA,C=US' -keyalg RSA -keysize 2048 `
+        -validity 10000 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'keytool failed' }
+}
 $aligned = Join-Path $out 'openwsa-agent-aligned.apk'
 $signed = Join-Path $out 'openwsa-agent.apk'
 & (Join-Path $buildTools 'zipalign.exe') -f -p 4 $unsigned $aligned

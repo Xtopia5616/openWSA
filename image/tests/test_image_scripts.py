@@ -399,6 +399,13 @@ class MicroGTests(unittest.TestCase):
         script = (IMAGE_DIR.parent / "tools" / "cloud" / "build-image.sh").read_text(encoding="utf-8")
         self.assertIn('preflight "$source_dir" "$product" --soong', script)
 
+    def test_cloud_build_applies_the_repo_patch_directory(self) -> None:
+        # image/patches/system/sepolicy carries the camera neverallow carve-out; without
+        # OPENWSA_AOSP_PATCH_DIR the staged agent sepolicy references an unknown type.
+        script = (IMAGE_DIR.parent / "tools" / "cloud" / "build-image.sh").read_text(encoding="utf-8")
+        self.assertIn("OPENWSA_AOSP_PATCH_DIR", script)
+        self.assertIn("image/patches", script)
+
 
 class OverlayTests(unittest.TestCase):
     """Resource types must match the framework's, or the overlay silently does nothing."""
