@@ -80,9 +80,11 @@ class Console:
         while True:
             try:
                 chunk = self.pipe.read(4096)
-            except OSError:
+            except OSError as e:
+                print(f"\n[console] 串口读取失败：{e}", flush=True)
                 return
             if not chunk:
+                print("\n[console] 串口读到 EOF（对端关闭了管道）", flush=True)
                 return
             text = decoder.decode(chunk)
             with self.lock:
@@ -331,30 +333,44 @@ def clean_chunk(chunk: str, command: str) -> str:
 
 
 def run_command(con: "Console", command: str, timeout: float = 120.0) -> tuple[bool, str]:
-    """执行一条命令并返回它的输出（去掉内核日志、提示符与命令回显）。"""
+    """执行一条命令并返回它的输出（去掉内核日志、提示符与命令回显）。
+
+    8250 的输入侧没有流控。把「命令」和「结束标记」写成两次追加，客机一边输出一边
+    接收时后一行会整行丢掉（实测 0.2 秒间隔下结束标记经常丢，只能等超时）。这里把
+    开始标记、命令与结束标记合并成一行，每次只写一行；没有看到开始标记就整行重发，
+    看到开始标记后再短重发结束标记，最多补三次。
+    """
     global _run_counter
     _run_counter += 1
     n = _run_counter
     begin, end = f"B{n}Z", f"E{n}Z"
+    line = f"echo {begin}; {{ {command} ; }} </dev/null 2>&1; echo {end}"
 
-    # 标记行必须作为命令的输出出现，而不是命令回显。客机 tty 偶尔会丢掉启动阶段
-    # 的最初几行，所以标记行允许重发。
     for _ in range(4):
-        con.send(f"echo {begin}")
+        con.send(line)
         if con.wait_line(begin, 15) >= 0:
             break
     else:
         return False, ""
 
     start = con.cursor
-    con.send(command)
-    con.send(f"echo {end}")
     end_pos = con.wait_line(end, timeout)
+    if end_pos < 0:
+        for _ in range(3):
+            con.send(f"echo {end}")
+            end_pos = con.wait_line(end, 20)
+            if end_pos >= 0:
+                break
     if end_pos < 0:
         return False, ""
     with con.lock:
         chunk = con.text[start:end_pos]
-    return True, clean_chunk(chunk, command)
+    out = clean_chunk(chunk, command)
+    # 整行发送时客机会回显整行（含两个标记），那一行不是命令输出。
+    out = "\n".join(
+        part for part in out.split("\n") if begin not in part and end not in part
+    )
+    return True, out
 
 
 def run_any(con: "Console", command: str, timeout: float = 120.0) -> tuple[bool, str]:

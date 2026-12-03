@@ -40,6 +40,12 @@ jobs:
       - name: Doctor smoke test
         run: cargo run --release -p openwsa-launcher -- doctor
 
+      - name: Offline build from vendored sources
+        shell: bash
+        run: |
+          bash tools/dev/vendor.sh
+          cargo build --workspace --offline
+
   linux:
     name: Linux scripts & patches
     runs-on: ubuntu-latest
@@ -48,11 +54,19 @@ jobs:
 
       - name: Check shell scripts
         run: |
-          bash -n image/aosp17.sh image/kernel.sh image/lib.sh
-          shellcheck -x image/aosp17.sh image/kernel.sh image/lib.sh
+          bash -n image/aosp17.sh image/kernel.sh image/lib.sh tools/dev/vendor.sh \
+            tools/cloud/build-image.sh
+          shellcheck -x image/aosp17.sh image/kernel.sh image/lib.sh tools/dev/vendor.sh \
+            tools/cloud/build-image.sh
 
       - name: Test image Python helpers
         run: python3 -m unittest discover -s image/tests -v
+
+      - name: Test cloud tooling
+        run: python3 -m unittest discover -s tools/cloud/tests -v
+
+      - name: Check documentation links
+        run: python3 tools/dev/check-links.py .
 
       - name: Check crosvm patch stack against pinned commit
         run: |

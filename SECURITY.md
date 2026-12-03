@@ -11,7 +11,7 @@
 - 文件共享只开放用户指定的目录，默认不共享任何宿主路径；共享经 vsock 控制与数据双通道由客机服务访问，宿主代理对所有请求做规范化路径边界校验，不移植 virtio-fs（[ADR-0013](docs/adr/0013-file-sharing-vsock.md)）。
 - adb 默认关闭；开启后只监听本机回环地址。
 - 剪贴板同步可关闭，并且只在安卓应用窗口处于前台时把宿主剪贴板传入客户机。
-- 签名伪造补丁只对 microG 的包名与签名生效；默认构建不启用，microG 为可选组件（[ADR-0016](docs/adr/0016-microg-optional.md)）。
+- 签名伪造补丁只对 microG 的三个包名生效，且包必须是系统分区的特权应用、只有一个签名者并带有 microG 发布证书；相关权限 `FAKE_PACKAGE_SIGNATURE` 不可由用户授予，也不授给其他应用。`OPENWSA_MICROG=0` 的构建不含 microG 与该补丁（[ADR-0021](docs/adr/0021-microg-default-restricted-spoofing.md)）。
 - libndk_translation 由用户提供，项目不分发，下载器只校验哈希。
 
 当前仓库包含启动器环境探测（`doctor`）、crosvm 补丁集与镜像流水线，上述桌面与沙箱约束随 M3、M4 落地。

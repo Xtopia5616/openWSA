@@ -1,0 +1,49 @@
+diff --git a/src/crosvm/sys/windows/broker.rs b/src/crosvm/sys/windows/broker.rs
+index c5f11c009..6d929c97a 100644
+--- a/src/crosvm/sys/windows/broker.rs
++++ b/src/crosvm/sys/windows/broker.rs
+@@ -1604,10 +1604,15 @@ fn platform_create_snd(
+ 
+     let (backend_config_product, vmm_config_product) = get_snd_product_configs()?;
+ 
++    let (input_devices, input_streams) = if card_index == 0 {
++        (num_input_sound_devices(cfg), num_input_sound_streams(cfg))
++    } else {
++        (0, 0)
++    };
+     let parameters = SndParameters {
+         backend: "winaudio".try_into().unwrap(),
+-        num_input_devices: num_input_sound_devices(cfg),
+-        num_input_streams: num_input_sound_streams(cfg),
++        num_input_devices: input_devices,
++        num_input_streams: input_streams,
+         ..Default::default()
+     };
+ 
+diff --git a/src/sys/windows/generic.rs b/src/sys/windows/generic.rs
+index d29944c0f..314bb340f 100644
+--- a/src/sys/windows/generic.rs
++++ b/src/sys/windows/generic.rs
+@@ -199,12 +199,20 @@ pub(super) fn push_snd_control_tubes(
+ 
+ #[cfg(feature = "audio")]
+ pub(crate) fn num_input_sound_devices(_cfg: &Config) -> u32 {
+-    0
++    if std::env::var_os("OPENWSA_MIC_CAPTURE").as_deref() == Some(std::ffi::OsStr::new("1")) {
++        1
++    } else {
++        0
++    }
+ }
+ 
+ #[cfg(feature = "audio")]
+ pub(crate) fn num_input_sound_streams(_cfg: &Config) -> u32 {
+-    0
++    if std::env::var_os("OPENWSA_MIC_CAPTURE").as_deref() == Some(std::ffi::OsStr::new("1")) {
++        1
++    } else {
++        0
++    }
+ }
+ 
+ #[cfg(feature = "gpu")]

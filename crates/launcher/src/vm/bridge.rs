@@ -1,0 +1,2186 @@
+//! OpenWSA 宿主交互桥：IME 提交桥（ADR-0014）、vsock 双通道代理与共享目录安全访问（ADR-0013）、
+//! Display 0 弹窗兜底检测（ADR-0015）、剪贴板与宿主代理/DNS 同步。
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::io;
+use std::io::BufRead;
+use std::io::BufReader;
+use std::io::Read;
+use std::io::Write;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Component;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::thread;
+use std::thread::JoinHandle;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use super::notify::Notifier;
+use super::pipe::open_client_pipe;
+
+pub const VSOCK_CONTROL_PORT: u32 = 5000;
+pub const VSOCK_DATA_PORT: u32 = 5001;
+pub const MAX_APP_WINDOWS: u32 = 8;
+const MAX_COMMAND_RESULTS: usize = 64;
+
+const MAX_IME_QUEUE: usize = 256;
+const MAX_ALERT_QUEUE: usize = 64;
+const MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const CF_UNICODETEXT: u32 = 13;
+const GMEM_MOVEABLE: u32 = 0x0002;
+const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+const PIPE_WAIT: u32 = 0x0000_0000;
+const ERROR_PIPE_CONNECTED: i32 = 535;
+const ERROR_IO_PENDING: i32 = 997;
+
+#[repr(C)]
+struct SecurityAttributes {
+    n_length: u32,
+    lp_security_descriptor: *mut core::ffi::c_void,
+    b_inherit_handle: i32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateNamedPipeW(
+        lp_name: *const u16,
+        dw_open_mode: u32,
+        dw_pipe_mode: u32,
+        n_max_instances: u32,
+        n_out_buffer_size: u32,
+        n_in_buffer_size: u32,
+        n_default_time_out: u32,
+        lp_security_attributes: *const SecurityAttributes,
+    ) -> isize;
+    fn ConnectNamedPipe(h_named_pipe: isize, lp_overlapped: *mut core::ffi::c_void) -> i32;
+    fn DisconnectNamedPipe(h_named_pipe: isize) -> i32;
+    fn LocalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> isize;
+    fn GlobalLock(h_mem: isize) -> *mut core::ffi::c_void;
+    fn GlobalUnlock(h_mem: isize) -> i32;
+    fn GlobalFree(h_mem: isize) -> isize;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string_security_descriptor: *const u16,
+        string_sd_revision: u32,
+        security_descriptor: *mut *mut core::ffi::c_void,
+        security_descriptor_size: *mut u32,
+    ) -> i32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn OpenClipboard(h_wnd_new_owner: isize) -> i32;
+    fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
+    fn GetClipboardData(u_format: u32) -> isize;
+    fn SetClipboardData(u_format: u32, h_mem: isize) -> isize;
+}
+
+use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::RawHandle;
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    Path::new(s)
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// 创建 NamedPipe 服务端实例；`allow_low_il=true` 时允许 Low IL 沙箱 GPU 子进程写入。
+pub(super) fn create_pipe_server(pipe_name: &str, allow_low_il: bool) -> io::Result<File> {
+    let wide_name = to_wide_null(pipe_name);
+    let mut sd_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut sa = SecurityAttributes {
+        n_length: size_of::<SecurityAttributes>() as u32,
+        lp_security_descriptor: std::ptr::null_mut(),
+        b_inherit_handle: 0,
+    };
+    let sa_ptr = if allow_low_il {
+        let sddl = to_wide_null("D:(A;;GRGW;;;WD)S:(ML;;NW;;;LW)");
+        // SAFETY: SDDL 字符串以 NUL 结尾，输出指针由 LocalFree 释放。
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut sd_ptr,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 && !sd_ptr.is_null() {
+            sa.lp_security_descriptor = sd_ptr;
+            &sa as *const SecurityAttributes
+        } else {
+            std::ptr::null()
+        }
+    } else {
+        std::ptr::null()
+    };
+
+    // SAFETY: 参数为有效的 NUL 结尾管道名和可选安全描述符。
+    let handle = unsafe {
+        CreateNamedPipeW(
+            wide_name.as_ptr(),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            64,
+            65536,
+            65536,
+            0,
+            sa_ptr,
+        )
+    };
+    if !sd_ptr.is_null() {
+        // SAFETY: `sd_ptr` 由 ConvertStringSecurityDescriptorToSecurityDescriptorW 分配。
+        unsafe {
+            LocalFree(sd_ptr);
+        }
+    }
+    if handle == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: 刚创建的有效命名管道句柄，由 File 接管所有权。
+    Ok(unsafe { File::from_raw_handle(handle as RawHandle) })
+}
+
+pub(super) fn accept_pipe_client(handle: RawHandle) -> io::Result<()> {
+    // SAFETY: `handle` 为 `CreateNamedPipeW` 返回的有效句柄。
+    let ok = unsafe { ConnectNamedPipe(handle as isize, std::ptr::null_mut()) };
+    if ok != 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(ERROR_PIPE_CONNECTED) | Some(ERROR_IO_PENDING)
+    ) {
+        Ok(())
+    } else {
+        Err(err)
+    }
+}
+
+fn wake_pipe_accept(pipe_name: &str) {
+    let _ = open_client_pipe(pipe_name, false, Duration::from_millis(200), None);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedRoot {
+    pub alias: String,
+    pub host_path: PathBuf,
+}
+
+impl SharedRoot {
+    /// 解析 `<dir>` 或 `<alias>=<dir>` 形式的共享目录配置，并验证为已存在目录。
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let (alias, raw_path) = match spec.split_once('=') {
+            Some((a, p)) if !a.trim().is_empty() && !p.trim().is_empty() => (a.trim(), p.trim()),
+            _ => {
+                let p = Path::new(spec.trim());
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("share");
+                (name, spec.trim())
+            }
+        };
+        if alias.contains(['/', '\\', ':', '.']) {
+            return Err(format!("共享目录别名 '{alias}' 不可包含路径分隔符"));
+        }
+        let canonical = std::fs::canonicalize(raw_path)
+            .map_err(|e| format!("共享目录 '{}' 不存在或无法解析：{e}", raw_path))?;
+        if !canonical.is_dir() {
+            return Err(format!("共享路径 '{}' 不是目录", canonical.display()));
+        }
+        Ok(Self {
+            alias: alias.to_string(),
+            host_path: canonical,
+        })
+    }
+}
+
+/// 将共享逻辑路径 `<alias>/<rel>` 解析到授权目录内部，拒绝任何越权与目录穿越。
+pub fn resolve_shared_path(roots: &[SharedRoot], virtual_path: &str) -> io::Result<PathBuf> {
+    if roots.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "未配置任何共享目录（默认不共享宿主路径）",
+        ));
+    }
+    let trimmed = virtual_path.trim_start_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "共享路径为空或包含非法字符",
+        ));
+    }
+    let mut parts = trimmed.split(['/', '\\']).filter(|s| !s.is_empty());
+    let alias = parts
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "缺少共享根目录别名"))?;
+    let root = roots
+        .iter()
+        .find(|r| r.alias.eq_ignore_ascii_case(alias))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("共享别名 '{alias}' 未被授权"),
+            )
+        })?;
+
+    let mut rel = PathBuf::new();
+    for seg in parts {
+        let mut comps = Path::new(seg).components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(name)), None) => rel.push(name),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("拒绝越权路径段: '{seg}'"),
+                ));
+            }
+        }
+    }
+
+    let candidate = root.host_path.join(&rel);
+    if candidate.exists() {
+        let resolved = std::fs::canonicalize(&candidate)?;
+        if !resolved.starts_with(&root.host_path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "拒绝越过共享根目录边界的符号链接/重解析点访问",
+            ));
+        }
+        return Ok(resolved);
+    }
+
+    // 针对尚未创建的目标文件，校验其已存在祖先目录仍在 root 内。
+    if let Some(parent) = candidate.parent()
+        && parent.exists()
+    {
+        let resolved_parent = std::fs::canonicalize(parent)?;
+        if !resolved_parent.starts_with(&root.host_path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "拒绝向共享根目录之外写入文件",
+            ));
+        }
+        if let Some(file_name) = candidate.file_name() {
+            return Ok(resolved_parent.join(file_name));
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::NotFound, "目标父目录不存在"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImeCommitEvent {
+    pub seq: u64,
+    pub scanout_id: u32,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Display0Alert {
+    pub id: u64,
+    pub package: String,
+    pub title: String,
+    pub timestamp_ms: u64,
+}
+
+/// 宿主下发给客机代理的一条命令，由客机 `CMD_POLL` 取走并 `CMD_RESULT` 回报。
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostCommand {
+    AppLaunch {
+        package: String,
+        activity: String,
+        display_id: u32,
+    },
+    AppStop {
+        package: String,
+    },
+    ApkInstall {
+        name: String,
+        size: u64,
+    },
+    FileReceive {
+        drop_id: u64,
+        name: String,
+        size: u64,
+    },
+    CameraFrame {
+        drop_id: u64,
+        name: String,
+        width: u32,
+        height: u32,
+        size: u64,
+    },
+    LocationSet {
+        fix: super::location::LocationFix,
+    },
+    LocationClear,
+    Display0Focus,
+}
+
+impl HostCommand {
+    pub fn op(&self) -> &'static str {
+        match self {
+            Self::AppLaunch { .. } => "APP_LAUNCH",
+            Self::AppStop { .. } => "APP_STOP",
+            Self::ApkInstall { .. } => "APK_INSTALL",
+            Self::FileReceive { .. } => "FILE_RECEIVE",
+            Self::CameraFrame { .. } => "CAMERA_FRAME",
+            Self::LocationSet { .. } => "LOCATION_SET",
+            Self::LocationClear => "LOCATION_CLEAR",
+            Self::Display0Focus => "DISPLAY0_FOCUS",
+        }
+    }
+
+    /// 序列化成 `CMD_POLL` 应答里的一条命令。
+    pub fn to_json(&self, id: u64) -> String {
+        match self {
+            Self::AppLaunch {
+                package,
+                activity,
+                display_id,
+            } => format!(
+                "{{\"id\":{id},\"op\":\"APP_LAUNCH\",\"package\":{},\"activity\":{},\"display_id\":{display_id}}}",
+                json_escape(package),
+                json_escape(activity)
+            ),
+            Self::AppStop { package } => format!(
+                "{{\"id\":{id},\"op\":\"APP_STOP\",\"package\":{}}}",
+                json_escape(package)
+            ),
+            Self::ApkInstall { name, size } => format!(
+                "{{\"id\":{id},\"op\":\"APK_INSTALL\",\"name\":{},\"size\":{size}}}",
+                json_escape(name)
+            ),
+            Self::FileReceive {
+                drop_id,
+                name,
+                size,
+            } => format!(
+                "{{\"id\":{id},\"op\":\"FILE_RECEIVE\",\"drop_id\":{drop_id},\"name\":{},\"size\":{size}}}",
+                json_escape(name)
+            ),
+            Self::CameraFrame {
+                drop_id,
+                name,
+                width,
+                height,
+                size,
+            } => format!(
+                "{{\"id\":{id},\"op\":\"CAMERA_FRAME\",\"drop_id\":{drop_id},\"name\":{},\"width\":{width},\"height\":{height},\"size\":{size}}}",
+                json_escape(name)
+            ),
+            Self::LocationSet { fix } => format!(
+                "{{\"id\":{id},\"op\":\"LOCATION_SET\",\"lat\":{:.6},\"lon\":{:.6},\"alt\":{:.2},\"accuracy\":{:.2},\"speed\":{:.2},\"bearing\":{:.2}}}",
+                fix.lat, fix.lon, fix.alt, fix.accuracy, fix.speed, fix.bearing
+            ),
+            Self::LocationClear => format!("{{\"id\":{id},\"op\":\"LOCATION_CLEAR\"}}"),
+            Self::Display0Focus => format!("{{\"id\":{id},\"op\":\"DISPLAY0_FOCUS\"}}"),
+        }
+    }
+}
+
+/// 客机上报的一个可启动应用（用于开始菜单与 `openwsa launch` 补全）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestApp {
+    pub package: String,
+    pub label: String,
+    pub activity: String,
+    pub icon_png_b64: String,
+    pub updated_ms: u64,
+}
+
+/// 客机代理的运行状态。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GuestStatus {
+    pub boot_completed: bool,
+    pub ime_ready: bool,
+    pub accessibility: bool,
+    pub notification: bool,
+    pub display_count: u32,
+    pub native_bridge: String,
+    pub updated_ms: u64,
+}
+
+/// 一条命令的执行结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandResult {
+    pub id: u64,
+    pub ok: bool,
+    pub error: String,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedDrop {
+    pub id: u64,
+    pub path: PathBuf,
+    pub name: String,
+    pub size: u64,
+}
+
+const MAX_STAGED_DROPS: usize = 32;
+
+/// 桥接运行环境：日志目录、crosvm 控制通道、应用窗口默认尺寸与通知器。
+///
+/// 单测里可以构造一个只有默认值的环境（`run_dir` / `crosvm` 为空），
+/// 涉及文件与显示分配的路径会被跳过或返回明确错误。
+pub struct BridgeEnv {
+    pub run_dir: Option<PathBuf>,
+    pub crosvm: Option<PathBuf>,
+    pub control_pipe: Option<String>,
+    pub window_width: u32,
+    pub window_height: u32,
+    pub window_dpi: u32,
+    pub clipboard_enabled: bool,
+    pub notifier: Option<Arc<Notifier>>,
+    pub staged_apk: Mutex<Option<PathBuf>>,
+    pub staged_drops: Mutex<(u64, VecDeque<StagedDrop>)>,
+}
+
+impl BridgeEnv {
+    // 八个字段都是 `run` 里现成的独立值，包成中间结构只会多一层搬运。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        run_dir: Option<PathBuf>,
+        crosvm: Option<PathBuf>,
+        control_pipe: Option<String>,
+        window_width: u32,
+        window_height: u32,
+        window_dpi: u32,
+        clipboard_enabled: bool,
+        notifier: Option<Arc<Notifier>>,
+    ) -> Self {
+        Self {
+            run_dir,
+            crosvm,
+            control_pipe,
+            window_width,
+            window_height,
+            window_dpi,
+            clipboard_enabled,
+            notifier,
+            staged_apk: Mutex::new(None),
+            staged_drops: Mutex::new((0, VecDeque::new())),
+        }
+    }
+
+    pub fn stage_drop(&self, path: PathBuf, name: String, size: u64) -> u64 {
+        let mut guard = self.staged_drops.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 += 1;
+        let id = guard.0;
+        if guard.1.len() >= MAX_STAGED_DROPS {
+            guard.1.pop_front();
+        }
+        guard.1.push_back(StagedDrop {
+            id,
+            path,
+            name,
+            size,
+        });
+        id
+    }
+
+    pub fn lookup_drop(&self, id: u64) -> Option<StagedDrop> {
+        let guard = self.staged_drops.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1.iter().find(|d| d.id == id).cloned()
+    }
+
+    #[cfg(test)]
+    pub fn for_tests(clipboard_enabled: bool) -> Self {
+        Self::new(None, None, None, 480, 800, 240, clipboard_enabled, None)
+    }
+
+    pub(super) fn log_line(&self, file: &str, line: &str) {
+        let Some(dir) = &self.run_dir else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(dir);
+        let mut handle = match OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(file))
+        {
+            Ok(handle) => handle,
+            Err(_) => return,
+        };
+        let _ = writeln!(handle, "{line}");
+    }
+
+    fn apps_path(&self) -> Option<PathBuf> {
+        self.run_dir.as_ref().map(|dir| dir.join("apps.jsonl"))
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[derive(Default)]
+pub struct BridgeState {
+    pub focused_scanout: u32,
+    pub active_scanouts: BTreeSet<u32>,
+    pub window_activation_seen: bool,
+    next_seq: u64,
+    ime_commits: VecDeque<ImeCommitEvent>,
+    display0_alerts: VecDeque<Display0Alert>,
+    next_command_id: u64,
+    pub commands: VecDeque<(u64, HostCommand)>,
+    pub command_results: VecDeque<CommandResult>,
+    pub apps: BTreeMap<String, GuestApp>,
+    pub notifications: BTreeMap<String, String>,
+    pub status: GuestStatus,
+    /// 已经分配到某个窗口显示的应用，避免同一应用重复开窗。
+    pub app_display: BTreeMap<String, u32>,
+}
+
+impl BridgeState {
+    pub fn record_focus(&mut self, scanout_id: u32) {
+        self.focused_scanout = scanout_id;
+    }
+
+    pub fn record_window_activate(&mut self, scanout_id: u32, active: bool) {
+        self.window_activation_seen = true;
+        if active {
+            self.active_scanouts.insert(scanout_id);
+            self.focused_scanout = scanout_id;
+        } else {
+            self.active_scanouts.remove(&scanout_id);
+        }
+    }
+
+    /// 剪贴板仅在安卓窗口处于前台（或尚未收到窗口激活事件前的兼容状态）时允许传入客机。
+    pub fn is_foreground(&self) -> bool {
+        !self.window_activation_seen || !self.active_scanouts.is_empty()
+    }
+
+    pub fn push_ime_commit(&mut self, scanout_id: u32, text: String) {
+        self.next_seq += 1;
+        if self.ime_commits.len() >= MAX_IME_QUEUE {
+            self.ime_commits.pop_front();
+        }
+        self.ime_commits.push_back(ImeCommitEvent {
+            seq: self.next_seq,
+            scanout_id,
+            text,
+        });
+    }
+
+    pub fn drain_ime_commits(&mut self) -> Vec<ImeCommitEvent> {
+        self.ime_commits.drain(..).collect()
+    }
+
+    /// 记录客机主屏 `Display 0` 上出现的系统弹窗/授权对话框，避免主屏隐藏时用户无感知。
+    pub fn record_display0_alert(&mut self, package: String, title: String) -> Display0Alert {
+        self.next_seq += 1;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let alert = Display0Alert {
+            id: self.next_seq,
+            package,
+            title,
+            timestamp_ms: now_ms,
+        };
+        if self.display0_alerts.len() >= MAX_ALERT_QUEUE {
+            self.display0_alerts.pop_front();
+        }
+        self.display0_alerts.push_back(alert.clone());
+        alert
+    }
+
+    pub fn pending_display0_alerts(&self) -> Vec<Display0Alert> {
+        self.display0_alerts.iter().cloned().collect()
+    }
+
+    pub fn dismiss_display0_alert(&mut self, id: u64) -> bool {
+        if let Some(pos) = self.display0_alerts.iter().position(|a| a.id == id) {
+            self.display0_alerts.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 入队一条宿主命令，返回命令 id。
+    pub fn enqueue(&mut self, command: HostCommand) -> u64 {
+        self.next_command_id += 1;
+        let id = self.next_command_id;
+        self.commands.push_back((id, command));
+        id
+    }
+
+    /// 取走最多 `max` 条待执行命令。
+    pub fn poll_commands(&mut self, max: usize) -> Vec<(u64, HostCommand)> {
+        let count = max.clamp(1, 32).min(self.commands.len());
+        self.commands.drain(..count).collect()
+    }
+
+    /// 记录客机回报的命令结果，只保留最近若干条供 `openwsa status` 查看。
+    pub fn record_command_result(&mut self, id: u64, ok: bool, error: String) -> CommandResult {
+        let result = CommandResult {
+            id,
+            ok,
+            error,
+            timestamp_ms: now_ms(),
+        };
+        if self.command_results.len() >= MAX_COMMAND_RESULTS {
+            self.command_results.pop_front();
+        }
+        self.command_results.push_back(result.clone());
+        result
+    }
+}
+
+pub fn json_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('"');
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_unescape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('/') => out.push('/'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                if let Ok(code) = u32::from_str_radix(&hex, 16)
+                    && let Some(c) = char::from_u32(code)
+                {
+                    out.push(c);
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+pub(super) fn extract_json_string(line: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let pos = line.find(&pat)?;
+    let after_key = &line[pos + pat.len()..];
+    let colon = after_key.find(':')?;
+    let val = after_key[colon + 1..].trim_start();
+    if !val.starts_with('"') {
+        return None;
+    }
+    let mut escaped = false;
+    let mut end = None;
+    for (idx, ch) in val[1..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            end = Some(1 + idx);
+            break;
+        }
+    }
+    let end = end?;
+    Some(json_unescape(&val[1..end]))
+}
+
+fn json_val_after_key<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{key}\"");
+    let pos = line.find(&pat)?;
+    let after_key = &line[pos + pat.len()..];
+    let colon = after_key.find(':')?;
+    Some(after_key[colon + 1..].trim_start())
+}
+
+pub(super) fn extract_json_u64(line: &str, key: &str) -> Option<u64> {
+    let val = json_val_after_key(line, key)?;
+    let digits: String = val.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+pub(super) fn extract_json_f64(line: &str, key: &str) -> Option<f64> {
+    let val = json_val_after_key(line, key)?;
+    let num: String = val
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E'))
+        .collect();
+    num.parse().ok()
+}
+
+pub(super) fn extract_json_bool(line: &str, key: &str) -> Option<bool> {
+    let pat = format!("\"{key}\"");
+    let pos = line.find(&pat)?;
+    let after_key = &line[pos + pat.len()..];
+    let colon = after_key.find(':')?;
+    let val = after_key[colon + 1..].trim_start();
+    if val.starts_with("true") {
+        Some(true)
+    } else if val.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// 从 JSON 字符串提取 `"key":["a","b",...]` 里的字符串列表。
+pub(super) fn extract_json_string_array(line: &str, key: &str) -> Vec<String> {
+    let pat = format!("\"{key}\"");
+    let Some(pos) = line.find(&pat) else {
+        return Vec::new();
+    };
+    let after_key = &line[pos + pat.len()..];
+    let Some(colon) = after_key.find(':') else {
+        return Vec::new();
+    };
+    let val = after_key[colon + 1..].trim_start();
+    if !val.starts_with('[') {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut chars = val[1..].char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            ']' => break,
+            '"' => {
+                let mut raw = String::new();
+                let mut escaped = false;
+                for (_, inner) in chars.by_ref() {
+                    if escaped {
+                        raw.push('\\');
+                        raw.push(inner);
+                        escaped = false;
+                    } else if inner == '\\' {
+                        escaped = true;
+                    } else if inner == '"' {
+                        break;
+                    } else {
+                        raw.push(inner);
+                    }
+                }
+                let _ = idx;
+                out.push(json_unescape(&raw));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn app_to_json_line(app: &GuestApp) -> String {
+    format!(
+        "{{\"package\":{},\"label\":{},\"activity\":{},\"icon_png_b64\":{},\"updated_ms\":{}}}",
+        json_escape(&app.package),
+        json_escape(&app.label),
+        json_escape(&app.activity),
+        json_escape(&app.icon_png_b64),
+        app.updated_ms
+    )
+}
+
+fn read_clipboard_text() -> Option<String> {
+    // SAFETY: 仅读取剪贴板 Unicode 文本并在结束前关闭剪贴板句柄。
+    unsafe {
+        if OpenClipboard(0) == 0 {
+            return None;
+        }
+        let result = (|| {
+            let h = GetClipboardData(CF_UNICODETEXT);
+            if h == 0 {
+                return None;
+            }
+            let ptr = GlobalLock(h) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < 1024 * 1024 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let text = String::from_utf16_lossy(slice);
+            GlobalUnlock(h);
+            Some(text)
+        })();
+        CloseClipboard();
+        result
+    }
+}
+
+fn write_clipboard_text(text: &str) -> bool {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * 2;
+    // SAFETY: Win32 剪贴板所有权语义：`SetClipboardData` 成功后由系统接管 `h_mem`。
+    unsafe {
+        if OpenClipboard(0) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let h_mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if h_mem == 0 {
+            CloseClipboard();
+            return false;
+        }
+        let dst = GlobalLock(h_mem) as *mut u16;
+        if dst.is_null() {
+            GlobalFree(h_mem);
+            CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        GlobalUnlock(h_mem);
+        if SetClipboardData(CF_UNICODETEXT, h_mem) == 0 {
+            GlobalFree(h_mem);
+            CloseClipboard();
+            return false;
+        }
+        CloseClipboard();
+        true
+    }
+}
+
+/// 把 Windows 代理配置规整成客机 `Settings.Global.HTTP_PROXY` 可用的 `host:port`（将环回地址改写为 slirp 宿主网关 `10.0.2.2`）。
+pub(super) fn normalize_proxy_server(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let selected = if trimmed.contains('=') {
+        let mut pick: Option<&str> = None;
+        for part in trimmed.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((proto, addr)) = part.split_once('=') {
+                if proto.eq_ignore_ascii_case("http") {
+                    pick = Some(addr.trim());
+                    break;
+                }
+                if pick.is_none() {
+                    pick = Some(addr.trim());
+                }
+            }
+        }
+        pick.unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let no_scheme = selected
+        .strip_prefix("http://")
+        .or_else(|| selected.strip_prefix("https://"))
+        .unwrap_or(selected)
+        .trim_end_matches('/');
+    if let Some(rest) = no_scheme.strip_prefix("127.0.0.1:") {
+        format!("10.0.2.2:{rest}")
+    } else if let Some(rest) = no_scheme.strip_prefix("localhost:") {
+        format!("10.0.2.2:{rest}")
+    } else if let Some(rest) = no_scheme.strip_prefix("[::1]:") {
+        format!("10.0.2.2:{rest}")
+    } else if no_scheme.eq_ignore_ascii_case("127.0.0.1")
+        || no_scheme.eq_ignore_ascii_case("localhost")
+    {
+        "10.0.2.2".to_string()
+    } else {
+        no_scheme.to_string()
+    }
+}
+
+fn query_host_proxy_settings() -> (bool, String) {
+    for key in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
+        if let Ok(v) = std::env::var(key)
+            && !v.trim().is_empty()
+        {
+            let normalized = normalize_proxy_server(&v);
+            if !normalized.is_empty() {
+                return (true, normalized);
+            }
+        }
+    }
+    let Ok(hkey) = open_hkcu_internet_settings() else {
+        return (false, String::new());
+    };
+    use windows_sys::Win32::System::Registry::RegCloseKey;
+    use windows_sys::Win32::System::Registry::RegQueryValueExW;
+    let enabled_name = to_wide_null("ProxyEnable");
+    let mut enable_val: u32 = 0;
+    let mut size: u32 = 4;
+    let mut kind: u32 = 0;
+    // SAFETY: `hkey` 已由 RegOpenKeyExW 成功打开。
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            enabled_name.as_ptr(),
+            std::ptr::null(),
+            &mut kind,
+            (&mut enable_val as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    if rc != 0 || enable_val == 0 {
+        // SAFETY: 释放注册表句柄。
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        return (false, String::new());
+    }
+    let srv_name = to_wide_null("ProxyServer");
+    let mut buf = [0u16; 512];
+    let mut srv_bytes = (buf.len() * 2) as u32;
+    // SAFETY: `buf` 提供足够空间接收 NUL 结尾 UTF-16 字符串。
+    let rc_srv = unsafe {
+        RegQueryValueExW(
+            hkey,
+            srv_name.as_ptr(),
+            std::ptr::null(),
+            &mut kind,
+            buf.as_mut_ptr().cast(),
+            &mut srv_bytes,
+        )
+    };
+    // SAFETY: 释放注册表句柄。
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    if rc_srv != 0 {
+        return (false, String::new());
+    }
+    let units = (srv_bytes as usize / 2).min(buf.len());
+    let raw = String::from_utf16_lossy(&buf[..units]);
+    let text = normalize_proxy_server(raw.trim_end_matches('\0'));
+    (!text.is_empty(), text)
+}
+
+fn open_hkcu_internet_settings() -> Result<windows_sys::Win32::System::Registry::HKEY, u32> {
+    use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
+    use windows_sys::Win32::System::Registry::KEY_READ;
+    use windows_sys::Win32::System::Registry::RegOpenKeyExW;
+    let subkey = to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let mut out: windows_sys::Win32::System::Registry::HKEY = std::ptr::null_mut();
+    // SAFETY: 传入静态 HKCU 与 NUL 结尾子键路径。
+    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut out) };
+    if rc == 0 { Ok(out) } else { Err(rc) }
+}
+
+/// 读取一个 REG_SZ 值；键或值不存在、为空时返回 `None`。
+fn read_registry_string(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+    value: &str,
+) -> Option<String> {
+    use windows_sys::Win32::System::Registry::KEY_READ;
+    use windows_sys::Win32::System::Registry::RegCloseKey;
+    use windows_sys::Win32::System::Registry::RegOpenKeyExW;
+    use windows_sys::Win32::System::Registry::RegQueryValueExW;
+    let sub = to_wide_null(subkey);
+    let mut hkey: windows_sys::Win32::System::Registry::HKEY = std::ptr::null_mut();
+    // SAFETY: `root` 是预定义根键，`sub` 为 NUL 结尾子键路径。
+    let rc = unsafe { RegOpenKeyExW(root, sub.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if rc != 0 {
+        return None;
+    }
+    let name = to_wide_null(value);
+    let mut buf = [0u16; 256];
+    let mut bytes = (buf.len() * 2) as u32;
+    let mut kind: u32 = 0;
+    // SAFETY: `hkey` 已打开；`buf` 提供足够空间接收 NUL 结尾 UTF-16 字符串。
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name.as_ptr(),
+            std::ptr::null(),
+            &mut kind,
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    // SAFETY: 释放注册表句柄。
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    if rc != 0 {
+        return None;
+    }
+    let units = (bytes as usize / 2).min(buf.len());
+    let text = String::from_utf16_lossy(&buf[..units]);
+    let text = text.trim_end_matches('\0').trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Windows 时区键名到 IANA 标识的常用映射（取 CLDR windowsZones 的主要地区项）。
+/// 不在表内的返回空串，客机保持镜像默认的 UTC。
+fn windows_zone_to_iana(name: &str) -> &'static str {
+    match name {
+        "UTC" => "Etc/UTC",
+        "Dateline Standard Time" => "Etc/GMT+12",
+        "Hawaiian Standard Time" => "Pacific/Honolulu",
+        "Alaskan Standard Time" => "America/Anchorage",
+        "Pacific Standard Time" => "America/Los_Angeles",
+        "Mountain Standard Time" => "America/Denver",
+        "US Mountain Standard Time" => "America/Phoenix",
+        "Central Standard Time" => "America/Chicago",
+        "Canada Central Standard Time" => "America/Regina",
+        "Eastern Standard Time" => "America/New_York",
+        "Atlantic Standard Time" => "America/Halifax",
+        "Mexico Standard Time" => "America/Mexico_City",
+        "SA Pacific Standard Time" => "America/Bogota",
+        "E. South America Standard Time" => "America/Sao_Paulo",
+        "Argentina Standard Time" => "America/Argentina/Buenos_Aires",
+        "GMT Standard Time" => "Europe/London",
+        "Greenwich Standard Time" => "Atlantic/Reykjavik",
+        "W. Europe Standard Time" => "Europe/Berlin",
+        "Romance Standard Time" => "Europe/Paris",
+        "Central Europe Standard Time" => "Europe/Budapest",
+        "Central European Standard Time" => "Europe/Warsaw",
+        "GTB Standard Time" => "Europe/Bucharest",
+        "E. Europe Standard Time" => "Europe/Chisinau",
+        "FLE Standard Time" => "Europe/Kiev",
+        "Russian Standard Time" => "Europe/Moscow",
+        "Turkey Standard Time" => "Europe/Istanbul",
+        "Israel Standard Time" => "Asia/Jerusalem",
+        "Egypt Standard Time" => "Africa/Cairo",
+        "South Africa Standard Time" => "Africa/Johannesburg",
+        "W. Central Africa Standard Time" => "Africa/Lagos",
+        "E. Africa Standard Time" => "Africa/Nairobi",
+        "Arab Standard Time" => "Asia/Riyadh",
+        "Arabian Standard Time" => "Asia/Dubai",
+        "Iran Standard Time" => "Asia/Tehran",
+        "Pakistan Standard Time" => "Asia/Karachi",
+        "India Standard Time" => "Asia/Kolkata",
+        "Bangladesh Standard Time" => "Asia/Dhaka",
+        "Central Asia Standard Time" => "Asia/Almaty",
+        "SE Asia Standard Time" => "Asia/Bangkok",
+        "China Standard Time" => "Asia/Shanghai",
+        "Taipei Standard Time" => "Asia/Taipei",
+        "Singapore Standard Time" => "Asia/Singapore",
+        "W. Australia Standard Time" => "Australia/Perth",
+        "Tokyo Standard Time" => "Asia/Tokyo",
+        "Korea Standard Time" => "Asia/Seoul",
+        "E. Australia Standard Time" => "Australia/Brisbane",
+        "AUS Eastern Standard Time" => "Australia/Sydney",
+        "New Zealand Standard Time" => "Pacific/Auckland",
+        _ => "",
+    }
+}
+
+/// 宿主的界面语言（BCP-47，如 `zh-CN`）与 IANA 时区；取不到的部分为空串。
+fn query_host_locale() -> (String, String) {
+    use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
+    use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    let locale = read_registry_string(
+        HKEY_CURRENT_USER,
+        r"Control Panel\International",
+        "LocaleName",
+    )
+    .unwrap_or_default();
+    let zone = read_registry_string(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation",
+        "TimeZoneKeyName",
+    )
+    .map(|name| windows_zone_to_iana(&name).to_string())
+    .unwrap_or_default();
+    (locale, zone)
+}
+
+/// 处理控制通道单条 NDJSON 请求（窗口/IME/剪贴板/代理/Display 0 弹窗兜底/命令与应用清单）。
+pub fn handle_control_request(line: &str, state: &Mutex<BridgeState>, env: &BridgeEnv) -> String {
+    let op = extract_json_string(line, "op").unwrap_or_default();
+    match op.as_str() {
+        "PING" => {
+            "{\"ok\":true,\"protocol\":\"openwsa-vsock-v1\",\"channels\":[\"control\",\"data\"]}\n"
+                .to_string()
+        }
+        "FOCUS_GET" => {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            format!(
+                "{{\"ok\":true,\"focused_scanout\":{}}}\n",
+                guard.focused_scanout
+            )
+        }
+        "IME_POLL" => {
+            let commits = state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain_ime_commits();
+            let items: Vec<String> = commits
+                .into_iter()
+                .map(|c| {
+                    format!(
+                        "{{\"seq\":{},\"scanout_id\":{},\"text\":{}}}",
+                        c.seq,
+                        c.scanout_id,
+                        json_escape(&c.text)
+                    )
+                })
+                .collect();
+            format!("{{\"ok\":true,\"events\":[{}]}}\n", items.join(","))
+        }
+        "DISPLAY0_ALERT" => {
+            let package = extract_json_string(line, "package").unwrap_or_default();
+            let title = extract_json_string(line, "title").unwrap_or_default();
+            let (alert, focused, app_label) = {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                let focused = guard.focused_scanout;
+                let app_label = guard
+                    .apps
+                    .get(&package)
+                    .map(|a| a.label.clone())
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| package.clone());
+                let alert = guard.record_display0_alert(package, title.clone());
+                (alert, focused, app_label)
+            };
+            let needs_fallback = focused != 0;
+            if needs_fallback {
+                if let Some(notifier) = &env.notifier {
+                    let body = if title.is_empty() {
+                        format!("{app_label} 在主屏弹出系统对话框\n请运行 openwsa focus 查看")
+                    } else {
+                        format!("{app_label}：{title}\n请运行 openwsa focus 查看")
+                    };
+                    let _ = notifier.notify("OpenWSA · 系统弹窗 (Display 0)", &body);
+                }
+                env.log_line(
+                    "commands.log",
+                    &format!(
+                        "display0_alert id={} label={app_label} title={title}",
+                        alert.id
+                    ),
+                );
+            }
+            format!(
+                "{{\"ok\":true,\"id\":{},\"focused_scanout\":{},\"needs_fallback\":{}}}\n",
+                alert.id, focused, needs_fallback
+            )
+        }
+        "DISPLAY0_PENDING" => {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let items: Vec<String> = guard
+                .pending_display0_alerts()
+                .into_iter()
+                .map(|a| {
+                    format!(
+                        "{{\"id\":{},\"package\":{},\"title\":{},\"timestamp_ms\":{}}}",
+                        a.id,
+                        json_escape(&a.package),
+                        json_escape(&a.title),
+                        a.timestamp_ms
+                    )
+                })
+                .collect();
+            format!("{{\"ok\":true,\"alerts\":[{}]}}\n", items.join(","))
+        }
+        "DISPLAY0_DISMISS" => {
+            let id = extract_json_u64(line, "id").unwrap_or(0);
+            let removed = state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .dismiss_display0_alert(id);
+            format!("{{\"ok\":true,\"removed\":{removed}}}\n")
+        }
+        "CLIPBOARD_GET" => {
+            if !env.clipboard_enabled {
+                return "{\"ok\":false,\"error\":\"clipboard_disabled\"}\n".to_string();
+            }
+            if !state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_foreground()
+            {
+                return "{\"ok\":true,\"text\":\"\",\"inactive\":true}\n".to_string();
+            }
+            match read_clipboard_text() {
+                Some(text) => format!("{{\"ok\":true,\"text\":{}}}\n", json_escape(&text)),
+                None => "{\"ok\":true,\"text\":\"\"}\n".to_string(),
+            }
+        }
+        "CLIPBOARD_SET" => {
+            if !env.clipboard_enabled {
+                return "{\"ok\":false,\"error\":\"clipboard_disabled\"}\n".to_string();
+            }
+            let text = extract_json_string(line, "text").unwrap_or_default();
+            let ok = write_clipboard_text(&text);
+            format!("{{\"ok\":{ok}}}\n")
+        }
+        "PROXY_INFO" => {
+            let (enabled, server) = query_host_proxy_settings();
+            format!(
+                "{{\"ok\":true,\"enabled\":{},\"server\":{},\"transport\":\"wifi_unmetered\"}}\n",
+                enabled,
+                json_escape(&server)
+            )
+        }
+        "LOCALE_INFO" => {
+            let (locale, timezone) = query_host_locale();
+            format!(
+                "{{\"ok\":true,\"locale\":{},\"timezone\":{}}}\n",
+                json_escape(&locale),
+                json_escape(&timezone)
+            )
+        }
+        "CMD_POLL" => {
+            let max = extract_json_u64(line, "max").unwrap_or(16) as usize;
+            let commands = state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .poll_commands(max);
+            let items: Vec<String> = commands
+                .iter()
+                .map(|(id, command)| {
+                    env.log_line("commands.log", &format!("dispatch {id} {}", command.op()));
+                    command.to_json(*id)
+                })
+                .collect();
+            format!("{{\"ok\":true,\"commands\":[{}]}}\n", items.join(","))
+        }
+        "CMD_RESULT" => {
+            let id = extract_json_u64(line, "id").unwrap_or(0);
+            let ok = extract_json_bool(line, "ok").unwrap_or(false);
+            let error = extract_json_string(line, "error").unwrap_or_default();
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_command_result(id, ok, error.clone());
+            env.log_line(
+                "commands.log",
+                &format!("result {id} ok={ok} error={error}"),
+            );
+            "{\"ok\":true}\n".to_string()
+        }
+        "APP_REPORT" => {
+            let package = extract_json_string(line, "package").unwrap_or_default();
+            if package.is_empty() {
+                return "{\"ok\":false,\"error\":\"missing_package\"}\n".to_string();
+            }
+            let app = GuestApp {
+                label: extract_json_string(line, "label").unwrap_or_else(|| package.clone()),
+                activity: extract_json_string(line, "activity").unwrap_or_default(),
+                icon_png_b64: extract_json_string(line, "icon_png_b64").unwrap_or_default(),
+                updated_ms: now_ms(),
+                package: package.clone(),
+            };
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .apps
+                .insert(package, app.clone());
+            if let Some(path) = env.apps_path()
+                && let Ok(mut handle) = OpenOptions::new().create(true).append(true).open(path)
+            {
+                let _ = writeln!(handle, "{}", app_to_json_line(&app));
+            }
+            "{\"ok\":true}\n".to_string()
+        }
+        "APPS_CLEAR" => {
+            state.lock().unwrap_or_else(|e| e.into_inner()).apps.clear();
+            if let Some(path) = env.apps_path() {
+                let _ = std::fs::write(path, b"");
+            }
+            "{\"ok\":true}\n".to_string()
+        }
+        "NOTIFY_POST" => {
+            let id = extract_json_string(line, "id").unwrap_or_default();
+            let package = extract_json_string(line, "package").unwrap_or_default();
+            let title = extract_json_string(line, "title").unwrap_or_default();
+            let text = extract_json_string(line, "text").unwrap_or_default();
+            let summary = if title.is_empty() {
+                text.clone()
+            } else {
+                title.clone()
+            };
+            let app_label = {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                let label = guard
+                    .apps
+                    .get(&package)
+                    .map(|a| a.label.clone())
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| package.clone());
+                guard.notifications.insert(id.clone(), summary.clone());
+                label
+            };
+            if let Some(notifier) = &env.notifier {
+                let body = if text.is_empty() || title.is_empty() {
+                    summary
+                } else {
+                    format!("{title}\n{text}")
+                };
+                let _ = notifier.notify(&app_label, &body);
+            }
+            env.log_line(
+                "notifications.log",
+                &format!(
+                    "post id={} package={} title={} text={}",
+                    id, package, title, text
+                ),
+            );
+            "{\"ok\":true}\n".to_string()
+        }
+        "NOTIFY_REMOVE" => {
+            let id = extract_json_string(line, "id").unwrap_or_default();
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .notifications
+                .remove(&id);
+            env.log_line("notifications.log", &format!("remove id={id}"));
+            "{\"ok\":true}\n".to_string()
+        }
+        "STATUS_REPORT" => {
+            let status = GuestStatus {
+                boot_completed: extract_json_bool(line, "boot_completed").unwrap_or(false),
+                ime_ready: extract_json_bool(line, "ime_ready").unwrap_or(false),
+                accessibility: extract_json_bool(line, "accessibility").unwrap_or(false),
+                notification: extract_json_bool(line, "notification").unwrap_or(false),
+                display_count: extract_json_u64(line, "display_count").unwrap_or(0) as u32,
+                native_bridge: extract_json_string(line, "native_bridge").unwrap_or_default(),
+                updated_ms: now_ms(),
+            };
+            state.lock().unwrap_or_else(|e| e.into_inner()).status = status.clone();
+            let json = format!(
+                "{{\"boot_completed\":{},\"ime_ready\":{},\"accessibility\":{},\"notification\":{},\"display_count\":{},\"native_bridge\":{},\"updated_ms\":{}}}",
+                status.boot_completed,
+                status.ime_ready,
+                status.accessibility,
+                status.notification,
+                status.display_count,
+                json_escape(&status.native_bridge),
+                status.updated_ms
+            );
+            if let Some(dir) = &env.run_dir {
+                let _ = std::fs::create_dir_all(dir);
+                let _ = std::fs::write(dir.join("guest-status.json"), &json);
+            }
+            env.log_line("agent.log", &format!("status {json}"));
+            "{\"ok\":true}\n".to_string()
+        }
+        "EVENT_LOG" => {
+            let level = extract_json_string(line, "level").unwrap_or_else(|| "info".to_string());
+            let message = extract_json_string(line, "message").unwrap_or_default();
+            env.log_line("agent.log", &format!("{level} {message}"));
+            "{\"ok\":true}\n".to_string()
+        }
+        _ => format!(
+            "{{\"ok\":false,\"error\":{}}}\n",
+            json_escape(&format!("unknown_op:{op}"))
+        ),
+    }
+}
+
+/// 处理数据流通道单条请求（共享目录安全浏览/分块读写，独立于控制通道避免队头阻塞）。
+fn handle_data_connection(
+    pipe: &mut File,
+    roots: &[SharedRoot],
+    env: &BridgeEnv,
+) -> io::Result<()> {
+    let mut reader = BufReader::new(pipe.try_clone()?);
+    loop {
+        let mut header_line = String::new();
+        let n = reader.read_line(&mut header_line)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let op = extract_json_string(&header_line, "op").unwrap_or_default();
+        let path_arg = extract_json_string(&header_line, "path").unwrap_or_default();
+        match op.as_str() {
+            "FS_ROOTS" => {
+                let items: Vec<String> = roots.iter().map(|r| json_escape(&r.alias)).collect();
+                let resp = format!("{{\"ok\":true,\"roots\":[{}]}}\n", items.join(","));
+                pipe.write_all(resp.as_bytes())?;
+            }
+            "FS_LIST" => match resolve_shared_path(roots, &path_arg) {
+                Ok(dir) => match std::fs::read_dir(&dir) {
+                    Ok(rd) => {
+                        let mut entries = Vec::new();
+                        for ent in rd.flatten() {
+                            if let Ok(meta) = ent.metadata() {
+                                let name = ent.file_name().to_string_lossy().into_owned();
+                                entries.push(format!(
+                                    "{{\"name\":{},\"is_dir\":{},\"size\":{}}}",
+                                    json_escape(&name),
+                                    meta.is_dir(),
+                                    meta.len()
+                                ));
+                            }
+                        }
+                        let resp = format!("{{\"ok\":true,\"entries\":[{}]}}\n", entries.join(","));
+                        pipe.write_all(resp.as_bytes())?;
+                    }
+                    Err(e) => {
+                        let resp = format!(
+                            "{{\"ok\":false,\"error\":{}}}\n",
+                            json_escape(&e.to_string())
+                        );
+                        pipe.write_all(resp.as_bytes())?;
+                    }
+                },
+                Err(e) => {
+                    let resp = format!(
+                        "{{\"ok\":false,\"error\":{}}}\n",
+                        json_escape(&e.to_string())
+                    );
+                    pipe.write_all(resp.as_bytes())?;
+                }
+            },
+            "FS_STAT" => match resolve_shared_path(roots, &path_arg) {
+                Ok(target) => match std::fs::metadata(&target) {
+                    Ok(meta) => {
+                        let resp = format!(
+                            "{{\"ok\":true,\"is_dir\":{},\"size\":{}}}\n",
+                            meta.is_dir(),
+                            meta.len()
+                        );
+                        pipe.write_all(resp.as_bytes())?;
+                    }
+                    Err(e) => {
+                        let resp = format!(
+                            "{{\"ok\":false,\"error\":{}}}\n",
+                            json_escape(&e.to_string())
+                        );
+                        pipe.write_all(resp.as_bytes())?;
+                    }
+                },
+                Err(e) => {
+                    let resp = format!(
+                        "{{\"ok\":false,\"error\":{}}}\n",
+                        json_escape(&e.to_string())
+                    );
+                    pipe.write_all(resp.as_bytes())?;
+                }
+            },
+            "FS_READ" => {
+                let offset = extract_json_u64(&header_line, "offset").unwrap_or(0);
+                let len = (extract_json_u64(&header_line, "len").unwrap_or(65536) as usize)
+                    .min(MAX_CHUNK_BYTES);
+                match resolve_shared_path(roots, &path_arg) {
+                    Ok(target) => match File::open(&target) {
+                        Ok(mut f) => {
+                            use std::io::Seek;
+                            let _ = f.seek(io::SeekFrom::Start(offset));
+                            let mut buf = vec![0u8; len];
+                            let read = f.read(&mut buf)?;
+                            let resp = format!("{{\"ok\":true,\"bytes\":{read}}}\n");
+                            pipe.write_all(resp.as_bytes())?;
+                            if read > 0 {
+                                pipe.write_all(&buf[..read])?;
+                            }
+                        }
+                        Err(e) => {
+                            let resp = format!(
+                                "{{\"ok\":false,\"error\":{}}}\n",
+                                json_escape(&e.to_string())
+                            );
+                            pipe.write_all(resp.as_bytes())?;
+                        }
+                    },
+                    Err(e) => {
+                        let resp = format!(
+                            "{{\"ok\":false,\"error\":{}}}\n",
+                            json_escape(&e.to_string())
+                        );
+                        pipe.write_all(resp.as_bytes())?;
+                    }
+                }
+            }
+            "FS_WRITE" => {
+                let bytes_len = (extract_json_u64(&header_line, "bytes").unwrap_or(0) as usize)
+                    .min(MAX_CHUNK_BYTES);
+                let offset = extract_json_u64(&header_line, "offset").unwrap_or(0);
+                let mut payload = vec![0u8; bytes_len];
+                if bytes_len > 0 {
+                    reader.read_exact(&mut payload)?;
+                }
+                match resolve_shared_path(roots, &path_arg) {
+                    Ok(target) => match OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(false)
+                        .open(&target)
+                    {
+                        Ok(mut f) => {
+                            use std::io::Seek;
+                            if offset == 0 && bytes_len > 0 {
+                                let _ = f.set_len(0);
+                            }
+                            let _ = f.seek(io::SeekFrom::Start(offset));
+                            f.write_all(&payload)?;
+                            f.flush()?;
+                            let resp = format!("{{\"ok\":true,\"written\":{bytes_len}}}\n");
+                            pipe.write_all(resp.as_bytes())?;
+                        }
+                        Err(e) => {
+                            let resp = format!(
+                                "{{\"ok\":false,\"error\":{}}}\n",
+                                json_escape(&e.to_string())
+                            );
+                            pipe.write_all(resp.as_bytes())?;
+                        }
+                    },
+                    Err(e) => {
+                        let resp = format!(
+                            "{{\"ok\":false,\"error\":{}}}\n",
+                            json_escape(&e.to_string())
+                        );
+                        pipe.write_all(resp.as_bytes())?;
+                    }
+                }
+            }
+            "APK_INFO" => match staged_apk_info(env) {
+                Some((name, size)) => {
+                    let resp = format!(
+                        "{{\"ok\":true,\"name\":{},\"size\":{size}}}\n",
+                        json_escape(&name)
+                    );
+                    pipe.write_all(resp.as_bytes())?;
+                }
+                None => {
+                    pipe.write_all(b"{\"ok\":false,\"error\":\"no_apk\"}\n")?;
+                }
+            },
+            "APK_READ" => {
+                let offset = extract_json_u64(&header_line, "offset").unwrap_or(0);
+                let len = (extract_json_u64(&header_line, "len").unwrap_or(65536) as usize)
+                    .min(MAX_CHUNK_BYTES);
+                write_apk_chunk(pipe, env, offset, len)?;
+            }
+            "DROP_READ" => {
+                let drop_id = extract_json_u64(&header_line, "drop_id")
+                    .or_else(|| extract_json_u64(&header_line, "id"))
+                    .unwrap_or(0);
+                let offset = extract_json_u64(&header_line, "offset").unwrap_or(0);
+                let len = (extract_json_u64(&header_line, "len").unwrap_or(65536) as usize)
+                    .min(MAX_CHUNK_BYTES);
+                write_drop_chunk(pipe, env, drop_id, offset, len)?;
+            }
+            _ => {
+                let resp = format!(
+                    "{{\"ok\":false,\"error\":{}}}\n",
+                    json_escape(&format!("unknown_data_op:{op}"))
+                );
+                pipe.write_all(resp.as_bytes())?;
+            }
+        }
+        pipe.flush()?;
+    }
+}
+
+/// 读取宿主暂存 APK 的分块：返回 (文件名, 文件大小)。
+fn staged_apk_info(env: &BridgeEnv) -> Option<(String, u64)> {
+    let path = env
+        .staged_apk
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()?;
+    let metadata = std::fs::metadata(&path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("package.apk")
+        .to_string();
+    Some((name, metadata.len()))
+}
+
+fn write_drop_chunk(
+    pipe: &mut File,
+    env: &BridgeEnv,
+    drop_id: u64,
+    offset: u64,
+    len: usize,
+) -> io::Result<()> {
+    let Some(drop) = env.lookup_drop(drop_id) else {
+        pipe.write_all(b"{\"ok\":false,\"error\":\"no_drop\"}\n")?;
+        return Ok(());
+    };
+    write_file_chunk(pipe, &drop.path, offset, len)
+}
+
+fn write_apk_chunk(pipe: &mut File, env: &BridgeEnv, offset: u64, len: usize) -> io::Result<()> {
+    let Some(path) = env
+        .staged_apk
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    else {
+        pipe.write_all(b"{\"ok\":false,\"error\":\"no_apk\"}\n")?;
+        return Ok(());
+    };
+    write_file_chunk(pipe, &path, offset, len)
+}
+
+fn write_file_chunk(pipe: &mut File, path: &Path, offset: u64, len: usize) -> io::Result<()> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) => {
+            let resp = format!(
+                "{{\"ok\":false,\"error\":{}}}\n",
+                json_escape(&error.to_string())
+            );
+            pipe.write_all(resp.as_bytes())?;
+            return Ok(());
+        }
+    };
+    use std::io::Seek;
+    let _ = file.seek(io::SeekFrom::Start(offset));
+    let mut buf = vec![0u8; len];
+    let read = file.read(&mut buf)?;
+    let resp = format!("{{\"ok\":true,\"bytes\":{read}}}\n");
+    pipe.write_all(resp.as_bytes())?;
+    if read > 0 {
+        pipe.write_all(&buf[..read])?;
+    }
+    Ok(())
+}
+
+/// 处理来自 crosvm `gpu_display_win` 窗口线程的事件行（焦点、激活、IME 上屏、文件拖放、DPI）。
+pub fn handle_display_bridge_line(line: &str, state: &Mutex<BridgeState>, env: &BridgeEnv) {
+    let kind = extract_json_string(line, "type").unwrap_or_default();
+    let scanout = extract_json_u64(line, "scanout_id").unwrap_or(0) as u32;
+    match kind.as_str() {
+        "focus" => {
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_focus(scanout);
+        }
+        "window_activate" => {
+            let active = extract_json_bool(line, "active").unwrap_or(false);
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_window_activate(scanout, active);
+        }
+        "ime_commit" => {
+            if let Some(text) = extract_json_string(line, "text") {
+                state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_ime_commit(scanout, text);
+            }
+        }
+        "file_drop" => {
+            let paths = extract_json_string_array(line, "paths");
+            for raw in paths {
+                let Ok(canonical) = std::fs::canonicalize(&raw) else {
+                    continue;
+                };
+                let Ok(meta) = std::fs::metadata(&canonical) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let name = canonical
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file.bin")
+                    .to_string();
+                let size = meta.len();
+                let is_apk = canonical
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"));
+                if is_apk {
+                    {
+                        let mut staged = env.staged_apk.lock().unwrap_or_else(|e| e.into_inner());
+                        *staged = Some(canonical);
+                    }
+                    let id = state.lock().unwrap_or_else(|e| e.into_inner()).enqueue(
+                        HostCommand::ApkInstall {
+                            name: name.clone(),
+                            size,
+                        },
+                    );
+                    env.log_line(
+                        "commands.log",
+                        &format!("drop_apk {id} scanout={scanout} {name} {size} bytes"),
+                    );
+                } else {
+                    let drop_id = env.stage_drop(canonical, name.clone(), size);
+                    let id = state.lock().unwrap_or_else(|e| e.into_inner()).enqueue(
+                        HostCommand::FileReceive {
+                            drop_id,
+                            name: name.clone(),
+                            size,
+                        },
+                    );
+                    env.log_line(
+                        "commands.log",
+                        &format!(
+                            "drop_file {id} drop_id={drop_id} scanout={scanout} {name} {size} bytes"
+                        ),
+                    );
+                }
+            }
+        }
+        "dpi_changed" => {
+            let dpi = extract_json_u64(line, "dpi").unwrap_or(0);
+            env.log_line(
+                "commands.log",
+                &format!("dpi_changed scanout={scanout} dpi={dpi}"),
+            );
+        }
+        _ => {}
+    }
+}
+
+pub struct HostBridge {
+    ime_pipe: String,
+    control_pipe: String,
+    data_pipe: String,
+    command_pipe: String,
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl HostBridge {
+    /// 启动 IME 管道接收器、双通道 vsock 宿主服务端与宿主命令管道。
+    pub fn spawn(
+        ime_pipe: String,
+        command_pipe: String,
+        host_guid: &str,
+        shared_roots: Vec<SharedRoot>,
+        env: BridgeEnv,
+        stop: Arc<AtomicBool>,
+    ) -> Self {
+        let control_pipe = format!(r"\\.\pipe\{host_guid}\vsock-{VSOCK_CONTROL_PORT}");
+        let data_pipe = format!(r"\\.\pipe\{host_guid}\vsock-{VSOCK_DATA_PORT}");
+        let state = Arc::new(Mutex::new(BridgeState::default()));
+        let env = Arc::new(env);
+        let mut threads = Vec::new();
+
+        // 1. 显示桥接管道监听（Low IL 沙箱或非沙箱 gpu_display_win 上报焦点、激活、IME 上屏与文件拖放）
+        {
+            let pipe_name = ime_pipe.clone();
+            let stop_flag = Arc::clone(&stop);
+            let st = Arc::clone(&state);
+            let env_ime = Arc::clone(&env);
+            if let Ok(h) = thread::Builder::new()
+                .name("openwsa-ime-srv".into())
+                .spawn(move || {
+                    use std::os::windows::io::AsRawHandle;
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        let Ok(pipe) = create_pipe_server(&pipe_name, true) else {
+                            thread::sleep(Duration::from_millis(50));
+                            continue;
+                        };
+                        if accept_pipe_client(pipe.as_raw_handle()).is_err()
+                            || stop_flag.load(Ordering::Relaxed)
+                        {
+                            // SAFETY: 清理等待状态句柄。
+                            unsafe {
+                                DisconnectNamedPipe(pipe.as_raw_handle() as isize);
+                            }
+                            continue;
+                        }
+                        let mut reader = BufReader::new(pipe);
+                        let mut line = String::new();
+                        while !stop_flag.load(Ordering::Relaxed) {
+                            line.clear();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => handle_display_bridge_line(&line, &st, &env_ime),
+                            }
+                        }
+                    }
+                })
+            {
+                threads.push(h);
+            }
+        }
+
+        // 2. Vsock 控制通道服务端（无大块阻塞）
+        {
+            let pipe_name = control_pipe.clone();
+            let stop_flag = Arc::clone(&stop);
+            let st = Arc::clone(&state);
+            let env = Arc::clone(&env);
+            if let Ok(h) = thread::Builder::new()
+                .name("openwsa-vsock-ctl".into())
+                .spawn(move || {
+                    use std::os::windows::io::AsRawHandle;
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        let Ok(mut pipe) = create_pipe_server(&pipe_name, true) else {
+                            thread::sleep(Duration::from_millis(50));
+                            continue;
+                        };
+                        if accept_pipe_client(pipe.as_raw_handle()).is_err()
+                            || stop_flag.load(Ordering::Relaxed)
+                        {
+                            // SAFETY: 断开失败或退出中的实例。
+                            unsafe {
+                                DisconnectNamedPipe(pipe.as_raw_handle() as isize);
+                            }
+                            continue;
+                        }
+                        let st_conn = Arc::clone(&st);
+                        let env_conn = Arc::clone(&env);
+                        let stop_conn = Arc::clone(&stop_flag);
+                        thread::spawn(move || {
+                            let Ok(clone_rd) = pipe.try_clone() else {
+                                return;
+                            };
+                            let mut reader = BufReader::new(clone_rd);
+                            let mut line = String::new();
+                            while !stop_conn.load(Ordering::Relaxed) {
+                                line.clear();
+                                match reader.read_line(&mut line) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {
+                                        let resp =
+                                            handle_control_request(&line, &st_conn, &env_conn);
+                                        if pipe.write_all(resp.as_bytes()).is_err()
+                                            || pipe.flush().is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                })
+            {
+                threads.push(h);
+            }
+        }
+
+        // 3. Vsock 数据流通道服务端（共享文件分块读写）
+        {
+            let pipe_name = data_pipe.clone();
+            let stop_flag = Arc::clone(&stop);
+            let roots = Arc::new(shared_roots);
+            let env = Arc::clone(&env);
+            if let Ok(h) = thread::Builder::new()
+                .name("openwsa-vsock-data".into())
+                .spawn(move || {
+                    use std::os::windows::io::AsRawHandle;
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        let Ok(mut pipe) = create_pipe_server(&pipe_name, true) else {
+                            thread::sleep(Duration::from_millis(50));
+                            continue;
+                        };
+                        if accept_pipe_client(pipe.as_raw_handle()).is_err()
+                            || stop_flag.load(Ordering::Relaxed)
+                        {
+                            // SAFETY: 断开失败或退出中的实例。
+                            unsafe {
+                                DisconnectNamedPipe(pipe.as_raw_handle() as isize);
+                            }
+                            continue;
+                        }
+                        let roots_conn = Arc::clone(&roots);
+                        let env_conn = Arc::clone(&env);
+                        thread::spawn(move || {
+                            let _ = handle_data_connection(&mut pipe, &roots_conn, &env_conn);
+                        });
+                    }
+                })
+            {
+                threads.push(h);
+            }
+        }
+
+        // 4. 宿主命令管道（`openwsa launch` / `openwsa install` 等短命令入口）
+        threads.push(super::commands::spawn_command_server(
+            command_pipe.clone(),
+            Arc::clone(&state),
+            Arc::clone(&env),
+            Arc::clone(&stop),
+        ));
+
+        Self {
+            ime_pipe,
+            control_pipe,
+            data_pipe,
+            command_pipe,
+            stop,
+            threads,
+        }
+    }
+
+    pub fn shutdown(self) {
+        self.stop.store(true, Ordering::SeqCst);
+        wake_pipe_accept(&self.ime_pipe);
+        wake_pipe_accept(&self.control_pipe);
+        wake_pipe_accept(&self.data_pipe);
+        wake_pipe_accept(&self.command_pipe);
+        for handle in self.threads {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openwsa-bridge-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn windows_zone_names_map_to_iana_and_unknown_is_empty() {
+        assert_eq!(windows_zone_to_iana("China Standard Time"), "Asia/Shanghai");
+        assert_eq!(windows_zone_to_iana("UTC"), "Etc/UTC");
+        assert_eq!(
+            windows_zone_to_iana("Pacific Standard Time"),
+            "America/Los_Angeles"
+        );
+        assert_eq!(windows_zone_to_iana("No Such Zone"), "");
+        assert_eq!(windows_zone_to_iana(""), "");
+    }
+
+    #[test]
+    fn locale_info_reply_is_well_formed() {
+        let state = Mutex::new(BridgeState::default());
+        let env = BridgeEnv::for_tests(false);
+        let reply = handle_control_request("{\"op\":\"LOCALE_INFO\"}\n", &state, &env);
+        assert!(reply.starts_with("{\"ok\":true,\"locale\":"), "{reply}");
+        assert!(reply.contains("\"timezone\":"), "{reply}");
+        assert!(reply.ends_with("}\n"), "{reply}");
+    }
+
+    #[test]
+    fn shared_path_rejects_default_empty_and_traversal() {
+        let err = resolve_shared_path(&[], "docs/readme.txt").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        let dir = temp_dir("sec");
+        let root = SharedRoot::parse(&format!("docs={}", dir.display())).unwrap();
+        std::fs::write(dir.join("hello.txt"), b"ok").unwrap();
+
+        let ok_path = resolve_shared_path(std::slice::from_ref(&root), "docs/hello.txt").unwrap();
+        assert_eq!(std::fs::read(ok_path).unwrap(), b"ok");
+
+        for bad in [
+            "docs/../secret.txt",
+            "docs\\..\\secret.txt",
+            "other/hello.txt",
+            "docs/sub/../../escape.txt",
+        ] {
+            let e = resolve_shared_path(std::slice::from_ref(&root), bad).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "path={bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn control_channel_handles_ime_focus_and_display0_fallback() {
+        let state = Mutex::new(BridgeState::default());
+        {
+            let mut g = state.lock().unwrap();
+            g.record_focus(2);
+            g.push_ime_commit(2, "中文\"输入\n".to_string());
+        }
+        let env = BridgeEnv::for_tests(false);
+        let ping = handle_control_request("{\"op\":\"PING\"}\n", &state, &env);
+        assert!(ping.contains("\"ok\":true"));
+
+        let focus = handle_control_request("{\"op\":\"FOCUS_GET\"}\n", &state, &env);
+        assert!(focus.contains("\"focused_scanout\":2"));
+
+        let poll = handle_control_request("{\"op\":\"IME_POLL\"}\n", &state, &env);
+        assert!(poll.contains("\"scanout_id\":2"));
+        assert!(poll.contains("中文\\\"输入\\n"));
+
+        let alert = handle_control_request(
+            "{\"op\":\"DISPLAY0_ALERT\",\"package\":\"com.android.permissioncontroller\",\"title\":\"Allow?\"}\n",
+            &state,
+            &env,
+        );
+        assert!(alert.contains("\"needs_fallback\":true"));
+
+        let clip = handle_control_request("{\"op\":\"CLIPBOARD_GET\"}\n", &state, &env);
+        assert!(clip.contains("clipboard_disabled"));
+    }
+
+    #[test]
+    fn live_named_pipe_dual_channel_round_trip() {
+        let dir = temp_dir("pipe");
+        let root = SharedRoot::parse(&format!("work={}", dir.display())).unwrap();
+        let guid = format!("openwsa-test-{}", std::process::id());
+        let ime_pipe = format!(r"\\.\pipe\openwsa-ime-test-{}", std::process::id());
+        let command_pipe = format!(r"\\.\pipe\openwsa-cmd-test-{}", std::process::id());
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let bridge = HostBridge::spawn(
+            ime_pipe.clone(),
+            command_pipe,
+            &guid,
+            vec![root],
+            BridgeEnv::for_tests(false),
+            Arc::clone(&stop),
+        );
+
+        // 1. 通过 IME 管道发送聚焦 + 中文上屏事件
+        let mut ime_client =
+            open_client_pipe(&ime_pipe, true, Duration::from_secs(2), None).unwrap();
+        ime_client
+            .write_all(b"{\"type\":\"focus\",\"scanout_id\":3}\n{\"type\":\"ime_commit\",\"scanout_id\":3,\"text\":\"\xE4\xBD\xA0\xE5\xA5\xBD\"}\n")
+            .unwrap();
+        ime_client.flush().unwrap();
+        drop(ime_client);
+
+        // 2. 通过 vsock 控制管道轮询 IME 与 Display 0 告警
+        let ctl_pipe = format!(r"\\.\pipe\{guid}\vsock-{VSOCK_CONTROL_PORT}");
+        let mut ctl = open_client_pipe(&ctl_pipe, true, Duration::from_secs(2), None).unwrap();
+        let mut ctl_rd = BufReader::new(ctl.try_clone().unwrap());
+        let mut polled = String::new();
+        for _ in 0..20 {
+            ctl.write_all(b"{\"op\":\"IME_POLL\"}\n").unwrap();
+            ctl.flush().unwrap();
+            polled.clear();
+            ctl_rd.read_line(&mut polled).unwrap();
+            if polled.contains("你好") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(polled.contains("\"scanout_id\":3"), "polled={polled}");
+        assert!(polled.contains("你好"), "polled={polled}");
+
+        // 3. 通过 vsock 数据流管道写入并读回文件（独立通道不阻塞控制信令）
+        let data_pipe = format!(r"\\.\pipe\{guid}\vsock-{VSOCK_DATA_PORT}");
+        let mut data = open_client_pipe(&data_pipe, true, Duration::from_secs(2), None).unwrap();
+        let mut data_rd = BufReader::new(data.try_clone().unwrap());
+        data.write_all(b"{\"op\":\"FS_WRITE\",\"path\":\"work/note.txt\",\"offset\":0,\"bytes\":11}\nhello-vsock")
+            .unwrap();
+        data.flush().unwrap();
+        let mut w_resp = String::new();
+        data_rd.read_line(&mut w_resp).unwrap();
+        assert!(w_resp.contains("\"written\":11"), "w_resp={w_resp}");
+
+        data.write_all(
+            b"{\"op\":\"FS_READ\",\"path\":\"work/note.txt\",\"offset\":0,\"len\":32}\n",
+        )
+        .unwrap();
+        data.flush().unwrap();
+        let mut r_hdr = String::new();
+        data_rd.read_line(&mut r_hdr).unwrap();
+        assert!(r_hdr.contains("\"bytes\":11"), "r_hdr={r_hdr}");
+        let mut body = [0u8; 11];
+        data_rd.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"hello-vsock");
+
+        bridge.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proxy_normalization_maps_loopback_to_slirp_gateway() {
+        assert_eq!(normalize_proxy_server("127.0.0.1:7890"), "10.0.2.2:7890");
+        assert_eq!(
+            normalize_proxy_server("http://localhost:8080/"),
+            "10.0.2.2:8080"
+        );
+        assert_eq!(
+            normalize_proxy_server("http=127.0.0.1:10809;https=127.0.0.1:10810"),
+            "10.0.2.2:10809"
+        );
+        assert_eq!(
+            normalize_proxy_server("proxy.corp.local:3128"),
+            "proxy.corp.local:3128"
+        );
+    }
+
+    #[test]
+    fn clipboard_requires_foreground_once_window_activation_is_tracked() {
+        let state = Mutex::new(BridgeState::default());
+        let env = BridgeEnv::for_tests(true);
+        handle_display_bridge_line(
+            "{\"type\":\"window_activate\",\"scanout_id\":1,\"active\":false}\n",
+            &state,
+            &env,
+        );
+        let resp = handle_control_request("{\"op\":\"CLIPBOARD_GET\"}\n", &state, &env);
+        assert!(resp.contains("\"inactive\":true"), "resp={resp}");
+    }
+
+    #[test]
+    fn file_drop_stages_normal_file_and_apk() {
+        let dir = temp_dir("drop");
+        let note = dir.join("hello.txt");
+        let apk = dir.join("demo.apk");
+        std::fs::write(&note, b"drop-body").unwrap();
+        std::fs::write(&apk, b"PK\x03\x04").unwrap();
+
+        let state = Mutex::new(BridgeState::default());
+        let env = BridgeEnv::for_tests(false);
+        let line = format!(
+            "{{\"type\":\"file_drop\",\"scanout_id\":1,\"paths\":[{},{}]}}\n",
+            json_escape(&note.to_string_lossy()),
+            json_escape(&apk.to_string_lossy())
+        );
+        handle_display_bridge_line(&line, &state, &env);
+
+        let cmds = state.lock().unwrap().poll_commands(8);
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[0].1.op(), "FILE_RECEIVE");
+        assert_eq!(cmds[1].1.op(), "APK_INSTALL");
+        assert!(env.lookup_drop(1).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

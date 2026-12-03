@@ -1,0 +1,302 @@
+diff --git a/hypervisor/src/whpx/vm.rs b/hypervisor/src/whpx/vm.rs
+index 5517baef1..6581a43b5 100644
+--- a/hypervisor/src/whpx/vm.rs
++++ b/hypervisor/src/whpx/vm.rs
+@@ -12,6 +12,7 @@ use std::collections::BinaryHeap;
+ use std::convert::TryInto;
+ use std::mem::size_of;
+ use std::sync::Arc;
++use std::sync::OnceLock;
+ use std::sync::RwLock;
+ 
+ use base::debug;
+@@ -44,6 +45,8 @@ use vm_memory::GuestMemory;
+ use winapi::shared::winerror::ERROR_BUSY;
+ use winapi::shared::winerror::ERROR_SUCCESS;
+ use winapi::shared::winerror::S_OK;
++use winapi::um::libloaderapi::GetModuleHandleA;
++use winapi::um::libloaderapi::GetProcAddress;
+ use winapi::um::memoryapi::DiscardVirtualMemory;
+ use winapi::um::memoryapi::OfferVirtualMemory;
+ use winapi::um::memoryapi::ReclaimVirtualMemory;
+@@ -72,6 +75,110 @@ use crate::Vm;
+ use crate::VmCap;
+ use crate::VmX86_64;
+ 
++type WhvCreateNotificationPortFn = unsafe extern "system" fn(
++    WHV_PARTITION_HANDLE,
++    *const WHV_NOTIFICATION_PORT_PARAMETERS,
++    RawDescriptor,
++    *mut WHV_NOTIFICATION_PORT_HANDLE,
++) -> HRESULT;
++
++type WhvDeleteNotificationPortFn =
++    unsafe extern "system" fn(WHV_PARTITION_HANDLE, WHV_NOTIFICATION_PORT_HANDLE) -> HRESULT;
++
++struct WhpNotificationFns {
++    create: WhvCreateNotificationPortFn,
++    delete: WhvDeleteNotificationPortFn,
++}
++
++fn whp_notification_fns() -> Option<&'static WhpNotificationFns> {
++    static FNS: OnceLock<Option<WhpNotificationFns>> = OnceLock::new();
++    FNS.get_or_init(|| unsafe {
++        let module = GetModuleHandleA(c"WinHvPlatform.dll".as_ptr());
++        if module.is_null() {
++            return None;
++        }
++        let create = GetProcAddress(module, c"WHvCreateNotificationPort".as_ptr());
++        let delete = GetProcAddress(module, c"WHvDeleteNotificationPort".as_ptr());
++        if create.is_null() || delete.is_null() {
++            return None;
++        }
++        Some(WhpNotificationFns {
++            create: std::mem::transmute::<_, WhvCreateNotificationPortFn>(create),
++            delete: std::mem::transmute::<_, WhvDeleteNotificationPortFn>(delete),
++        })
++    })
++    .as_ref()
++}
++
++struct SafeNotificationPort {
++    partition: Arc<SafePartition>,
++    port: WHV_NOTIFICATION_PORT_HANDLE,
++    delete_fn: WhvDeleteNotificationPortFn,
++}
++
++// SAFETY: `WHV_NOTIFICATION_PORT_HANDLE` is synchronized by WHP per partition and
++// `partition` is an `Arc<SafePartition>` kept alive for the lifetime of this port.
++unsafe impl Send for SafeNotificationPort {}
++// SAFETY: Shared references do not mutate the port handle; deletion only runs in Drop.
++unsafe impl Sync for SafeNotificationPort {}
++
++impl SafeNotificationPort {
++    fn create_doorbell(
++        partition: &Arc<SafePartition>,
++        guest_addr: u64,
++        evt: &Event,
++    ) -> std::result::Result<Self, base::Error> {
++        let fns = whp_notification_fns()
++            .ok_or_else(|| Error::new(ENOTSUP))?;
++        let doorbell = WHV_DOORBELL_MATCH_DATA {
++            GuestAddress: guest_addr,
++            Value: 0,
++            Length: 0,
++            ..Default::default()
++        };
++        let params = WHV_NOTIFICATION_PORT_PARAMETERS {
++            NotificationPortType: WHV_NOTIFICATION_PORT_TYPE_DOORBELL,
++            Reserved: 0,
++            Reserved1: 0,
++            ConnectionVtl: 0,
++            u: WHV_NOTIFICATION_PORT_PARAMETERS_UNION { Doorbell: doorbell },
++        };
++        let mut port: WHV_NOTIFICATION_PORT_HANDLE = std::ptr::null_mut();
++        // SAFETY: `partition.partition` is a valid partition handle, `params` and `port`
++        // live on the stack for the call, and `evt` owns a valid Windows event handle.
++        check_whpx!(unsafe {
++            (fns.create)(
++                partition.partition,
++                &params,
++                evt.as_raw_descriptor(),
++                &mut port,
++            )
++        })?;
++        Ok(Self {
++            partition: Arc::clone(partition),
++            port,
++            delete_fn: fns.delete,
++        })
++    }
++}
++
++impl Drop for SafeNotificationPort {
++    fn drop(&mut self) {
++        if !self.port.is_null() {
++            // SAFETY: `self.partition` is still alive and `self.port` was returned by `WHvCreateNotificationPort`.
++            let hr = unsafe { (self.delete_fn)(self.partition.partition, self.port) };
++            if hr != S_OK {
++                warn!("WHvDeleteNotificationPort failed: {:#x}", hr);
++            }
++        }
++    }
++}
++
++struct RegisteredIoEvent {
++    evt: Event,
++    _doorbell: Option<SafeNotificationPort>,
++}
++
+ /// Enables WHP native Hyper-V synthetic processor features (Reference TSC, SynIC,
+ /// synthetic timers, hypercall MSRs, frequency MSRs) before `WHvSetupPartition`.
+ fn configure_synthetic_processor_features(partition: &SafePartition, apic_emulation: bool) -> bool {
+@@ -156,7 +263,9 @@ pub struct WhpxVm {
+     //   1. All ioevents use Datamatch::AnyLength. We don't bother checking the datamatch, which
+     //      will make this faster.
+     //   2. We only ever register one eventfd to each address. This simplifies our data structure.
+-    ioevents: RwLock<FnvHashMap<IoEventAddress, Event>>,
++    // MMIO ioevents additionally arm a WHP doorbell notification port when supported so guest
++    // writes signal `evt` in-hypervisor without a usermode VM exit.
++    ioevents: RwLock<FnvHashMap<IoEventAddress, RegisteredIoEvent>>,
+ }
+ 
+ impl WhpxVm {
+@@ -730,7 +839,28 @@ impl Vm for WhpxVm {
+             return Err(Error::new(EEXIST));
+         }
+ 
+-        ioevents.insert(addr, evt);
++        let doorbell = match addr {
++            IoEventAddress::Mmio(gpa) => {
++                match SafeNotificationPort::create_doorbell(&self.vm_partition, gpa, &evt) {
++                    Ok(port) => Some(port),
++                    Err(e) => {
++                        warn!(
++                            "WHvCreateNotificationPort(doorbell gpa={gpa:#x}) failed ({e}); using usermode MMIO exit fallback"
++                        );
++                        None
++                    }
++                }
++            }
++            IoEventAddress::Pio(_) => None,
++        };
++
++        ioevents.insert(
++            addr,
++            RegisteredIoEvent {
++                evt,
++                _doorbell: doorbell,
++            },
++        );
+ 
+         Ok(())
+     }
+@@ -749,9 +879,9 @@ impl Vm for WhpxVm {
+         let mut ioevents = self.ioevents.write().unwrap();
+ 
+         match ioevents.get(&addr) {
+-            Some(existing_evt) => {
++            Some(existing) => {
+                 // evt should match the existing evt associated with addr
+-                if evt != *existing_evt {
++                if evt != existing.evt {
+                     return Err(Error::new(ENOENT));
+                 }
+                 ioevents.remove(&addr);
+@@ -769,8 +899,8 @@ impl Vm for WhpxVm {
+     fn handle_io_events(&self, addr: IoEventAddress, _data: &[u8]) -> Result<()> {
+         match self.ioevents.read().unwrap().get(&addr) {
+             None => {}
+-            Some(evt) => {
+-                evt.signal()?;
++            Some(existing) => {
++                existing.evt.signal()?;
+             }
+         };
+         Ok(())
+@@ -1329,4 +1459,77 @@ mod tests {
+             regs.rax
+         );
+     }
++
++    #[test]
++    fn mmio_doorbell_notification_port() {
++        use crate::VcpuExit;
++
++        if !Whpx::is_enabled() || whp_notification_fns().is_none() {
++            return;
++        }
++        let mem =
++            GuestMemory::new(&[(GuestAddress(0), 0x1000)]).expect("failed to create guest memory");
++        let vm = new_vm(1, mem.clone());
++        let evt = Event::new().expect("failed to create event");
++        vm.register_ioevent(
++            evt.try_clone().expect("clone evt"),
++            IoEventAddress::Mmio(0x2000),
++            Datamatch::AnyLength,
++        )
++        .expect("register_ioevent");
++        {
++            let guard = vm.ioevents.read().unwrap();
++            let registered = guard.get(&IoEventAddress::Mmio(0x2000)).unwrap();
++            assert!(
++                registered._doorbell.is_some(),
++                "expected WHvCreateNotificationPort doorbell for MMIO GPA"
++            );
++        }
++
++        let vcpu = vm.create_vcpu(0).expect("failed to create vcpu");
++        let mut sregs = vcpu.get_sregs().expect("get_sregs");
++        sregs.cs.base = 0;
++        sregs.cs.selector = 0;
++        sregs.ds.base = 0;
++        sregs.ds.selector = 0;
++        vcpu.set_sregs(&sregs).expect("set_sregs");
++
++        // mov eax, 1; mov dword ptr [0x2000], eax; out 0xf4, al -> test 4-byte write with WHvCreateNotificationPort
++        mem.write_all_at_addr(
++            &[
++                0x66, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x66, 0x89, 0x06, 0x00, 0x20, 0xE6, 0xF4,
++            ],
++            GuestAddress(0),
++        )
++        .expect("write guest doorbell code");
++        let mut regs = vcpu.get_regs().expect("get_regs");
++        regs.rip = 0;
++        vcpu.set_regs(&regs).expect("set_regs");
++
++        let exit = vcpu.run().expect("vcpu run");
++        let signaled = evt
++            .wait_timeout(Duration::from_millis(50))
++            .expect("wait_timeout");
++        if matches!(exit, VcpuExit::Mmio) {
++            let _ = vcpu.handle_mmio(&mut |params| {
++                eprintln!(
++                    "unexpected MMIO exit (CreateNotificationPort): address={:#x} op={:?} signaled={:?}",
++                    params.address, params.operation, signaled
++                );
++                Ok(())
++            });
++        }
++        assert!(
++            matches!(exit, VcpuExit::Io),
++            "expected in-hypervisor doorbell write to proceed straight to Io without MMIO VM exit, got {exit:?} (signaled={signaled:?})"
++        );
++        assert_ne!(
++            signaled,
++            EventWaitResult::TimedOut,
++            "expected doorbell event to be signaled by WHP"
++        );
++
++        vm.unregister_ioevent(evt, IoEventAddress::Mmio(0x2000), Datamatch::AnyLength)
++            .expect("unregister_ioevent");
++    }
+ }
+diff --git a/hypervisor/src/whpx/whpx_sys.rs b/hypervisor/src/whpx/whpx_sys.rs
+index d70c36c01..46777426c 100644
+--- a/hypervisor/src/whpx/whpx_sys.rs
++++ b/hypervisor/src/whpx/whpx_sys.rs
+@@ -44,3 +44,23 @@ pub struct WHV_SYNTHETIC_PROCESSOR_FEATURES_BANKS {
+     pub Reserved0: UINT32,
+     pub Bank0: UINT64,
+ }
++
++pub type WHV_NOTIFICATION_PORT_HANDLE = *mut ::std::os::raw::c_void;
++pub const WHV_NOTIFICATION_PORT_TYPE_DOORBELL: UINT32 = 4;
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub union WHV_NOTIFICATION_PORT_PARAMETERS_UNION {
++    pub Doorbell: WHV_DOORBELL_MATCH_DATA,
++    pub ConnectionId: UINT32,
++}
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub struct WHV_NOTIFICATION_PORT_PARAMETERS {
++    pub NotificationPortType: UINT32,
++    pub Reserved: UINT16,
++    pub Reserved1: UINT8,
++    pub ConnectionVtl: UINT8,
++    pub u: WHV_NOTIFICATION_PORT_PARAMETERS_UNION,
++}

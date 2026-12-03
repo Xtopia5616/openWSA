@@ -38,19 +38,28 @@ OpenWSA 的目标从模块产物列表中移除内置驱动，重新生成 `syst
 intel_pstate=disable cpuidle.off=1 cpufreq.default_governor=performance
 ```
 
-直连启动时由 `prepare-whp.py` 写进 `cmdline.txt`，镜像启动时由 `device/openwsa_x86_64/BoardConfig.mk` 写进 `BOARD_KERNEL_CMDLINE`，两处保持一致。`dummy-cpufreq.ko` 是测试驱动（频率表只有 1 和 2），不进入第一阶段装载列表，由 `BoardConfig.mk` 过滤并由 `aosp17.sh preflight` 和 `verify-modules.py` 强校验。
+直连启动时由 `prepare-whp.py` 写进 `cmdline.txt`，镜像启动时由 `device/openwsa_x86_64/BoardConfig.mk` 写进 `BOARD_KERNEL_CMDLINE`，两处保持一致。`dummy-cpufreq.ko` 是测试驱动（频率表只有 1 和 2）。它一旦被加载就会注册出活动策略，Android 按 1–2 两个假频率算出的 capacity 会失真，比完全没有策略更糟，所以它不进入任何分区：`BoardConfig.mk` 同时从第一阶段列表和 `BOARD_VENDOR_KERNEL_MODULES` 中过滤它，`aosp17.sh preflight` 与 `verify-modules.py` 强校验它既不在 ramdisk 也不在 `vendor_dlkm`。
 
 开机后核对：`/sys/devices/system/cpu/cpufreq/` 为空、`/sys/devices/system/cpu/cpuidle/current_driver` 无输出、`dmesg` 里 `intel_pstate` 显示已禁用且没有 cpufreq 驱动注册。
+
+宿主摄像头桥接用镜像里已有的两样东西：`vendor_dlkm` 的 `v4l2loopback.ko` 和 V4L2 外接摄像头 HAL（`com.google.emulated.camera.provider.hal.v4l2` APEX）。命令行另加 `v4l2loopback.exclusive_caps=1 v4l2loopback.video_nr=10 v4l2loopback.card_label=OpenWSA_Camera`，由 `dlkm_loader` 读取并传给模块（`exclusive_caps=1` 让节点在有生产者打开后才呈现为采集设备；`video_nr=10` 避开惯例上被忽略的 `/dev/video0`）。`prepare-whp.py`、`BoardConfig.mk` 与 `aosp17.sh preflight` 三处保持一致。设备树还声明 `android.hardware.camera.external`，并通过 `default-permissions` 给客机代理预授 `CAMERA` 与定位权限，`CAMERA` 同时让代理进程进入 `camera` 组以写 `/dev/video10`。客机代理已实现对该节点的 `VIDIOC_S_FMT` 与持续写帧（`test` 色条源可在客机内独立验证）；app 域写 `video_device` 被 AOSP 的 neverallow 挡住，需按 [摄像头视频流的 SELinux 方案](../docs/status/2026-12-03-camera-stream-selinux.md) 的策略豁免随下一次构建生效。宿主侧的采集与 `CAMERA_PULL` 尚未实现，现在 `openwsa camera push` 只推单帧，见 [镜像第四批构建记录](../docs/status/2026-12-03-image-batch-4.md)。镜像另外默认关闭锁屏与熄屏（覆盖资源，见同一记录），并显式带上 `zh_CN`/`zh_TW`/`zh_HK` 语言包。
 
 ## OpenWSA 设备树与自编内核接入
 
 [`device/openwsa_x86_64`](device/README.md) 已按 [ADR-0018](../docs/adr/0018-device-tree-desktop-and-hal.md) 切向桌面产品配置（`PRODUCT_CHARACTERISTICS := desktop`、`large_screen_common.mk`、自由窗口特性），采用 Cuttlefish PC Vendor 基底与 `com.android.hardware.sensors` 静态默认 APEX（解除对 20 路 `virtio-console` 与外部 `sensors-host.py` 的依赖），移除电话/NFC/生物识别等手机专属用户态服务，设置 `ro.vendor.disable_rename_eth0=true` 与 `DEVICE_VIRTWIFI_PORT := eth0` 去掉 `buried_eth0` 障碍，并同时预留 Digitalis `digitalis-prebuilts.mk` 与解耦客机桌面代理 `openwsa-agent-prebuilts.mk` 继承位（跳过 `phone` 过渡版云端构建，待云构建机恢复且放入 Digitalis 预编译包后合批执行一次云端构建）。`stage` 先在临时目录完成校验后再增量同步进 AOSP 源码树，内容未变化的文件保留原有时间戳（避免增量云端构建重复打包 `boot.img` / DLKM / `super.img`），并默认拒绝带 `-dirty` 后缀的内核；构建前先用 `preflight` 校验 `lunch` 变量、桌面/HAL/网络配置、已暂存 `PRODUCT_COPY_FILES` 源文件、内核命令行与第一阶段模块列表（在完整源码树上可加 `--soong` 执行 `m nothing` 零编译校验 Soong/Kati 依赖图）：
 
 ```bash
-bash image/aosp17.sh stage "$HOME/openwsa-aosp17" "$HOME/openwsa-kernel/out/kernel-openwsa.XXXXXX" [--digitalis "$HOME/digitalis-prebuilts"] [--agent "$HOME/openwsa-agent-prebuilts"]
+OPENWSA_DIGITALIS_SOURCE=1 bash image/aosp17.sh sync "$HOME/openwsa-aosp17"
+bash image/aosp17.sh stage "$HOME/openwsa-aosp17" "$HOME/openwsa-kernel/out/kernel-openwsa.XXXXXX" [--agent "$HOME/openwsa-agent-prebuilts"]
 OPENWSA_REQUIRE_DIGITALIS=1 bash image/aosp17.sh preflight "$HOME/openwsa-aosp17" openwsa_x86_64 --soong
 bash image/aosp17.sh build "$HOME/openwsa-aosp17" openwsa_x86_64
 ```
+
+Digitalis 走源码集成（[ADR-0004](../docs/adr/0004-arm-translation-digitalis.md)）：`sync` 带 `OPENWSA_DIGITALIS_SOURCE=1` 时写一个 Repo local manifest，把 `frameworks/libs/binary_translation` 换成 Digitalis 的 `android17` 分支并把提交钉死，产品继承该 fork 的 `enable_arm64_to_x86_64.mk`。上游预编译包在 Android 17 上不可用——它用 `PRODUCT_COPY_FILES` 分发 guest ELF 库，Soong 的 fsgen 判为路径越界。overlay 文件一旦存在，后续 `stage`、`preflight`、`build` 自动识别，不必重复设变量；同步结束前脚本会核对 checkout 确实落在 Digitalis 的提交上。开关此选项要在同步阶段决定，不能加进已经同步好的树。过程与取舍见 [Digitalis 接入记录](../docs/status/2026-12-02-digitalis-integration.md)。
+
+microG 默认编入（[ADR-0021](../docs/adr/0021-microg-default-restricted-spoofing.md)）：`stage` 运行 [`microg/fetch.py`](microg/fetch.py)，把 [`microg.lock.json`](microg/microg.lock.json) 固定的 GmsCore 与 FakeStore 发布包下载到 `~/.cache/openwsa/microg`（可用 `--microg <目录>` 或 `OPENWSA_MICROG_CACHE` 改），校验大小、SHA-256 与 microG 发布证书，再连同 [`microg/integration/`](microg/integration) 的 `Android.bp`、权限与 sysconfig 文件和 [`microg/patches/`](microg/patches) 里的框架补丁一起放进设备树的 `microg/`。`preflight` 与 `build` 在检出干净的 `frameworks/base` 上应用该补丁（补丁与 `--patches` 目录并存，构建结束后还原），对不上 Android 17 源码时在 `preflight` 里就失败。不要 microG 时用 `stage --no-microg`（或 `OPENWSA_MICROG=0`），设备树里的 `microg/` 会随之删除；`OPENWSA_REQUIRE_MICROG=1` 要求已编入。升级 microG 只改锁文件。
+
+`--agent <目录>` 或同名 `.tar.gz` 仍用于合批固化客机桌面代理预编译包（强制门禁 `OPENWSA_REQUIRE_AGENT=1`）。`--digitalis` 保留给预编译包路线，仅适用于 Android 16 及更早的包布局。
 
 云端构建效率与次数收敛约定：
 
@@ -60,7 +69,7 @@ bash image/aosp17.sh build "$HOME/openwsa-aosp17" openwsa_x86_64
 
 `stage` 校验内核产物的 vermagic，要求产物里的 `modules.builtin` 与模块目录不重叠，然后把 `bzImage` 写成 `kernel/kernel-6.12`，把 `system_dlkm/` 的 GKI 模块放在 `kernel/` 下，把虚拟设备模块放在 `kernel/vendor_dlkm/`。生成的内核版本、校验和与模块数量写入 `kernel/staged-kernel.txt`，`kernel-release.txt`、`kernel.config` 和 `modules.builtin` 一并保留。设备树与内核都在 AOSP 的 `device/openwsa/` 下，不属于任何 Repo 项目，因此 `repo sync` 不会删除，也不会影响 `build` 的干净检出检查。
 
-`build` 用 `openwsa_x86_64-aosp_current-userdebug` 编译，内核和两个 DLKM 分区都来自自编产物：`boot.img` 的内核是 `kernel/kernel-6.12`，`system_dlkm` 与 `vendor_dlkm` 按模块列表重建。构建结束后脚本核对 `$(PRODUCT_OUT)/kernel` 与暂存产物逐字节一致，读取每个已安装模块的 vermagic，并按分区核对模块集合；模块名相同但来自 Google 内核的旧模块会在这里失败。安装后的模块目录分布在 `system_dlkm/lib/modules/<release>`、`vendor_dlkm/lib/modules/<release>` 和 `vendor_ramdisk/lib/modules/<release>`，第一阶段用到的 GKI 模块在 `system_dlkm` 里也保留一份。
+`build` 用 `openwsa_x86_64-aosp_current-userdebug` 编译，内核和两个 DLKM 分区都来自自编产物：`boot.img` 的内核是 `kernel/kernel-6.12`，`system_dlkm` 与 `vendor_dlkm` 按模块列表重建。构建前会删除 `out/` 下 0 字节的 `.o`、`.a`、`.so`、`.rsp`：实例被停机或断电时这类空文件会留下，ninja 仍视为最新，随后在无关模块上以 `undefined symbol` 失败。构建结束后脚本核对 `$(PRODUCT_OUT)/kernel` 与暂存产物逐字节一致，读取每个已安装模块的 vermagic，并按分区核对模块集合；模块名相同但来自 Google 内核的旧模块会在这里失败。安装后的模块目录分布在 `system_dlkm/lib/modules/<release>`、`vendor_dlkm/lib/modules/<release>` 和 `vendor_ramdisk/lib/modules/<release>`，第一阶段用到的 GKI 模块在 `system_dlkm` 里也保留一份。
 
 `verify_product_kernel` 只证明构建用上了自编内核；启动、dm-verity 和 GPU 仍按下面的启动验收在 WHP 上核对，`uname -r` 应与 `kernel-release.txt` 一致。
 
@@ -76,7 +85,7 @@ bash image/aosp17.sh sync "$HOME/openwsa-aosp17"
 bash image/aosp17.sh build "$HOME/openwsa-aosp17"
 ```
 
-`check` 显示内存、磁盘和基础工具状态。`init` 单独下载并校验 manifest，适合资源有限时确认源码版本。`sync` 会先初始化，再从锁定的 manifest 标签同步源码。源码以 `--depth=1` 浅克隆，检出所需的对象在同步时一次取齐。以部分克隆（partial clone）初始化的旧目录会被拒绝，需换新目录。`build` 检查项目提交和工作区状态后调用 `m droid dist updatepackage`。每次构建在 AOSP 的 `out/m2-dist.*` 中生成独立产物目录，包含 `aosp_cf_x86_64_only_phone-img-*.zip`、`cvd-host_package.tar.gz` 和记录各项目提交的 `source-manifest.xml`。产物目录里的 `SHA256SUMS` 在检查完必要的镜像和宿主工具条目后生成，可用 `sha256sum -c SHA256SUMS` 校验传输。
+`check` 显示内存、磁盘和基础工具状态。`init` 单独下载并校验 manifest，适合资源有限时确认源码版本。`sync` 会先初始化，再从锁定的 manifest 标签同步源码。源码以 `--depth=1` 浅克隆，检出所需的对象在同步时一次取齐。以部分克隆（partial clone）初始化的旧目录会被拒绝，需换新目录。同步默认 4 个并发，可用 `OPENWSA_REPO_JOBS` 调整：直连 googlesource 时并发过高会被 `HTTP 429 / RESOURCE_EXHAUSTED` 拒绝，2026-12-02 的云端构建用 16 并发在下载约 119 GiB 后有 127 个项目失败，降到 4 并发并让 `repo sync` 跳过已完成项目后一轮通过。`build` 检查项目提交和工作区状态后调用 `m droid dist updatepackage`。每次构建在 AOSP 的 `out/m2-dist.*` 中生成独立产物目录，包含 `aosp_cf_x86_64_only_phone-img-*.zip`、`cvd-host_package.tar.gz` 和记录各项目提交的 `source-manifest.xml`。产物目录里的 `SHA256SUMS` 在检查完必要的镜像和宿主工具条目后生成，可用 `sha256sum -c SHA256SUMS` 校验传输。
 
 ## 镜像源
 
@@ -87,6 +96,29 @@ export OPENWSA_AOSP_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/git/AOSP/
 export REPO_URL=https://mirrors.tuna.tsinghua.edu.cn/git/git-repo
 bash image/kernel.sh sync "$HOME/openwsa-kernel"
 ```
+
+## 云端增量构建与续跑
+
+云端构建可能被停机、欠费或上游限流打断。续跑不需要重新同步源码：源码、`out/` 和 ccache 都在构建机的数据盘上，重新执行 `aosp17.sh build` 即从已有中间产物继续。
+
+几点需要注意：
+
+- `sync` 的并发默认是 4。超过它容易触发 Googlesource 的 `HTTP 429 / RESOURCE_EXHAUSTED`，而失败发生在下载了大半之后；`repo sync` 会跳过已完成的项目，重试即可接着走。
+- `build` 开始前会删除 `out/` 下 0 字节的 `.o`、`.a`、`.so`、`.rsp`。这类空文件是进程被强杀时留下的，ninja 仍视为最新，随后会在无关模块上以 `undefined symbol` 失败。
+- Ubuntu 24.04 上如果每条编译都打印 `Build sandboxing disabled due to nsjail error`，把 `kernel.apparmor_restrict_unprivileged_userns` 设为 0。Trusty 目标直接调用 nsjail 且没有降级路径，否则会以 `mount('/', '/', MS_REC|MS_PRIVATE): Permission denied` 失败。
+- 构建机的带宽与开关机用 [`tools/cloud/ecs-bandwidth.py`](../tools/cloud/README.md) 管理，回传产物前临时提高峰值、传完降回来，任务结束停机。
+
+一次完整的云端构建、产物校验与 WHP 启动验收记录见 [2026-12-02 M2 云端构建](../docs/status/2026-12-02-m2-cloud-build.md)。
+
+无人值守的构建机建议用 [`tools/cloud/build-image.sh`](../tools/cloud/build-image.sh) 驱动：它先复核内核产物，再跑一次 `stage` 与 `preflight` 并把结果记到源码目录的 `.openwsa-staged`，之后执行 `build`；中断后重复同一条命令即可，`stage`/`preflight` 会被跳过，ninja 从已有 `out/` 继续。
+
+```bash
+tools/cloud/build-image.sh --source "$HOME/openwsa-aosp17" \
+                           --kernel-dist "$HOME/openwsa-kernel-dist" \
+                           --log "$HOME/openwsa-build.log"
+```
+
+2026-12-02 在云构建机上实测了两条路径：首次执行会跑 `stage`、`preflight` 与 `build` 并写下 stamp；再次执行打印 `stage/preflight skipped`，只做增量构建。
 
 ## 启动验收
 

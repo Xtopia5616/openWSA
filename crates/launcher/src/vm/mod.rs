@@ -1,0 +1,1294 @@
+//! OpenWSA 原生 VM 进程编排（替代 PowerShell / Python 运行时脚本）。
+
+mod apps;
+mod bridge;
+pub mod camera;
+mod commands;
+mod console;
+mod display;
+pub mod keymap;
+pub mod location;
+mod notify;
+mod pipe;
+mod shortcuts;
+pub mod tray;
+
+use std::env;
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::process::ExitCode;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+pub use apps::AppAction;
+pub use apps::AppConfig;
+pub use display::DisplayPreset;
+pub use display::GpuMode;
+
+static CONTROL_STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetConsoleCtrlHandler(
+        handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
+        add: i32,
+    ) -> i32;
+    fn SetPriorityClass(process: isize, priority_class: u32) -> i32;
+}
+
+const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+
+unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
+    CONTROL_STOP_SIGNAL.store(true, Ordering::SeqCst);
+    1
+}
+
+/// `openwsa run` 的启动配置。
+#[derive(Clone, Debug)]
+pub struct RunConfig {
+    pub media_dir: Option<PathBuf>,
+    pub crosvm: Option<PathBuf>,
+    pub log_dir: Option<PathBuf>,
+    pub cpus: u32,
+    pub memory_mib: u32,
+    pub gpu: GpuMode,
+    pub preset: DisplayPreset,
+    pub dpi: Option<u32>,
+    pub auto_dpi: bool,
+    pub extra_blocks: Vec<String>,
+    pub share_dirs: Vec<String>,
+    pub quiet_serial: bool,
+    pub boot_probe: bool,
+    pub exit_stats: bool,
+    pub balloon_page_reporting: bool,
+    pub enable_sandbox: bool,
+    pub host_ime: bool,
+    pub clipboard_enabled: bool,
+    pub mic_capture: bool,
+    pub restore: Option<PathBuf>,
+    pub fixed_memory: bool,
+    pub trim_devices: bool,
+    pub hugepages: bool,
+    pub game_mode: bool,
+    pub fps: u32,
+    pub keymap: Option<PathBuf>,
+    pub fair_mode: bool,
+    pub location: Option<String>,
+    pub host_guid: String,
+    pub logcat: bool,
+    pub debug_shell: bool,
+    pub console_script: Option<PathBuf>,
+    pub enable_sensors: bool,
+    pub keep_running: bool,
+    pub stop_after_idle_secs: Option<u64>,
+    pub timeout_secs: u64,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        Self {
+            media_dir: None,
+            crosvm: None,
+            log_dir: None,
+            cpus: 2,
+            memory_mib: 3072,
+            gpu: GpuMode::GfxstreamGuestAngle,
+            preset: DisplayPreset::Phone,
+            dpi: None,
+            auto_dpi: false,
+            extra_blocks: Vec::new(),
+            share_dirs: Vec::new(),
+            quiet_serial: false,
+            boot_probe: true,
+            exit_stats: false,
+            balloon_page_reporting: false,
+            enable_sandbox: false,
+            host_ime: true,
+            clipboard_enabled: true,
+            mic_capture: true,
+            restore: None,
+            fixed_memory: false,
+            trim_devices: false,
+            hugepages: false,
+            game_mode: false,
+            fps: 60,
+            keymap: None,
+            fair_mode: false,
+            location: None,
+            host_guid: "openwsa".to_string(),
+            logcat: false,
+            debug_shell: false,
+            console_script: None,
+            enable_sensors: true,
+            keep_running: false,
+            stop_after_idle_secs: None,
+            timeout_secs: 120,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StopConfig {
+    pub crosvm: Option<PathBuf>,
+    pub control_pipe: Option<String>,
+    pub log_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub enum BalloonAction {
+    Stats,
+    SetMib(u64),
+}
+
+#[derive(Clone, Debug)]
+pub struct BalloonConfig {
+    pub crosvm: Option<PathBuf>,
+    pub control_pipe: Option<String>,
+    pub log_dir: Option<PathBuf>,
+    pub action: BalloonAction,
+}
+
+#[derive(Clone, Debug)]
+pub enum DisplayAction {
+    List,
+    Add { width: u32, height: u32, dpi: u32 },
+    Remove { display_ids: Vec<u32> },
+}
+
+#[derive(Clone, Debug)]
+pub struct DisplayConfig {
+    pub crosvm: Option<PathBuf>,
+    pub control_pipe: Option<String>,
+    pub log_dir: Option<PathBuf>,
+    pub action: DisplayAction,
+}
+
+#[derive(Clone, Debug)]
+pub struct SnapshotConfig {
+    pub crosvm: Option<PathBuf>,
+    pub control_pipe: Option<String>,
+    pub log_dir: Option<PathBuf>,
+    pub path: PathBuf,
+    pub compress: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum LocationAction {
+    Set(String),
+    SyncHost,
+    Clear,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocationConfig {
+    pub command_pipe: Option<String>,
+    pub log_dir: Option<PathBuf>,
+    pub action: LocationAction,
+}
+
+#[derive(Clone, Debug)]
+pub enum CameraAction {
+    List,
+    Push { image: Option<PathBuf> },
+}
+
+#[derive(Clone, Debug)]
+pub struct CameraConfig {
+    pub command_pipe: Option<String>,
+    pub log_dir: Option<PathBuf>,
+    pub action: CameraAction,
+}
+
+#[derive(Clone, Debug)]
+pub struct KeymapValidateConfig {
+    pub file: PathBuf,
+    pub fair_mode: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TrayConfig {
+    pub log_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SettingsConfig {
+    pub open_ui: bool,
+}
+
+struct MediaFiles {
+    dir: PathBuf,
+    kernel: PathBuf,
+    initrd: PathBuf,
+    cmdline: PathBuf,
+    os_disk: PathBuf,
+    persistent_disk: Option<PathBuf>,
+}
+
+fn find_repo_root() -> Option<PathBuf> {
+    let mut cur = env::current_dir().ok()?;
+    for _ in 0..8 {
+        if cur.join("vmm").join("crosvm").is_dir() && cur.join("crates").join("launcher").is_dir() {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    None
+}
+
+fn resolve_crosvm(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        if path.is_file() {
+            return Ok(path.to_path_buf());
+        }
+        return Err(format!("指定的 crosvm 不存在：{}", path.display()));
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("crosvm.exe");
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    if let Some(repo) = find_repo_root() {
+        let dev_release = repo
+            .join(".artifacts")
+            .join("crosvm-gfx")
+            .join("release")
+            .join("crosvm.exe");
+        if dev_release.is_file() {
+            return Ok(dev_release);
+        }
+    }
+    Err("未找到 crosvm.exe；请使用 --crosvm <路径> 指定或放到 openwsa.exe 同目录".to_string())
+}
+
+fn resolve_media(explicit: Option<&Path>) -> Result<MediaFiles, String> {
+    let dir = if let Some(dir) = explicit {
+        dir.to_path_buf()
+    } else if let Some(repo) = find_repo_root() {
+        let candidate_digitalis = repo.join(".artifacts").join("whp-digitalis");
+        let candidate_final = repo.join(".artifacts").join("whp-m2-final");
+        let candidate_local = repo.join("media");
+        if candidate_local.join("os.cdisk").is_file() {
+            candidate_local
+        } else if candidate_digitalis.join("os.cdisk").is_file() {
+            candidate_digitalis
+        } else if candidate_final.join("os.cdisk").is_file() {
+            candidate_final
+        } else {
+            return Err("未在当前仓库找到导出的 WHP 镜像目录，请传 --media <目录>".to_string());
+        }
+    } else {
+        let local = PathBuf::from("media");
+        if local.join("os.cdisk").is_file() {
+            local
+        } else {
+            return Err("请使用 --media <目录> 指定导出的 OpenWSA 镜像".to_string());
+        }
+    };
+
+    let kernel = dir.join("kernel");
+    let initrd = dir.join("initrd.img");
+    let cmdline = dir.join("cmdline.txt");
+    let os_disk = dir.join("os.cdisk");
+    for (label, path) in [
+        ("kernel", &kernel),
+        ("initrd.img", &initrd),
+        ("cmdline.txt", &cmdline),
+        ("os.cdisk", &os_disk),
+    ] {
+        if !path.is_file() {
+            return Err(format!("镜像缺少 {label}：{}", path.display()));
+        }
+    }
+    let persistent = dir.join("persistent.cdisk");
+    Ok(MediaFiles {
+        dir,
+        kernel,
+        initrd,
+        cmdline,
+        os_disk,
+        persistent_disk: persistent.is_file().then_some(persistent),
+    })
+}
+
+/// 为 `persistent.cdisk` / `persistent_composite.img` 自动补齐 `pci-address=00:14.0`。
+pub fn normalize_block_spec(spec: &str) -> String {
+    let first = spec.split(',').next().unwrap_or("");
+    let file_name = Path::new(first)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let is_persistent = file_name.eq_ignore_ascii_case("persistent.cdisk")
+        || file_name.eq_ignore_ascii_case("persistent_composite.img");
+    let has_pci_addr = spec
+        .split(',')
+        .skip(1)
+        .any(|part| part.trim().starts_with("pci-address="));
+    if is_persistent && !has_pci_addr {
+        format!("{spec},pci-address=00:14.0")
+    } else {
+        spec.to_string()
+    }
+}
+
+/// 基于 `cmdline.txt` 构造传递给 crosvm `-p` 的内核命令行。
+pub fn build_kernel_cmdline(raw_cmdline: &str, quiet_serial: bool) -> String {
+    let mut tokens: Vec<&str> = raw_cmdline
+        .split_whitespace()
+        .filter(|tok| {
+            let base_ok = !tok.starts_with("console=") && !tok.starts_with("earlycon=");
+            if quiet_serial {
+                base_ok
+                    && !tok.starts_with("loglevel=")
+                    && *tok != "ignore_loglevel"
+                    && *tok != "quiet"
+                    && *tok != "debug"
+            } else {
+                base_ok
+            }
+        })
+        .collect();
+    tokens.push("console=ttyS0");
+    if quiet_serial {
+        tokens.push("loglevel=4");
+    } else {
+        tokens.push("earlycon=uart8250,io,0x3f8");
+    }
+    tokens.join(" ")
+}
+
+fn unique_run_id() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let pid = std::process::id();
+    format!("{:016x}{:08x}", now.as_nanos() as u64, pid)
+}
+
+fn prepare_run_dir(base_dir: &Path, run_id: &str) -> Result<PathBuf, String> {
+    let run_dir = base_dir.join(format!("run-{run_id}"));
+    fs::create_dir_all(&run_dir)
+        .map_err(|e| format!("无法创建日志目录 {}：{e}", run_dir.display()))?;
+    Ok(run_dir)
+}
+
+pub(crate) fn build_child_path(crosvm: &Path) -> Option<String> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = crosvm.parent() {
+        dirs.push(parent.to_path_buf());
+    }
+    if let Some(repo) = find_repo_root() {
+        let gfx = repo.join(".artifacts").join("gfxstream-build");
+        if gfx.join("gfxstream_backend.dll").is_file() {
+            dirs.push(gfx);
+        }
+    }
+    if dirs.is_empty() {
+        return None;
+    }
+    let prefix = dirs
+        .iter()
+        .map(|d| d.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(";");
+    let existing = env::var("PATH").unwrap_or_default();
+    Some(if existing.is_empty() {
+        prefix
+    } else {
+        format!("{prefix};{existing}")
+    })
+}
+
+fn save_state(
+    state_root: &Path,
+    run_dir: &Path,
+    vmm_pid: u32,
+    control_pipe: &str,
+    console_pipe: &str,
+    command_pipe: &str,
+    shell_pipe: Option<&str>,
+) {
+    let _ = fs::create_dir_all(state_root);
+    let shell_line = shell_pipe
+        .map(|p| format!("shell_pipe={p}\n"))
+        .unwrap_or_default();
+    let content = format!(
+        "vmm_pid={vmm_pid}\ncontrol_pipe={control_pipe}\nconsole_pipe={console_pipe}\ncommand_pipe={command_pipe}\n{shell_line}run_dir={}\n",
+        run_dir.display()
+    );
+    let _ = fs::write(state_root.join("last-state.env"), &content);
+    let _ = fs::write(run_dir.join("state.env"), content);
+}
+
+pub fn run(cfg: RunConfig) -> ExitCode {
+    match run_inner(cfg) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("openwsa run 失败：{err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
+    let crosvm = resolve_crosvm(cfg.crosvm.as_deref())?;
+    let media = resolve_media(cfg.media_dir.as_deref())?;
+    let shared_roots = cfg
+        .share_dirs
+        .iter()
+        .map(|spec| bridge::SharedRoot::parse(spec))
+        .collect::<Result<Vec<_>, _>>()?;
+    let state_root = cfg
+        .log_dir
+        .clone()
+        .unwrap_or_else(|| media.dir.join("logs"));
+    let run_id = unique_run_id();
+    let run_dir = prepare_run_dir(&state_root, &run_id)?;
+
+    let control_pipe = format!(r"\\.\pipe\openwsa-ctl-{run_id}");
+    let console_pipe = format!(r"\\.\pipe\openwsa-console-{run_id}");
+    let ime_pipe = format!(r"\\.\pipe\openwsa-ime-{run_id}");
+    let command_pipe = format!(r"\\.\pipe\openwsa-cmd-{run_id}");
+    let logcat_pipe = cfg
+        .logcat
+        .then(|| format!(r"\\.\pipe\openwsa-logcat-{run_id}"));
+    let sensors_control = format!(r"\\.\pipe\openwsa-sensors-ctl-{run_id}");
+    let sensors_data = format!(r"\\.\pipe\openwsa-sensors-data-{run_id}");
+    // `--debug-shell`：把 virtio-console num=6（客机 /dev/hvc5）开成命名管道。客机里
+    // `exec sh </dev/hvc5 >/dev/hvc5 2>&1 &` 之后，宿主用 `tools/m0/console.py pipeshell`
+    // 连上去就能拿到一条不走 8250 的可靠命令通道（串口输入在客机输出拥挤时会丢行）。
+    let debug_shell_pipe = cfg
+        .debug_shell
+        .then(|| format!(r"\\.\pipe\openwsa-shell-{run_id}"));
+
+    let (width, height) = cfg.preset.dimensions();
+    let effective_dpi = match cfg.dpi {
+        Some(dpi) => dpi,
+        None if cfg.auto_dpi => display::host_scaled_dpi(cfg.preset),
+        None => cfg.preset.default_dpi(),
+    };
+
+    let raw_cmdline = fs::read_to_string(&media.cmdline)
+        .map_err(|e| format!("读取 {} 失败：{e}", media.cmdline.display()))?;
+    let kernel_params = build_kernel_cmdline(&raw_cmdline, cfg.quiet_serial);
+
+    let validated_keymap = cfg
+        .keymap
+        .as_deref()
+        .map(|p| keymap::KeymapProfile::load(p, cfg.fair_mode))
+        .transpose()?;
+    let initial_location = match cfg.location.as_deref() {
+        Some(spec) if spec.eq_ignore_ascii_case("host") => {
+            Some(location::query_windows_location(8)?)
+        }
+        Some(spec) => Some(location::parse_location_spec(spec)?),
+        None => None,
+    };
+
+    let mut args: Vec<String> = vec![
+        "--log-level".into(),
+        "INFO".into(),
+        "run-mp".into(),
+        "--logs-directory".into(),
+        run_dir.to_string_lossy().into_owned(),
+        "--cpus".into(),
+        cfg.cpus.to_string(),
+        "--mem".into(),
+        cfg.memory_mib.to_string(),
+        "--vsock".into(),
+        "cid=3".into(),
+        "--host-guid".into(),
+        cfg.host_guid.clone(),
+        "--gpu".into(),
+        cfg.gpu
+            .crosvm_gpu_arg_with_fps(width, height, effective_dpi, cfg.fps),
+    ];
+    if !cfg.enable_sandbox {
+        args.push("--disable-sandbox".into());
+    }
+    args.push("-s".into());
+    args.push(control_pipe.clone());
+    if cfg.balloon_page_reporting && !cfg.game_mode && !cfg.fixed_memory {
+        args.push("--balloon-page-reporting".into());
+    }
+    if cfg.game_mode || cfg.fixed_memory {
+        args.push("--no-balloon".into());
+    }
+    if cfg.hugepages {
+        args.push("--hugepages".into());
+    }
+    if cfg.trim_devices {
+        // Cuttlefish HALs（bt_hci / oemlock / keymint）依赖 /dev/hvc* 与 virtio-rng，不可裁剪；
+        // 仅裁剪老旧 PC 平台设备 i8042（PS/2）。
+        args.push("--no-i8042".into());
+    }
+    if let Some(restore_path) = &cfg.restore {
+        args.push("--restore".into());
+        args.push(restore_path.to_string_lossy().into_owned());
+    }
+    if cfg.exit_stats {
+        args.push("--exit-stats".into());
+    }
+
+    args.push(media.kernel.to_string_lossy().into_owned());
+    args.push("-i".into());
+    args.push(media.initrd.to_string_lossy().into_owned());
+    args.push("-p".into());
+    args.push(kernel_params);
+    args.push("--block".into());
+    args.push(format!("path={}", media.os_disk.display()));
+
+    let mut has_persistent_block = false;
+    for raw_block in &cfg.extra_blocks {
+        let normalized = normalize_block_spec(raw_block);
+        if normalized.contains("pci-address=00:14.0") {
+            has_persistent_block = true;
+        }
+        args.push("--block".into());
+        args.push(format!("path={normalized}"));
+    }
+    if !has_persistent_block && let Some(persistent) = &media.persistent_disk {
+        args.push("--block".into());
+        args.push(format!("path={},pci-address=00:14.0", persistent.display()));
+    }
+
+    args.push("--serial".into());
+    args.push(format!(
+        "hardware=serial,num=1,type=namedpipe,path={console_pipe}"
+    ));
+
+    // Cuttlefish 固定顺序 /dev/hvc0..hvc19（num=1..20）；即使 `--trim-devices` 也保留 sink，
+    // 否则 bt_hci / oemlock / confirmationui 会反复崩溃并卡死 sys.boot_completed。
+    for num in 1..=20 {
+        let serial_spec = match num {
+            3 if logcat_pipe.is_some() => format!(
+                "hardware=virtio-console,num={num},type=namedpipe,path={}",
+                logcat_pipe.as_deref().unwrap()
+            ),
+            19 if cfg.enable_sensors => {
+                format!("hardware=virtio-console,num={num},type=namedpipe,path={sensors_control}")
+            }
+            20 if cfg.enable_sensors => {
+                format!("hardware=virtio-console,num={num},type=namedpipe,path={sensors_data}")
+            }
+            6 if debug_shell_pipe.is_some() => format!(
+                "hardware=virtio-console,num={num},type=namedpipe,path={}",
+                debug_shell_pipe.as_deref().unwrap()
+            ),
+            _ => format!("hardware=virtio-console,num={num},type=sink"),
+        };
+        args.push("--serial".into());
+        args.push(serial_spec);
+    }
+
+    // 宿主窗口触摸：crosvm 的 multi-touch 设备把窗口里的鼠标手势投递给客机触摸屏。
+    // M0 的 run-direct.ps1 用 `-WindowTouch` 做同样的事，Rust 启动器此前漏掉了这个设备。
+    let touch_pipe = format!(r"\\.\pipe\openwsa-touch-{run_id}");
+    args.push("--input".into());
+    args.push(format!(
+        "multi-touch[path={touch_pipe},width={width},height={height}]"
+    ));
+
+    let _ = fs::write(run_dir.join("crosvm-args.txt"), args.join(" ") + "\n");
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    // SAFETY: 注册一次性控制台 Ctrl+C 回调，不分配也不持锁。
+    unsafe {
+        SetConsoleCtrlHandler(Some(ctrl_handler), 1);
+    }
+
+    let sensors_thread = cfg
+        .enable_sensors
+        .then(|| pipe::spawn_sensors_host(sensors_control, sensors_data, Arc::clone(&stop_flag)));
+    let logcat_thread = logcat_pipe.as_ref().map(|pipe_path| {
+        pipe::spawn_logcat_host(
+            pipe_path.clone(),
+            run_dir.join("logcat.log"),
+            Arc::clone(&stop_flag),
+        )
+    });
+
+    let host_bridge = {
+        let env = bridge::BridgeEnv::new(
+            Some(run_dir.clone()),
+            Some(crosvm.clone()),
+            Some(control_pipe.clone()),
+            width,
+            height,
+            effective_dpi,
+            cfg.clipboard_enabled,
+            notify::Notifier::new().map(Arc::new),
+        );
+        bridge::HostBridge::spawn(
+            ime_pipe.clone(),
+            command_pipe.clone(),
+            &cfg.host_guid,
+            shared_roots,
+            env,
+            Arc::clone(&stop_flag),
+        )
+    };
+
+    let stdout_file = fs::File::create(run_dir.join("crosvm.out.log"))
+        .map_err(|e| format!("创建 crosvm.out.log 失败：{e}"))?;
+    let stderr_file = fs::File::create(run_dir.join("crosvm.err.log"))
+        .map_err(|e| format!("创建 crosvm.err.log 失败：{e}"))?;
+
+    let mut cmd = Command::new(&crosvm);
+    cmd.args(&args)
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+    cmd.env("OPENWSA_IME_PIPE", &ime_pipe);
+    cmd.env(
+        "OPENWSA_MIC_CAPTURE",
+        if cfg.mic_capture { "1" } else { "0" },
+    );
+    if !cfg.host_ime {
+        cmd.env("OPENWSA_IME_DISABLE", "1");
+    }
+    if cfg.game_mode {
+        cmd.env("OPENWSA_GAME_MODE", "1");
+    }
+    if let Some(km) = &validated_keymap {
+        cmd.env("OPENWSA_KEYMAP_JSON", km.to_json_summary());
+    }
+    if let Some(new_path) = build_child_path(&crosvm) {
+        cmd.env("PATH", new_path);
+    }
+
+    let started = Instant::now();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 {} 失败：{e}", crosvm.display()))?;
+    if cfg.game_mode {
+        use std::os::windows::io::AsRawHandle;
+        // SAFETY: `child` 为刚启动的子进程，调整其优先级为 HIGH_PRIORITY_CLASS 以配合游戏模式调度。
+        unsafe {
+            SetPriorityClass(child.as_raw_handle() as isize, HIGH_PRIORITY_CLASS);
+        }
+    }
+    if let Some(fix) = initial_location {
+        let pipe_loc = command_pipe.clone();
+        thread::spawn(move || {
+            for _ in 0..30 {
+                thread::sleep(Duration::from_secs(2));
+                let req = format!(
+                    "{{\"op\":\"LOCATION_SET\",\"lat\":{:.6},\"lon\":{:.6},\"alt\":{:.2},\"accuracy\":{:.2}}}",
+                    fix.lat, fix.lon, fix.alt, fix.accuracy
+                );
+                if commands::send_request(&pipe_loc, &req).is_ok() {
+                    break;
+                }
+            }
+        });
+    }
+    let vmm_pid = child.id();
+    save_state(
+        &state_root,
+        &run_dir,
+        vmm_pid,
+        &control_pipe,
+        &console_pipe,
+        &command_pipe,
+        debug_shell_pipe.as_deref(),
+    );
+
+    println!("openwsa：已启动 VMM (pid={vmm_pid})");
+    println!("日志目录：{}", run_dir.display());
+    println!("控制管道：{control_pipe}");
+
+    let boot_token = format!("OWBOOT{}", &run_id[..8.min(run_id.len())]);
+    // `--no-boot-probe` 时不去碰 ttyS0：crosvm 的串口命名管道只服务一个客户端，启动器
+    // 连上以后外部工具（`tools/m0/console.py`）就连不进来，验收时没法在客机里跑命令。
+    // 跳过探测时把串口整个让出去，启动探测与命令下发由外部工具完成。
+    let mut console_handle = if cfg.boot_probe {
+        Some(
+            console::ConsoleHandle::connect(
+                &console_pipe,
+                run_dir.join("console-input.log"),
+                boot_token.clone(),
+                Duration::from_secs(60),
+                Arc::clone(&stop_flag),
+            )
+            .map_err(|e| format!("连接串口控制台失败：{e}"))?,
+        )
+    } else {
+        None
+    };
+
+    let mut boot_seconds: Option<f64> = None;
+    if let Some(handle) = console_handle.as_mut() {
+        let secs = handle
+            .wait_for_boot(
+                started,
+                Duration::from_secs(cfg.timeout_secs),
+                &boot_token,
+                &stop_flag,
+            )
+            .map_err(|e| {
+                let _ = stop_via_pipe(&crosvm, &control_pipe);
+                format!("{e}")
+            })?;
+        boot_seconds = Some(secs);
+        println!("客机启动完成：{secs:.2}s");
+        if cfg.dpi.is_some() || cfg.auto_dpi || cfg.preset != DisplayPreset::Legacy {
+            let _ = handle.apply_dynamic_dpi(effective_dpi);
+        }
+    }
+
+    if let Some(secs) = boot_seconds {
+        let metrics = format!(
+            "boot_seconds={secs:.3}\nvmm_pid={vmm_pid}\ndisplay={}x{}@{effective_dpi}\ngpu={}\n",
+            width,
+            height,
+            cfg.gpu.name()
+        );
+        let _ = fs::write(run_dir.join("boot-metrics.txt"), metrics);
+    }
+
+    // `--console-script`：启动完成后把追加到该文件的行写进 ttyS0（见 `spawn_console_script`）。
+    let mut console_script_thread = None;
+    if let (Some(path), Some(handle)) = (cfg.console_script.clone(), console_handle.as_ref())
+        && let Ok(Some(writer)) = handle.clone_writer()
+    {
+        console_script_thread = Some(console::spawn_console_script(
+            path,
+            writer,
+            Arc::clone(&stop_flag),
+        ));
+    }
+
+    let mut final_exit = ExitCode::SUCCESS;
+    if cfg.keep_running {
+        println!(
+            "openwsa：实例保持运行（命令管道 {command_pipe}），可用 `openwsa apps|launch|install|status` \
+             操作客机，`openwsa stop` 或 Ctrl+C 结束。"
+        );
+    }
+
+    if let Some(idle_secs) = cfg.stop_after_idle_secs {
+        let deadline = Instant::now() + Duration::from_secs(idle_secs);
+        while Instant::now() < deadline && !CONTROL_STOP_SIGNAL.load(Ordering::Relaxed) {
+            if let Ok(Some(status)) = child.try_wait() {
+                final_exit = ExitCode::from(status.code().unwrap_or(1) as u8);
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        if let Err(err) = stop_via_pipe(&crosvm, &control_pipe) {
+            eprintln!("openwsa：{err}");
+            final_exit = ExitCode::from(1);
+        }
+    } else {
+        println!("openwsa：运行中，关闭 Android 窗口或按 Ctrl+C 退出。");
+        loop {
+            if CONTROL_STOP_SIGNAL.load(Ordering::SeqCst) {
+                println!("openwsa：收到退出信号，正在停止 VMM...");
+                if let Err(err) = stop_via_pipe(&crosvm, &control_pipe) {
+                    eprintln!("openwsa：{err}");
+                    final_exit = ExitCode::from(1);
+                }
+                break;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        final_exit = ExitCode::from(status.code().unwrap_or(1) as u8);
+                    }
+                    break;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(100)),
+                Err(e) => {
+                    let _ = e;
+                    break;
+                }
+            }
+        }
+    }
+
+    let status = wait_child_with_timeout(&mut child, Duration::from_secs(30));
+    if let Ok(Some(exit_status)) = status
+        && !exit_status.success()
+    {
+        final_exit = ExitCode::from(exit_status.code().unwrap_or(1) as u8);
+    }
+    stop_flag.store(true, Ordering::SeqCst);
+    if let Some(handle) = console_script_thread {
+        let _ = handle.join();
+    }
+    if let Some(handle) = console_handle {
+        handle.join();
+    }
+    host_bridge.shutdown();
+    if let Some(handle) = sensors_thread {
+        let _ = handle.join();
+    }
+    if let Some(handle) = logcat_thread {
+        let _ = handle.join();
+    }
+    Ok(final_exit)
+}
+
+fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            return Ok(child.wait().ok());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn run_crosvm_control(crosvm: &Path, args: &[String]) -> Result<String, String> {
+    let mut cmd = Command::new(crosvm);
+    cmd.args(args);
+    if let Some(new_path) = build_child_path(crosvm) {
+        cmd.env("PATH", new_path);
+    }
+    let output = cmd.output().map_err(|e| {
+        format!(
+            "执行 crosvm {} 失败：{e}",
+            args.first().map(String::as_str).unwrap_or("")
+        )
+    })?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(format!(
+            "crosvm {} 失败（{}）：{stderr}",
+            args.first().map(String::as_str).unwrap_or(""),
+            output.status
+        ))
+    }
+}
+
+fn stop_via_pipe(crosvm: &Path, control_pipe: &str) -> Result<(), String> {
+    run_crosvm_control(crosvm, &["stop".to_string(), control_pipe.to_string()]).map(|_| ())
+}
+
+fn resolve_control_context(
+    explicit_crosvm: Option<&Path>,
+    explicit_pipe: Option<String>,
+    log_dir: Option<&Path>,
+) -> Result<(PathBuf, String), String> {
+    let crosvm = resolve_crosvm(explicit_crosvm)?;
+    let pipe = explicit_pipe
+        .or_else(|| read_control_pipe_from_state(log_dir))
+        .ok_or_else(|| "未指定 --control-pipe 且未找到运行状态文件".to_string())?;
+    Ok((crosvm, pipe))
+}
+
+fn read_control_pipe_from_state(log_dir: Option<&Path>) -> Option<String> {
+    read_state_value(log_dir, "control_pipe")
+}
+
+/// 从最近一次 `openwsa run` 写下的 `last-state.env` / `state.env` 里取 `key=` 的值。
+///
+/// 先找 `log_dir`，再找仓库里几个开发用的默认日志目录；`control_pipe`、`command_pipe` 等
+/// 管道名都靠它定位运行中的实例。
+fn read_state_value(log_dir: Option<&Path>, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    let mut candidates = Vec::new();
+    if let Some(dir) = log_dir {
+        candidates.push(dir.join("last-state.env"));
+        candidates.push(dir.join("state.env"));
+    }
+    if let Some(repo) = find_repo_root() {
+        candidates.push(
+            repo.join(".artifacts")
+                .join("whp-digitalis")
+                .join("logs")
+                .join("last-state.env"),
+        );
+        candidates.push(
+            repo.join(".artifacts")
+                .join("whp-m2-final")
+                .join("logs")
+                .join("last-state.env"),
+        );
+        candidates.push(repo.join("media").join("logs").join("last-state.env"));
+    }
+    for path in candidates {
+        if let Ok(text) = fs::read_to_string(&path) {
+            for line in text.lines() {
+                if let Some(value) = line.strip_prefix(prefix.as_str()) {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn stop(cfg: StopConfig) -> ExitCode {
+    let (crosvm, pipe) = match resolve_control_context(
+        cfg.crosvm.as_deref(),
+        cfg.control_pipe,
+        cfg.log_dir.as_deref(),
+    ) {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            eprintln!("openwsa stop 失败：{err}");
+            return ExitCode::from(2);
+        }
+    };
+    match stop_via_pipe(&crosvm, &pipe) {
+        Ok(()) => {
+            println!("openwsa：已请求停止 {pipe}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("openwsa stop 失败：{err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// `openwsa apps | launch | kill | install | status | focus | shortcuts`。
+pub fn apps(cfg: AppConfig) -> ExitCode {
+    apps::run(cfg)
+}
+
+pub fn balloon(cfg: BalloonConfig) -> ExitCode {
+    let (crosvm, pipe) = match resolve_control_context(
+        cfg.crosvm.as_deref(),
+        cfg.control_pipe,
+        cfg.log_dir.as_deref(),
+    ) {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            eprintln!("openwsa balloon 失败：{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let args = match cfg.action {
+        BalloonAction::Stats => vec!["balloon_stats".to_string(), pipe],
+        BalloonAction::SetMib(mib) => {
+            let bytes = mib.saturating_mul(1024 * 1024);
+            vec!["balloon".to_string(), bytes.to_string(), pipe]
+        }
+    };
+    match run_crosvm_control(&crosvm, &args) {
+        Ok(stdout) => {
+            if !stdout.trim().is_empty() {
+                print!("{stdout}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("openwsa balloon 失败：{err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+pub fn display(cfg: DisplayConfig) -> ExitCode {
+    let (crosvm, pipe) = match resolve_control_context(
+        cfg.crosvm.as_deref(),
+        cfg.control_pipe,
+        cfg.log_dir.as_deref(),
+    ) {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            eprintln!("openwsa display 失败：{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let args = match cfg.action {
+        DisplayAction::List => vec!["gpu".to_string(), "list-displays".to_string(), pipe],
+        DisplayAction::Add { width, height, dpi } => vec![
+            "gpu".to_string(),
+            "add-displays".to_string(),
+            pipe,
+            "--gpu-display".to_string(),
+            format!("mode=windowed[{width},{height}],dpi=[{dpi},{dpi}]"),
+        ],
+        DisplayAction::Remove { display_ids } => {
+            if display_ids.contains(&0) {
+                eprintln!(
+                    "openwsa display 失败：Display 0 为系统弹窗兜底主屏，不允许移除（ADR-0015）"
+                );
+                return ExitCode::from(2);
+            }
+            let mut v = vec!["gpu".to_string(), "remove-displays".to_string(), pipe];
+            for id in display_ids {
+                v.push("--display-id".to_string());
+                v.push(id.to_string());
+            }
+            v
+        }
+    };
+    match run_crosvm_control(&crosvm, &args) {
+        Ok(stdout) => {
+            if !stdout.trim().is_empty() {
+                print!("{stdout}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("openwsa display 失败：{err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+pub fn snapshot(cfg: SnapshotConfig) -> ExitCode {
+    let (crosvm, pipe) = match resolve_control_context(
+        cfg.crosvm.as_deref(),
+        cfg.control_pipe,
+        cfg.log_dir.as_deref(),
+    ) {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            eprintln!("openwsa snapshot 失败：{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut args = vec![
+        "snapshot".to_string(),
+        "take".to_string(),
+        cfg.path.to_string_lossy().into_owned(),
+        pipe,
+    ];
+    if cfg.compress {
+        args.push("--compress-memory".to_string());
+    }
+    let started = Instant::now();
+    match run_crosvm_control(&crosvm, &args) {
+        Ok(stdout) => {
+            let ms = started.elapsed().as_millis();
+            if !stdout.trim().is_empty() {
+                print!("{stdout}");
+            }
+            println!(
+                "openwsa snapshot：已保存至 {}（耗时 {} ms）",
+                cfg.path.display(),
+                ms
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("openwsa snapshot 失败：{err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn resolve_command_pipe_or_exit(
+    command_pipe: Option<String>,
+    log_dir: Option<&Path>,
+    cmd_name: &str,
+) -> Result<String, ExitCode> {
+    command_pipe
+        .or_else(|| read_state_value(log_dir, "command_pipe"))
+        .ok_or_else(|| {
+            eprintln!("openwsa {cmd_name} 失败：未指定 --command-pipe 且未找到运行状态文件");
+            ExitCode::from(2)
+        })
+}
+
+pub fn location(cfg: LocationConfig) -> ExitCode {
+    let pipe =
+        match resolve_command_pipe_or_exit(cfg.command_pipe, cfg.log_dir.as_deref(), "location") {
+            Ok(p) => p,
+            Err(code) => return code,
+        };
+    let req = match cfg.action {
+        LocationAction::Clear => "{\"op\":\"LOCATION_CLEAR\"}".to_string(),
+        LocationAction::SyncHost => match location::query_windows_location(8) {
+            Ok(fix) => format!(
+                "{{\"op\":\"LOCATION_SET\",\"lat\":{:.6},\"lon\":{:.6},\"alt\":{:.2},\"accuracy\":{:.2}}}",
+                fix.lat, fix.lon, fix.alt, fix.accuracy
+            ),
+            Err(err) => {
+                eprintln!("openwsa location 失败：{err}");
+                return ExitCode::from(1);
+            }
+        },
+        LocationAction::Set(spec) => match location::parse_location_spec(&spec) {
+            Ok(fix) => format!(
+                "{{\"op\":\"LOCATION_SET\",\"lat\":{:.6},\"lon\":{:.6},\"alt\":{:.2},\"accuracy\":{:.2}}}",
+                fix.lat, fix.lon, fix.alt, fix.accuracy
+            ),
+            Err(err) => {
+                eprintln!("openwsa location 失败：{err}");
+                return ExitCode::from(2);
+            }
+        },
+    };
+    match commands::send_request(&pipe, &req) {
+        Ok(resp) => {
+            println!("{resp}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("openwsa location 失败：{err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+pub fn camera(cfg: CameraConfig) -> ExitCode {
+    match cfg.action {
+        CameraAction::List => match camera::enumerate_cameras() {
+            Ok(devices) => {
+                println!("{}", camera::devices_to_json(&devices));
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("openwsa camera list 失败：{err}");
+                ExitCode::from(1)
+            }
+        },
+        CameraAction::Push { image } => {
+            let pipe = match resolve_command_pipe_or_exit(
+                cfg.command_pipe,
+                cfg.log_dir.as_deref(),
+                "camera",
+            ) {
+                Ok(p) => p,
+                Err(code) => return code,
+            };
+            let path = match image {
+                Some(p) => p,
+                None => {
+                    let (name, bytes) = match camera::load_or_generate_frame(None) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            eprintln!("openwsa camera push 失败：{err}");
+                            return ExitCode::from(1);
+                        }
+                    };
+                    let tmp = env::temp_dir().join(name);
+                    if let Err(err) = fs::write(&tmp, bytes) {
+                        eprintln!("写出临时摄像头帧失败：{err}");
+                        return ExitCode::from(1);
+                    }
+                    tmp
+                }
+            };
+            let req = format!(
+                "{{\"op\":\"CAMERA_PUSH\",\"path\":{},\"width\":1280,\"height\":720}}",
+                bridge::json_escape(&path.to_string_lossy())
+            );
+            match commands::send_request(&pipe, &req) {
+                Ok(resp) => {
+                    println!("{resp}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("openwsa camera push 失败：{err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+    }
+}
+
+pub fn keymap_validate(cfg: KeymapValidateConfig) -> ExitCode {
+    match keymap::KeymapProfile::load(&cfg.file, cfg.fair_mode) {
+        Ok(profile) => {
+            println!("{}", profile.to_json_summary());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("openwsa keymap validate 失败：{err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+pub fn run_tray(cfg: TrayConfig) -> ExitCode {
+    let log_dir = cfg.log_dir.unwrap_or_else(|| {
+        read_state_value(None, "run_dir")
+            .and_then(|p| PathBuf::from(p).parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."))
+    });
+    match tray::run_tray_loop(log_dir) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("openwsa tray 失败：{err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+pub fn run_settings(cfg: SettingsConfig) -> ExitCode {
+    let path = tray::LauncherSettings::default_path();
+    let settings = tray::LauncherSettings::load(&path);
+    if cfg.open_ui {
+        if let Err(err) = tray::open_settings_panel(&path) {
+            eprintln!("openwsa settings 失败：{err}");
+            return ExitCode::from(1);
+        }
+    } else {
+        println!(
+            "path={}\ncpus={}\nmem_mib={}\ndisplay={}\nmic_capture={}\ngame_mode={}",
+            path.display(),
+            settings.cpus,
+            settings.mem_mib,
+            settings.display,
+            settings.mic_capture,
+            settings.game_mode
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_adds_pci_address_for_persistent_disk() {
+        assert_eq!(
+            normalize_block_spec(r"D:\img\persistent.cdisk"),
+            r"D:\img\persistent.cdisk,pci-address=00:14.0"
+        );
+        assert_eq!(
+            normalize_block_spec(r"D:\img\persistent.cdisk,pci-address=00:14.0"),
+            r"D:\img\persistent.cdisk,pci-address=00:14.0"
+        );
+        assert_eq!(
+            normalize_block_spec(r"D:\img\arm64probe.img,ro=true,pci-address=00:15.0"),
+            r"D:\img\arm64probe.img,ro=true,pci-address=00:15.0"
+        );
+    }
+
+    #[test]
+    fn kernel_cmdline_switches_between_verbose_and_quiet_serial() {
+        let raw = "printk.devkmsg=on audit=1 loglevel=7 earlycon=uart8250,io,0x3f8 console=hvc0 bootconfig";
+        let quiet = build_kernel_cmdline(raw, true);
+        assert!(!quiet.contains("loglevel=7"));
+        assert!(!quiet.contains("earlycon="));
+        assert!(!quiet.contains("console=hvc0"));
+        assert!(quiet.contains("console=ttyS0 loglevel=4"));
+
+        let verbose = build_kernel_cmdline(raw, false);
+        assert!(verbose.contains("console=ttyS0 earlycon=uart8250,io,0x3f8"));
+    }
+}

@@ -13,10 +13,28 @@ default_product=aosp_cf_x86_64_only_phone
 openwsa_product=openwsa_x86_64
 openwsa_device_dir=device/openwsa/openwsa_x86_64
 
+# Digitalis source integration (ADR-0004). Upstream AOSP Berberis carries only a
+# RISC-V backend; Digitalis for android17 adds the ARM64 one. The prebuilt bundle
+# cannot be used on Android 17 because its product makefile copies guest ELF
+# libraries through PRODUCT_COPY_FILES, which fsgen rejects ("outside of the
+# source root"), so the translator is built from source instead. Both revisions
+# are pinned to the commit the upstream prebuilt bundle was stamped from
+# (MANIFEST.txt: manifest-sha 9cd17507, binary_translation-sha 5d66dd11).
+digitalis_manifest_url=https://github.com/DigitalisX64/manifest
+digitalis_manifest_commit=9cd175075230ef2cd775ceae412ed36505083a16
+# Repo joins <remote fetch> with <project name>, so split the GitHub URL the way
+# the upstream manifest does: organisation in fetch, repository in name.
+digitalis_bt_fetch=https://github.com/DigitalisX64
+digitalis_bt_name=platform_frameworks_libs_binary_translation
+digitalis_bt_branch=android17
+digitalis_bt_commit=5d66dd11e23f7822c13ef7f8f50b64d01bdcaf5d
+digitalis_overlay_name=openwsa-digitalis.xml
+
 usage() {
     cat <<'EOF'
 Usage: bash image/aosp17.sh {check|init|sync} AOSP_DIR
        bash image/aosp17.sh stage AOSP_DIR KERNEL_DIST [--digitalis DIGITALIS_DIR] [--agent AGENT_DIR]
+                                                       [--microg MICROG_DIR | --no-microg]
        bash image/aosp17.sh preflight AOSP_DIR [PRODUCT] [--soong] [--patches PATCH_DIR]
        bash image/aosp17.sh build AOSP_DIR [PRODUCT] [--patches PATCH_DIR]
        bash image/aosp17.sh verify IMAGE_ZIP [HOST_TARBALL]
@@ -31,9 +49,14 @@ preflight  Run lunch and validate product/board variables, kernel cmdline, deskt
            invariants, staged copy sources, and module lists without starting a build.
            Pass --soong (or OPENWSA_PREFLIGHT_SOONG=1) on a full tree to also run
            `m nothing` for zero-compile Kati/Soong dependency verification.
+           Add --failfast (or OPENWSA_PREFLIGHT_FAILFAST=1) to also compile the two
+           targets that otherwise only fail near the end of a multi-hour build:
+           `m system_ext_sepolicy.cil` (neverallow rules, e.g. video_device) and
+           `m services` (microG's presigned APKs and the signature-spoofing patch).
 build      Compile a Cuttlefish baseline (default) or openwsa_x86_64, and record the
-           source manifest and SHA-256. Set OPENWSA_SKIP_HOST_PACKAGE=1 on incremental
-           image rebuilds to reuse an existing cvd-host_package.tar.gz.
+           source manifest and SHA-256. Zero-byte build artifacts left by an
+           interrupted run are removed first. Set OPENWSA_SKIP_HOST_PACKAGE=1 on
+           incremental image rebuilds to reuse an existing cvd-host_package.tar.gz.
 verify     Check the required entries in an image ZIP and (optional) Cuttlefish host tarball.
 
 Optional flags / environment:
@@ -42,10 +65,31 @@ Optional flags / environment:
                          after verifying a clean checkout, and restore projects on exit.
   OPENWSA_AOSP_MIRROR    Fetch from a mirror of android.googlesource.com.
   OPENWSA_CCACHE=1       Enable USE_CCACHE=1 with the host ccache binary for incremental builds.
+  OPENWSA_BUILD_JOBS=N   Cap ninja parallelism with `m -jN` for the build. 16-core / 64 GB hosts
+                         need 4-6: every r8 job reserves 4 GB and 8 jobs OOM the machine.
+  OPENWSA_REPO_JOBS=N    Parallel fetches for sync (default 4). android.googlesource.com
+                         answers aggressive values with HTTP 429, which fails a sync
+                         after most of the tree is already on disk.
   OPENWSA_REQUIRE_DIGITALIS=1
                          Fail preflight/build if Digitalis prebuilts are not staged.
   OPENWSA_REQUIRE_AGENT=1
                          Fail preflight/build if decoupled guest agent prebuilts are not staged.
+  --microg MICROG_DIR / OPENWSA_MICROG_CACHE
+                         Where `stage` keeps the pinned microG APKs (default
+                         ~/.cache/openwsa/microg). Missing or unverified files are downloaded
+                         from the GitHub release named in image/microg/microg.lock.json and
+                         checked against a SHA-256 and the microG signing certificate.
+  --no-microg / OPENWSA_MICROG=0
+                         Leave microG out of the image (ADR-0016). By default `stage` includes
+                         it, and preflight/build apply the signature-spoofing patch from
+                         image/microg/patches to frameworks/base.
+  OPENWSA_REQUIRE_MICROG=1
+                         Fail preflight/build if microG is not staged.
+  OPENWSA_DIGITALIS_SOURCE=1
+                         Integrate Digitalis from source (ADR-0004): sync swaps
+                         frameworks/libs/binary_translation for the Digitalis android17
+                         fork through a Repo local manifest. Commit this choice before
+                         syncing; it cannot be mixed into a tree synced without it.
 EOF
 }
 
@@ -65,6 +109,46 @@ verify_archives() {
             grep -Fxq "$entry" <<< "$host_entries" || die "$host_tarball is missing $entry"
         done
     fi
+}
+
+# Write the Repo local manifest that swaps frameworks/libs/binary_translation for
+# the Digitalis fork (OPENWSA_DIGITALIS_SOURCE=1). `repo sync` reads local
+# manifests on its next run, so the file is only rewritten when its content
+# changes and data_manifest_drift can stay quiet on repeat runs.
+write_digitalis_overlay() {
+    local manifest_dir=$1 target="$1/$digitalis_overlay_name" desired
+    mkdir -p -- "$manifest_dir"
+    desired=$(
+        cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Generated by image/aosp17.sh (OPENWSA_DIGITALIS_SOURCE=1). Do not edit. -->
+<!-- ADR-0004: Digitalis replaces AOSP's RISC-V-only Berberis with an ARM64 backend. -->
+<manifest>
+  <remote name="digitalis"
+          fetch="$digitalis_bt_fetch"
+          revision="$digitalis_bt_branch" />
+  <remove-project name="platform/frameworks/libs/binary_translation" />
+  <project path="frameworks/libs/binary_translation"
+           name="$digitalis_bt_name"
+           remote="digitalis"
+           revision="$digitalis_bt_commit" />
+</manifest>
+EOF
+    )
+    if [[ -f $target ]] && [[ $(cat -- "$target") == "$desired" ]]; then
+        printf 'Digitalis overlay already current: %s\n' "$target"
+        return 0
+    fi
+    printf '%s\n' "$desired" >"$target"
+    printf 'Wrote Digitalis overlay: %s\n' "$target"
+}
+
+# Remove a previously written overlay so a tree can return to stock Berberis.
+clear_digitalis_overlay() {
+    local target=$1/$digitalis_overlay_name
+    [[ -e $target ]] || return 0
+    rm -f -- "$target"
+    printf 'Removed Digitalis overlay: %s\n' "$target"
 }
 
 # Compare the installed kernel and kernel modules with the staged kernel. The
@@ -171,18 +255,67 @@ PY
 }
 
 stage_tmp_dir=
+prebuilt_tmp_dirs=()
 
 cleanup_stage_tmp() {
+    local dir
     if [[ -n ${stage_tmp_dir:-} ]]; then
         rm -rf -- "$stage_tmp_dir"
         stage_tmp_dir=
     fi
+    for dir in "${prebuilt_tmp_dirs[@]}"; do
+        rm -rf -- "$dir"
+    done
+    prebuilt_tmp_dirs=()
+}
+
+# Accept a directory that already holds the prebuilt project, or the tarball
+# the upstream project publishes. The tarball unpacks to a single top-level
+# directory (digitalis-prebuilts/, ...), so the directory holding the marker
+# file is located rather than assumed. Extracted trees are registered for
+# removal by cleanup_stage_tmp.
+#
+# Sets $resolved_bundle rather than printing to stdout: the result has to
+# reach the caller's shell, and an extracted tree registered from inside a
+# command substitution would never be visible to cleanup_stage_tmp.
+resolved_bundle=
+resolve_prebuilt_bundle() {
+    local bundle=$1 marker=$2 extract_dir found
+    resolved_bundle=
+    if [[ -d $bundle ]]; then
+        resolved_bundle=$bundle
+        return 0
+    fi
+    [[ -f $bundle ]] || {
+        printf 'Prebuilt bundle not found: %s\n' "$bundle" >&2
+        return 1
+    }
+    case $bundle in
+    *.tar.gz | *.tgz) ;;
+    *)
+        printf 'Prebuilt bundle must be a directory or a .tar.gz: %s\n' "$bundle" >&2
+        return 1
+        ;;
+    esac
+    extract_dir=$(mktemp -d "${TMPDIR:-/tmp}/openwsa-prebuilt.XXXXXX")
+    prebuilt_tmp_dirs+=("$extract_dir")
+    if ! tar -xzf "$bundle" -C "$extract_dir"; then
+        printf 'Could not extract prebuilt bundle: %s\n' "$bundle" >&2
+        return 1
+    fi
+    found=$(find "$extract_dir" -name "$marker" -print -quit)
+    if [[ -z $found ]]; then
+        printf '%s not found inside %s\n' "$marker" "$bundle" >&2
+        return 1
+    fi
+    resolved_bundle=$(dirname -- "$found")
+    return 0
 }
 
 # Copy the OpenWSA device tree, a kernel.sh dist directory, and optional
 # Digitalis / decoupled guest agent prebuilts into the AOSP tree.
 stage_kernel() {
-    local source_dir=$1 kernel_dist=$2 digitalis_dir=${3:-} agent_dir=${4:-}
+    local source_dir=$1 kernel_dist=$2 digitalis_dir=${3:-} agent_dir=${4:-} microg_dir=${5:-}
     local stage_root=$source_dir/$openwsa_device_dir
     local tmp_stage release kernel_sha256 gki_count vendor_count expected_count staged_count
 
@@ -198,10 +331,14 @@ stage_kernel() {
     [[ -f $kernel_dist/kernel-release.txt && -f $kernel_dist/kernel.config ]] ||
         die "Kernel dist is missing kernel-release.txt or kernel.config: $kernel_dist"
     if [[ -n $digitalis_dir ]]; then
+        resolve_prebuilt_bundle "$digitalis_dir" digitalis-prebuilts.mk || exit 1
+        digitalis_dir=$resolved_bundle
         [[ -f $digitalis_dir/digitalis-prebuilts.mk ]] ||
             die "Digitalis prebuilt directory is missing digitalis-prebuilts.mk: $digitalis_dir"
     fi
     if [[ -n $agent_dir ]]; then
+        resolve_prebuilt_bundle "$agent_dir" openwsa-agent-prebuilts.mk || exit 1
+        agent_dir=$resolved_bundle
         [[ -f $agent_dir/openwsa-agent-prebuilts.mk ]] ||
             die "Agent prebuilt directory is missing openwsa-agent-prebuilts.mk: $agent_dir"
     fi
@@ -264,6 +401,17 @@ stage_kernel() {
         mkdir -p -- "$tmp_stage/agent"
         cp -a -- "$agent_dir/." "$tmp_stage/agent/"
     fi
+    # microG (ADR-0016). A tree staged without it loses the microg/ directory, because the
+    # sync below removes everything the new stage does not contain.
+    if [[ -n $microg_dir ]]; then
+        require_tools python3
+        python3 -I "$script_dir/microg/fetch.py" "$microg_dir" ||
+            die "Could not fetch and verify the pinned microG release into $microg_dir"
+        mkdir -p -- "$tmp_stage/microg"
+        cp -a -- "$script_dir/microg/integration/." "$tmp_stage/microg/"
+        cp -a -- "$script_dir/microg/patches" "$tmp_stage/microg/patches"
+        cp -- "$microg_dir/GmsCore.apk" "$microg_dir/FakeStore.apk" "$tmp_stage/microg/"
+    fi
 
     sync_tree_preserving_unchanged "$tmp_stage" "$stage_root"
     trap - EXIT INT TERM
@@ -278,6 +426,11 @@ stage_kernel() {
     fi
     if [[ -n $agent_dir ]]; then
         printf '  agent        %s\n' "$agent_dir"
+    fi
+    if [[ -n $microg_dir ]]; then
+        printf '  microg       %s\n' "$microg_dir"
+    else
+        printf '  microg       not staged\n'
     fi
 }
 
@@ -322,7 +475,9 @@ apply_project_patches() {
     printf 'Applied %s patch(es) to %s\n' "${#patches[@]}" "$rel_proj"
 }
 
-apply_aosp_patches() {
+# Apply every *.patch under one directory; the first path component(s) name the AOSP project.
+# Called by apply_aosp_patches, which owns the traps and the record file.
+apply_patch_dir() {
     local patch_dir=$1 record_file=${2:-}
     local patch_files=() proj_patches=()
     local patch_file rel_path rel_project current_project=
@@ -339,14 +494,6 @@ apply_aosp_patches() {
             die "Patch target is not a Git repository: $rel_project"
     done
 
-    trap restore_aosp_patches EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-
-    if [[ -n $record_file ]]; then
-        : > "$record_file"
-    fi
-
     for patch_file in "${patch_files[@]}"; do
         rel_path=${patch_file#"$patch_dir"/}
         rel_project=$(dirname -- "$rel_path")
@@ -362,6 +509,25 @@ apply_aosp_patches() {
     fi
 }
 
+# apply_aosp_patches RECORD_FILE DIR...
+# A failed `git apply --check` stops here, in preflight, before any compile starts: the
+# error names the patch and the hunk that no longer matches the source tree.
+apply_aosp_patches() {
+    local record_file=$1 dir
+    shift
+
+    trap restore_aosp_patches EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    if [[ -n $record_file ]]; then
+        : > "$record_file"
+    fi
+    for dir in "$@"; do
+        apply_patch_dir "$dir" "$record_file"
+    done
+}
+
 if [[ $# == 1 && $1 == --help ]]; then
     usage
     exit 0
@@ -373,15 +539,31 @@ if [[ ($# == 2 || $# == 3) && $1 == verify ]]; then
 fi
 digitalis_dir=
 agent_dir=
+microg_dir=
 patch_dir=${OPENWSA_AOSP_PATCH_DIR:-}
 preflight_soong=${OPENWSA_PREFLIGHT_SOONG:-0}
+preflight_failfast=${OPENWSA_PREFLIGHT_FAILFAST:-0}
+microg_enabled=${OPENWSA_MICROG:-1}
+[[ $microg_enabled == 0 || $microg_enabled == 1 ]] || die "OPENWSA_MICROG must be 0 or 1, got: $microg_enabled"
 if [[ $# -ge 3 && $1 == stage ]]; then
     action=stage
     source_dir=$(realpath -m -- "$2")
     kernel_dist=$(realpath -m -- "$3")
     shift 3
+    if [[ $microg_enabled == 1 ]]; then
+        microg_dir=${OPENWSA_MICROG_CACHE:-${HOME:?HOME is not set}/.cache/openwsa/microg}
+    fi
     while [[ $# -gt 0 ]]; do
         case $1 in
+            --microg)
+                [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+                microg_dir=$(realpath -m -- "$2")
+                shift 2
+                ;;
+            --no-microg)
+                microg_dir=
+                shift
+                ;;
             --digitalis)
                 [[ $# -ge 2 ]] || { usage >&2; exit 2; }
                 digitalis_dir=$(realpath -m -- "$2")
@@ -413,6 +595,11 @@ elif [[ $# -ge 2 && ($1 == build || $1 == preflight) ]]; then
             --soong)
                 [[ $action == preflight ]] || { usage >&2; exit 2; }
                 preflight_soong=1
+                shift
+                ;;
+            --failfast)
+                [[ $action == preflight ]] || { usage >&2; exit 2; }
+                preflight_failfast=1
                 shift
                 ;;
             --patches)
@@ -481,8 +668,25 @@ fi
 [[ -e .repo/manifest.xml ]] || die 'Run the sync command first.'
 actual_commit=$(git -C .repo/manifests rev-parse HEAD)
 [[ $actual_commit == "$manifest_commit" ]] || die "Manifest is $actual_commit. Expected $manifest_commit ($manifest_ref). Use a dedicated checkout."
-local_manifests=(.repo/local_manifests/*.xml)
-[[ ! -e ${local_manifests[0]} && ! -e .repo/local_manifest.xml ]] || die 'Use a checkout without local manifests for the Cuttlefish baseline.'
+
+# The Cuttlefish baseline requires a stock checkout, so a local manifest is
+# refused unless it is the one this script wrote for Digitalis (ADR-0004).
+# The overlay file is itself the record of the choice, so later stage/preflight/
+# build runs pick it up without repeating the environment variable.
+digitalis_source=${OPENWSA_DIGITALIS_SOURCE:-0}
+if [[ $digitalis_source == 1 ]]; then
+    write_digitalis_overlay .repo/local_manifests
+elif [[ $digitalis_source != 0 ]]; then
+    die "OPENWSA_DIGITALIS_SOURCE must be 0 or 1, got: $digitalis_source"
+elif [[ $action != sync && -f .repo/local_manifests/$digitalis_overlay_name ]]; then
+    digitalis_source=1
+fi
+for local_manifest in .repo/local_manifests/*.xml .repo/local_manifest.xml; do
+    [[ -e $local_manifest ]] || continue
+    [[ $digitalis_source == 1 && $local_manifest == .repo/local_manifests/$digitalis_overlay_name ]] && continue
+    die "Use a checkout without local manifests for the Cuttlefish baseline (found $local_manifest)."
+done
+DIGITALIS_SOURCE=$digitalis_source
 
 if [[ $action == init ]]; then
     printf 'Verified AOSP manifest %s (%s) in %s\n' "$manifest_ref" "$manifest_commit" "$source_dir"
@@ -493,14 +697,38 @@ if [[ $action == sync ]]; then
         die 'This checkout was initialized as a partial clone. Use a new directory.'
     fi
     require_min_free_gib "$source_dir" 250
-    repo sync -c --no-tags -j"$(getconf _NPROCESSORS_ONLN)"
+    # android.googlesource.com answers many concurrent fetches with HTTP 429 /
+    # RESOURCE_EXHAUSTED. That fails a sync only after most of the tree is already
+    # on disk, so keep the default modest; per-project fetching means a low job
+    # count mostly affects how long a sync takes, not how much it downloads.
+    sync_jobs=${OPENWSA_REPO_JOBS:-4}
+    [[ $sync_jobs =~ ^[0-9]+$ ]] || die "OPENWSA_REPO_JOBS must be a number, got: $sync_jobs"
+    if [[ $digitalis_source == 1 ]]; then
+        printf 'Syncing with the Digitalis ARM64 binary_translation fork (ADR-0004).\n'
+        # The project changes remotes (android.googlesource.com -> the Digitalis
+        # fork), and Repo refuses to rewrite an existing work tree without
+        # --force-sync. It carries no local work: build/preflight require a clean
+        # checkout and any patch stack is applied on top, not committed.
+        repo sync -c --no-tags -j"$sync_jobs" --force-sync frameworks/libs/binary_translation
+        repo sync -c --no-tags -j"$sync_jobs"
+    else
+        repo sync -c --no-tags -j"$sync_jobs"
+    fi
+    if [[ $digitalis_source == 1 ]]; then
+        # A sync that silently kept stock Berberis would produce an image with no
+        # ARM64 backend at all, so verify the swap landed.
+        bt_commit=$(git -C frameworks/libs/binary_translation rev-parse HEAD 2>/dev/null || true)
+        [[ $bt_commit == "$digitalis_bt_commit" ]] ||
+            die "frameworks/libs/binary_translation is at '${bt_commit}', expected Digitalis $digitalis_bt_commit (ADR-0004)."
+        printf 'Digitalis binary_translation verified at %s\n' "$bt_commit"
+    fi
     exit 0
 fi
 
 [[ -f build/envsetup.sh ]] || die 'AOSP sources are missing. Run the sync command first.'
 
 if [[ $action == stage ]]; then
-    stage_kernel "$source_dir" "$kernel_dist" "$digitalis_dir" "$agent_dir"
+    stage_kernel "$source_dir" "$kernel_dist" "$digitalis_dir" "$agent_dir" "$microg_dir"
     exit 0
 fi
 
@@ -510,19 +738,35 @@ if [[ $product == "$openwsa_product" ]]; then
         die "The OpenWSA kernel is not staged. Run 'bash image/aosp17.sh stage' first."
 fi
 
+# Patch directories: the one the caller named (or image/patches), plus the microG
+# signature-spoofing patch that `stage` copied into the device tree. The baseline product has no
+# device tree, so it never gets microG.
+patch_dirs=()
+[[ -z $patch_dir ]] || patch_dirs+=("$patch_dir")
+microg_staged=0
+if [[ $product == "$openwsa_product" && -f $source_dir/$openwsa_device_dir/microg/microg-prebuilts.mk ]]; then
+    microg_staged=1
+    [[ -d $source_dir/$openwsa_device_dir/microg/patches ]] ||
+        die "microG is staged but $openwsa_device_dir/microg/patches is missing; run 'bash image/aosp17.sh stage' again."
+    patch_dirs+=("$source_dir/$openwsa_device_dir/microg/patches")
+fi
+if [[ $microg_staged == 0 && ${OPENWSA_REQUIRE_MICROG:-0} == 1 && $product == "$openwsa_product" ]]; then
+    die 'microG is required but not staged (run stage without --no-microg; ADR-0016).'
+fi
+
 if [[ $action == build ]]; then
     manifest_snapshot=$(mktemp "${TMPDIR:-/tmp}/openwsa-manifest.XXXXXX")
     trap restore_aosp_patches EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
     repo manifest -r -o "$manifest_snapshot"
-    if [[ -n $patch_dir ]]; then
+    if [[ ${#patch_dirs[@]} -gt 0 ]]; then
         patches_record=$(mktemp "${TMPDIR:-/tmp}/openwsa-patches.XXXXXX")
     fi
 fi
 
-if [[ -n $patch_dir ]]; then
-    apply_aosp_patches "$patch_dir" "$patches_record"
+if [[ ${#patch_dirs[@]} -gt 0 ]]; then
+    apply_aosp_patches "$patches_record" "${patch_dirs[@]}"
 fi
 
 export OUT_DIR=out
@@ -547,6 +791,10 @@ if [[ $product == "$openwsa_product" ]]; then
         grep -Fq -- "$arg" <<< "$board_cmdline" ||
             die "BOARD_KERNEL_CMDLINE is missing $arg (ADR-0011)"
     done
+    for arg in v4l2loopback.exclusive_caps=1 v4l2loopback.video_nr=10 v4l2loopback.card_label=OpenWSA_Camera; do
+        grep -Fq -- "$arg" <<< "$board_cmdline" ||
+            die "BOARD_KERNEL_CMDLINE is missing $arg (camera bridge)"
+    done
     ramdisk_modules=$(get_build_var BOARD_VENDOR_RAMDISK_KERNEL_MODULES)
     if grep -Eq '(^|[[:space:]])[^[:space:]]*/dummy-cpufreq\.ko($|[[:space:]])' <<< "$ramdisk_modules"; then
         die 'BOARD_VENDOR_RAMDISK_KERNEL_MODULES must not include dummy-cpufreq.ko (ADR-0011).'
@@ -567,27 +815,62 @@ if [[ $product == "$openwsa_product" ]]; then
     product_packages=$(get_build_var PRODUCT_PACKAGES)
     grep -Eq '(^|[[:space:]])com\.android\.hardware\.sensors($|[[:space:]])' <<< "$product_packages" ||
         die 'PRODUCT_PACKAGES is missing com.android.hardware.sensors (ADR-0018).'
-    for forbidden_pkg in android.hardware.sensors@2.1-impl.cuttlefish com.google.cf.rild com.google.cf.nfc Dialer CarrierConfig EmergencyInfo com.android.hardware.uwb com.android.hardware.threadnetwork; do
+    for forbidden_pkg in android.hardware.sensors@2.1-impl.cuttlefish com.google.cf.rild com.google.cf.nfc NfcNci Dialer CarrierConfig EmergencyInfo com.android.hardware.uwb com.android.hardware.threadnetwork; do
         if grep -Eq "(^|[[:space:]])${forbidden_pkg//./\\.}(\$|[[:space:]])" <<< "$product_packages"; then
             die "PRODUCT_PACKAGES must not include $forbidden_pkg (ADR-0018)."
         fi
+    done
+    # Language packs for the first-boot host language (LOCALE_INFO). The default stays en_US.
+    product_locales=$(get_build_var PRODUCT_LOCALES)
+    [[ ${product_locales%% *} == en_US ]] ||
+        die "PRODUCT_LOCALES must start with en_US, got: $product_locales"
+    for locale in zh_CN zh_TW zh_HK; do
+        grep -Eq "(^|[[:space:]])$locale($|[[:space:]])" <<< "$product_locales" ||
+            die "PRODUCT_LOCALES is missing $locale."
     done
     vendor_props=$(get_build_var PRODUCT_VENDOR_PROPERTIES)
     for prop in ro.vendor.disable_rename_eth0=true ro.vendor.virtwifi.port=eth0; do
         grep -Fq -- "$prop" <<< "$vendor_props" ||
             die "PRODUCT_VENDOR_PROPERTIES is missing $prop (ADR-0018)."
     done
+    # Digitalis can arrive two ways: built from source after the sync overlay
+    # swapped in the fork, or as the upstream prebuilt bundle staged from the
+    # device tree. Both must end with the translator property set and the
+    # ARM64 guest ABI advertised.
+    digitalis_prebuilt=
     if [[ -f $source_dir/$openwsa_device_dir/digitalis/digitalis-prebuilts.mk || -f $source_dir/vendor/digitalis/prebuilts/digitalis-prebuilts.mk ]]; then
+        digitalis_prebuilt=1
+    fi
+    digitalis_in_tree=$([[ -f $source_dir/frameworks/libs/binary_translation/enable_arm64_to_x86_64.mk ]] && echo 1 || true)
+    if [[ -n $digitalis_prebuilt || -n $digitalis_in_tree ]]; then
+        if [[ -n $digitalis_in_tree ]]; then
+            printf 'Digitalis: building from source (frameworks/libs/binary_translation fork)\n'
+        else
+            printf 'Digitalis: using the prebuilt bundle\n'
+        fi
         all_props=$(printf '%s %s %s' \
             "$(get_build_var PRODUCT_SYSTEM_PROPERTIES)" \
             "$(get_build_var PRODUCT_PROPERTY_OVERRIDES)" \
             "$(get_build_var PRODUCT_PRODUCT_PROPERTIES)")
         grep -Fq -- 'ro.dalvik.vm.native.bridge=libberberis_arm64.so' <<< "$all_props" ||
-            die 'Digitalis prebuilts are present but ro.dalvik.vm.native.bridge=libberberis_arm64.so is not set (ADR-0004).'
+            die 'Digitalis is enabled but ro.dalvik.vm.native.bridge=libberberis_arm64.so is not set (ADR-0004).'
+        # The guest world and the arm64-v8a ABI list are created at image build
+        # time from the board config. Without it ARM64-only APKs fail with
+        # INSTALL_FAILED_NO_MATCHING_ABIS.
+        native_bridge_arch=$(get_build_var TARGET_NATIVE_BRIDGE_ARCH)
+        [[ $native_bridge_arch == arm64 ]] ||
+            die "Digitalis is enabled but TARGET_NATIVE_BRIDGE_ARCH is '${native_bridge_arch}', expected arm64 (ADR-0004)."
+        native_bridge_abi=$(get_build_var TARGET_NATIVE_BRIDGE_ABI)
+        [[ $native_bridge_abi == arm64-v8a ]] ||
+            die "Digitalis is enabled but TARGET_NATIVE_BRIDGE_ABI is '${native_bridge_abi}', expected arm64-v8a (ADR-0004)."
+        target_abilist=$(get_build_var TARGET_CPU_ABI_LIST 2>/dev/null || true)
+        if [[ -n $target_abilist ]] && ! grep -Fq -- 'arm64-v8a' <<< "$target_abilist"; then
+            die "TARGET_CPU_ABI_LIST does not include arm64-v8a (got: $target_abilist); ARM64-only APKs cannot install (ADR-0004)."
+        fi
     elif [[ ${OPENWSA_REQUIRE_DIGITALIS:-0} == 1 ]]; then
-        die 'Digitalis prebuilts are not staged or present under vendor/digitalis/prebuilts (ADR-0004).'
+        die 'Digitalis is required but neither the source fork nor the prebuilt bundle is present (ADR-0004).'
     else
-        printf 'Warning: Digitalis prebuilts not staged yet; continuing without NativeBridge binary bundle (set OPENWSA_REQUIRE_DIGITALIS=1 to require).\n' >&2
+        printf 'Warning: Digitalis not enabled; continuing without NativeBridge (set OPENWSA_REQUIRE_DIGITALIS=1 to require).\n' >&2
     fi
     if [[ -f $source_dir/$openwsa_device_dir/agent/openwsa-agent-prebuilts.mk || -f $source_dir/vendor/openwsa/agent/openwsa-agent-prebuilts.mk ]]; then
         printf 'Guest desktop agent prebuilts: present\n'
@@ -596,12 +879,43 @@ if [[ $product == "$openwsa_product" ]]; then
     else
         printf 'Note: Guest desktop agent prebuilts not staged yet (pass --agent to stage or set OPENWSA_REQUIRE_AGENT=1 to require).\n' >&2
     fi
+    if [[ $microg_staged == 1 ]]; then
+        # microG (ADR-0016). The patch has been applied by now, so its new class must exist.
+        for microg_apk in GmsCore.apk FakeStore.apk; do
+            [[ -s $source_dir/$openwsa_device_dir/microg/$microg_apk ]] ||
+                die "microG is staged without $microg_apk; run 'bash image/aosp17.sh stage' again."
+        done
+        for microg_pkg in GmsCore FakeStore privapp_permissions_org.microg default_permissions_org.microg sysconfig_org.microg; do
+            grep -Eq "(^|[[:space:]])${microg_pkg//./\\.}(\$|[[:space:]])" <<< "$product_packages" ||
+                die "PRODUCT_PACKAGES is missing $microg_pkg although microG is staged (ADR-0016)."
+        done
+        # GmsCore declares <uses-library com.android.location.provider> as required; without the
+        # library the package fails to install and microG silently disappears.
+        grep -Eq '(^|[[:space:]])com\.android\.location\.provider($|[[:space:]])' <<< "$product_packages" ||
+            die 'PRODUCT_PACKAGES is missing com.android.location.provider, which GmsCore requires (ADR-0016).'
+        [[ -f frameworks/base/services/core/java/com/android/server/pm/OpenWsaSignatureSpoof.java ]] ||
+            die 'The microG signature-spoofing patch is not applied to frameworks/base (ADR-0016).'
+        grep -Fq 'android.permission.FAKE_PACKAGE_SIGNATURE' frameworks/base/core/res/AndroidManifest.xml ||
+            die 'frameworks/base/core/res/AndroidManifest.xml does not declare FAKE_PACKAGE_SIGNATURE (ADR-0016).'
+        printf 'microG: staged and the signature-spoofing patch applies to frameworks/base\n'
+    else
+        printf 'Note: microG not staged (stage without --no-microg to include it, ADR-0016).\n' >&2
+    fi
 fi
 
 if [[ $action == preflight ]]; then
     if [[ $preflight_soong == 1 ]]; then
         printf 'Running zero-compile Soong/Kati graph verification (m nothing)...\n'
         m nothing
+    fi
+    if [[ $preflight_failfast == 1 ]]; then
+        # A framework- or product-level mistake re-plans ~100k ninja steps and only
+        # shows up at the end of a multi-hour build. These two targets are the ones
+        # that did: a SELinux neverallow (2026-12-03, stopped at 99%) and microG's
+        # presigned APK checks. Both run in minutes on a warm out/.
+        printf 'Compiling fail-fast targets: SELinux policy and services...\n'
+        m system_ext_sepolicy.cil
+        m services
     fi
     if [[ ${#patched_projects[@]} -gt 0 ]]; then
         trap - EXIT INT TERM
@@ -634,12 +948,30 @@ if [[ ${OPENWSA_CCACHE:-0} == 1 ]]; then
     printf 'Enabled ccache (%s) for incremental AOSP build.\n' "$CCACHE_EXEC"
 fi
 
+# A build that was killed mid-write (instance stop, power loss) can leave empty
+# .o/.a/.so/.rsp files behind. ninja treats them as up to date, so the next run
+# fails later on unrelated modules with undefined symbols. Deleting them makes
+# ninja rebuild the missing outputs.
+if [[ -d $OUT_DIR ]]; then
+    repaired=$(find "$OUT_DIR" -type f \( -name '*.o' -o -name '*.a' -o -name '*.so' \
+        -o -name '*.bc' -o -name '*.rsp' \) -size 0 -print -delete 2>/dev/null | wc -l)
+    [[ $repaired == 0 ]] || printf 'Removed %s empty build artifacts left by an interrupted run.\n' "$repaired"
+fi
+
 if [[ ${OPENWSA_SKIP_HOST_PACKAGE:-0} == 1 ]]; then
     # Incremental image rebuild: reuse cvd-host_package.tar.gz from a previous build.
-    m dist updatepackage
+    if [[ -n ${OPENWSA_BUILD_JOBS:-} ]]; then
+        m -j"$OPENWSA_BUILD_JOBS" dist updatepackage
+    else
+        m dist updatepackage
+    fi
 else
     # droid includes dist_files, which exports the Cuttlefish host package.
-    m droid dist updatepackage
+    if [[ -n ${OPENWSA_BUILD_JOBS:-} ]]; then
+        m -j"$OPENWSA_BUILD_JOBS" droid dist updatepackage
+    else
+        m droid dist updatepackage
+    fi
 fi
 
 trap - EXIT INT TERM

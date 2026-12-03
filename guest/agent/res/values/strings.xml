@@ -1,0 +1,5 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="a11y_description">Reports system dialogs shown on the primary display to the OpenWSA host.</string>
+    <string name="docs_root_title">OpenWSA Shared</string>
+</resources>

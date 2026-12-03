@@ -1,25 +1,24 @@
 //! Windows 环境探测，只使用 Win32 文档化接口。
 //!
-//! 不引入第三方依赖，离线构建机也能编译。所有探测只读取状态，不创建虚拟机、不修改系统配置。
+//! 注册表读写用 `windows-sys` 的绑定，其余调用仍是这里手写的少量 FFI：需要的函数
+//! 只有十来个，手写可以让构建不依赖外部 crate 的大部分，同时用 `cargo vendor`
+//! 保留离线构建能力。所有探测只读取状态，不创建虚拟机、不修改系统配置。
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey,
+    RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+};
+
 type Handle = *mut c_void;
-type Hkey = isize;
-type Lstatus = i32;
 
-/// HKEY_LOCAL_MACHINE。按 32 位有符号值扩展到指针宽度。
-const HKLM: Hkey = 0x8000_0002u32 as i32 as isize;
-const KEY_READ: u32 = 0x0002_0019;
-
-const ERROR_SUCCESS: Lstatus = 0;
-const ERROR_MORE_DATA: Lstatus = 234;
-const ERROR_NO_MORE_ITEMS: Lstatus = 259;
-
-const RRF_RT_REG_SZ: u32 = 0x0000_0002;
-const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+/// `Windows` 错误码是 `WIN32_ERROR`（u32），这里只用到三个取值。
+const ERROR_SUCCESS: u32 = 0;
+const ERROR_MORE_DATA: u32 = 234;
+const ERROR_NO_MORE_ITEMS: u32 = 259;
 
 const TOKEN_QUERY: u32 = 0x0008;
 const TOKEN_ELEVATION: u32 = 20;
@@ -30,7 +29,9 @@ const PF_VIRT_FIRMWARE_ENABLED: u32 = 21;
 /// WHP 要求的最低 Windows 版本（Windows 11 首个正式版）。
 pub const MIN_WINDOWS_BUILD: u32 = 22_000;
 
-const HYPERV_SIGNATURE: [u32; 3] = [0x7263_694D, 0x666F_736F, 0x7648_2074];
+/// Hyper-V 的厂商标识字符串。CPUID 0x40000000 按 EBX、ECX、EDX 的小端 32 位字
+/// 返回同一段字节（`0x7263_694D`、`0x666F_736F`、`0x7648_2074`）。
+pub const HYPERV_VENDOR: &str = "Microsoft Hv";
 
 #[repr(C)]
 #[derive(Default)]
@@ -52,6 +53,16 @@ unsafe extern "system" {
     fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
     fn IsProcessorFeaturePresent(feature: u32) -> i32;
     fn GetCurrentProcess() -> Handle;
+    fn CloseHandle(handle: Handle) -> i32;
+    fn LoadLibraryW(name: *const u16) -> Handle;
+    fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
+    fn FreeLibrary(module: Handle) -> i32;
+}
+
+// 令牌相关调用来自 advapi32，之前误放在 kernel32 块里，靠注册表那块的 #[link] 顺带
+// 链入；注册表改用 windows-sys 后必须显式声明，否则链接时找不到符号。
+#[link(name = "advapi32")]
+unsafe extern "system" {
     fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
     fn GetTokenInformation(
         token: Handle,
@@ -60,41 +71,6 @@ unsafe extern "system" {
         length: u32,
         returned: *mut u32,
     ) -> i32;
-    fn CloseHandle(handle: Handle) -> i32;
-    fn LoadLibraryW(name: *const u16) -> Handle;
-    fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
-    fn FreeLibrary(module: Handle) -> i32;
-}
-
-#[link(name = "advapi32")]
-unsafe extern "system" {
-    fn RegGetValueW(
-        key: Hkey,
-        subkey: *const u16,
-        value: *const u16,
-        flags: u32,
-        kind: *mut u32,
-        data: *mut c_void,
-        data_length: *mut u32,
-    ) -> Lstatus;
-    fn RegOpenKeyExW(
-        key: Hkey,
-        subkey: *const u16,
-        options: u32,
-        access: u32,
-        result: *mut Hkey,
-    ) -> Lstatus;
-    fn RegEnumKeyExW(
-        key: Hkey,
-        index: u32,
-        name: *mut u16,
-        name_length: *mut u32,
-        reserved: *mut u32,
-        class: *mut u16,
-        class_length: *mut u32,
-        last_write: *mut c_void,
-    ) -> Lstatus;
-    fn RegCloseKey(key: Hkey) -> Lstatus;
 }
 
 pub struct OsInfo {
@@ -114,6 +90,9 @@ pub struct CpuInfo {
 pub struct MemoryInfo {
     pub total_bytes: u64,
     pub available_bytes: u64,
+    /// 可用提交内存（`MEMORYSTATUSEX::ullAvailPageFile`）。启动客机要在提交额度里
+    /// 预留等同内存大小的空间，额度不足时 crosvm 会拿到 Win32 1455。
+    pub commit_available_bytes: u64,
 }
 
 pub struct HypervisorInfo {
@@ -143,8 +122,22 @@ pub enum VulkanStatus {
     /// 加载器存在，但缺少必要的导出函数。
     Incomplete,
     NoDevices,
-    Devices(u32),
+    Devices(VulkanDeviceCounts),
     Error(i32),
+}
+
+/// 枚举到的物理设备按类型分开计数。软件 ICD（SwiftShader、lavapipe 之类）的
+/// `deviceType` 是 `VK_PHYSICAL_DEVICE_TYPE_CPU`，不能当成显卡来渲染。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VulkanDeviceCounts {
+    pub total: u32,
+    pub software: u32,
+}
+
+impl VulkanDeviceCounts {
+    pub fn hardware(self) -> u32 {
+        self.total.saturating_sub(self.software)
+    }
 }
 
 pub struct EnvInfo {
@@ -183,7 +176,7 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn reg_bytes(root: Hkey, subkey: &str, value_name: &str, flags: u32) -> Option<Vec<u8>> {
+fn reg_bytes(root: HKEY, subkey: &str, value_name: &str, flags: u32) -> Option<Vec<u8>> {
     let subkey = wide(subkey);
     let value_name = wide(value_name);
 
@@ -227,7 +220,7 @@ fn reg_bytes(root: Hkey, subkey: &str, value_name: &str, flags: u32) -> Option<V
     Some(buffer)
 }
 
-fn reg_string(root: Hkey, subkey: &str, value_name: &str) -> Option<String> {
+fn reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
     let bytes = reg_bytes(root, subkey, value_name, RRF_RT_REG_SZ)?;
     let units: Vec<u16> = bytes
         .as_chunks::<2>()
@@ -242,7 +235,7 @@ fn reg_string(root: Hkey, subkey: &str, value_name: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&units[..end]))
 }
 
-fn reg_u32(root: Hkey, subkey: &str, value_name: &str) -> Option<u32> {
+fn reg_u32(root: HKEY, subkey: &str, value_name: &str) -> Option<u32> {
     let subkey = wide(subkey);
     let value_name = wide(value_name);
     let mut data = 0u32;
@@ -262,14 +255,15 @@ fn reg_u32(root: Hkey, subkey: &str, value_name: &str) -> Option<u32> {
     (status == ERROR_SUCCESS && size == 4).then_some(data)
 }
 
-struct RegKey(Hkey);
+struct RegKey(HKEY);
 
 impl RegKey {
     fn open(subkey: &str) -> Option<Self> {
         let path = wide(subkey);
-        let mut key: Hkey = 0;
+        let mut key: HKEY = std::ptr::null_mut();
         // SAFETY: path 以 NUL 结尾，key 在成功后由 Drop 关闭。
-        let status = unsafe { RegOpenKeyExW(HKLM, path.as_ptr(), 0, KEY_READ, &mut key) };
+        let status =
+            unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_READ, &mut key) };
         (status == ERROR_SUCCESS).then_some(Self(key))
     }
 
@@ -333,12 +327,13 @@ fn system32_dir() -> PathBuf {
 fn os() -> OsInfo {
     const KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
 
-    let product = reg_string(HKLM, KEY, "ProductName").unwrap_or_else(|| "Windows".to_string());
-    let display_version = reg_string(HKLM, KEY, "DisplayVersion");
-    let build = reg_string(HKLM, KEY, "CurrentBuildNumber")
+    let product =
+        reg_string(HKEY_LOCAL_MACHINE, KEY, "ProductName").unwrap_or_else(|| "Windows".to_string());
+    let display_version = reg_string(HKEY_LOCAL_MACHINE, KEY, "DisplayVersion");
+    let build = reg_string(HKEY_LOCAL_MACHINE, KEY, "CurrentBuildNumber")
         .and_then(|text| text.trim().parse::<u32>().ok())
         .unwrap_or(0);
-    let ubr = reg_u32(HKLM, KEY, "UBR").unwrap_or(0);
+    let ubr = reg_u32(HKEY_LOCAL_MACHINE, KEY, "UBR").unwrap_or(0);
 
     OsInfo {
         name: os_display_name(&product, build),
@@ -369,11 +364,13 @@ fn memory() -> MemoryInfo {
         return MemoryInfo {
             total_bytes: 0,
             available_bytes: 0,
+            commit_available_bytes: 0,
         };
     }
     MemoryInfo {
         total_bytes: status.total_physical,
         available_bytes: status.available_physical,
+        commit_available_bytes: status.available_page_file,
     }
 }
 
@@ -501,9 +498,10 @@ fn cpu_brand() -> String {
 fn hypervisor_vendor() -> Option<String> {
     use std::arch::x86_64::__cpuid;
 
-    // CPUID 在 x86_64 上始终可用。
+    // CPUID 0x40000000 的 EBX/ECX/EDX 是 12 字节监控程序厂商标识。没有监控程序时
+    // 这三者通常返回全零，此时与真正的空厂商串无法区分，一并按“未检测到”处理。
     let leaf = __cpuid(0x4000_0000);
-    if [leaf.ebx, leaf.ecx, leaf.edx] != HYPERV_SIGNATURE {
+    if [leaf.ebx, leaf.ecx, leaf.edx] == [0, 0, 0] {
         return None;
     }
 
@@ -511,7 +509,17 @@ fn hypervisor_vendor() -> Option<String> {
     for word in [leaf.ebx, leaf.ecx, leaf.edx] {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
-    Some(String::from_utf8_lossy(&bytes).trim().to_string())
+    let vendor = String::from_utf8_lossy(&bytes)
+        .trim_matches(char::from(0))
+        .trim()
+        .to_string();
+    (!vendor.is_empty()).then_some(vendor)
+}
+
+/// 是否由 Hyper-V 式监控程序接管。WHP 依赖它；VMware、VirtualBox、KVM 这些
+/// 厂商标识不同，WHP 一般不可用。
+pub fn is_hyperv(vendor: &str) -> bool {
+    vendor == HYPERV_VENDOR
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -521,7 +529,7 @@ fn hypervisor_vendor() -> Option<String> {
 
 fn vbs_enabled() -> Option<u32> {
     reg_u32(
-        HKLM,
+        HKEY_LOCAL_MACHINE,
         r"SYSTEM\CurrentControlSet\Control\DeviceGuard",
         "EnableVirtualizationBasedSecurity",
     )
@@ -538,7 +546,7 @@ fn gpus() -> Vec<GpuInfo> {
     let mut gpus = Vec::new();
     for subkey in key.subkeys() {
         let path = format!("{BASE}\\{subkey}");
-        let Some(name) = reg_string(HKLM, &path, "DriverDesc") else {
+        let Some(name) = reg_string(HKEY_LOCAL_MACHINE, &path, "DriverDesc") else {
             continue;
         };
         if name.trim().is_empty() {
@@ -546,13 +554,35 @@ fn gpus() -> Vec<GpuInfo> {
         }
         gpus.push(GpuInfo {
             name,
-            driver_version: reg_string(HKLM, &path, "DriverVersion"),
+            driver_version: reg_string(HKEY_LOCAL_MACHINE, &path, "DriverVersion"),
         });
     }
     gpus
 }
 
 const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1;
+
+/// `VK_PHYSICAL_DEVICE_TYPE_CPU`：由宿主 CPU 实现的软件 Vulkan 设备。
+const VK_PHYSICAL_DEVICE_TYPE_CPU: u32 = 4;
+
+/// `VkPhysicalDeviceProperties` 在 1.0 之后只增不减，当前布局约 816 字节。
+/// 这里给足空间，只读前 20 字节里的 `deviceType`。
+const VK_DEVICE_PROPERTIES_BUFFER: usize = 1024;
+
+/// `VkPhysicalDeviceProperties::deviceType` 的字节偏移：
+/// apiVersion、driverVersion、vendorID、deviceID 各 4 字节。
+const VK_DEVICE_TYPE_OFFSET: usize = 16;
+
+fn classify_device_types(types: &[u32]) -> VulkanDeviceCounts {
+    let software = types
+        .iter()
+        .filter(|&&kind| kind == VK_PHYSICAL_DEVICE_TYPE_CPU)
+        .count();
+    VulkanDeviceCounts {
+        total: types.len() as u32,
+        software: software as u32,
+    }
+}
 
 #[repr(C)]
 struct VkInstanceCreateInfo {
@@ -601,6 +631,8 @@ fn vulkan_devices(library: Handle) -> VulkanStatus {
     let enumerate =
         unsafe { GetProcAddress(library, c"vkEnumeratePhysicalDevices".as_ptr().cast()) };
     let destroy = unsafe { GetProcAddress(library, c"vkDestroyInstance".as_ptr().cast()) };
+    let get_props =
+        unsafe { GetProcAddress(library, c"vkGetPhysicalDeviceProperties".as_ptr().cast()) };
     if create.is_null() || enumerate.is_null() || destroy.is_null() {
         return VulkanStatus::Incomplete;
     }
@@ -636,24 +668,87 @@ fn vulkan_devices(library: Handle) -> VulkanStatus {
     let mut count = 0u32;
     // SAFETY: instance 由 vkCreateInstance 返回；只查询设备数量。
     let result = unsafe { enumerate(instance, &mut count, std::ptr::null_mut()) };
-    // SAFETY: instance 有效，只销毁一次。
+    if result != 0 {
+        // SAFETY: instance 有效，只销毁一次。
+        unsafe {
+            destroy(instance, std::ptr::null());
+        }
+        return VulkanStatus::Error(result);
+    }
+    if count == 0 {
+        // SAFETY: instance 有效，只销毁一次。
+        unsafe {
+            destroy(instance, std::ptr::null());
+        }
+        return VulkanStatus::NoDevices;
+    }
+
+    let mut devices = vec![std::ptr::null_mut(); count as usize];
+    let mut written = count;
+    // SAFETY: devices 的长度等于 count，written 由驱动回填。
+    let result = unsafe { enumerate(instance, &mut written, devices.as_mut_ptr()) };
+    let counts = if result != 0 {
+        None
+    } else {
+        let devices = &devices[..written as usize];
+        // SAFETY: devices 来自加载器，句柄在 instance 销毁前有效。
+        Some(if get_props.is_null() {
+            VulkanDeviceCounts {
+                total: written,
+                software: 0,
+            }
+        } else {
+            classify_device_types(&unsafe { device_types(get_props, devices) })
+        })
+    };
+    // SAFETY: instance 有效，只销毁一次；设备句柄在销毁前已经用完。
     unsafe {
         destroy(instance, std::ptr::null());
     }
 
-    if result != 0 {
-        return VulkanStatus::Error(result);
+    match counts {
+        Some(counts) if counts.total > 0 => VulkanStatus::Devices(counts),
+        Some(_) => VulkanStatus::NoDevices,
+        None => VulkanStatus::Error(result),
     }
-    if count == 0 {
-        VulkanStatus::NoDevices
-    } else {
-        VulkanStatus::Devices(count)
-    }
+}
+
+/// 逐个读取物理设备的 `deviceType`。缺少 `vkGetPhysicalDeviceProperties` 时返回空表，
+/// 由调用方按“无法分类”处理。
+unsafe fn device_types(get_props: *mut c_void, devices: &[*mut c_void]) -> Vec<u32> {
+    // SAFETY: get_props 来自加载器导出，签名与 Vulkan 规范一致。
+    let get_props: unsafe extern "system" fn(*mut c_void, *mut c_void) =
+        unsafe { std::mem::transmute(get_props) };
+    devices
+        .iter()
+        .map(|&device| {
+            let mut buffer = [0u8; VK_DEVICE_PROPERTIES_BUFFER];
+            // SAFETY: 输出缓冲区远大于 VkPhysicalDeviceProperties 的当前布局。
+            unsafe {
+                get_props(device, buffer.as_mut_ptr().cast());
+            }
+            u32::from_ne_bytes(
+                buffer[VK_DEVICE_TYPE_OFFSET..VK_DEVICE_TYPE_OFFSET + 4]
+                    .try_into()
+                    .unwrap_or([0; 4]),
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hyperv_vendor_matches_cpuid_layout() {
+        // EBX="Micr"、ECX="osof"、EDX="t Hv"，即 CPUID 0x40000000 的返回顺序。
+        let mut bytes = Vec::new();
+        for word in [0x7263_694Du32, 0x666F_736F, 0x7648_2074] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(String::from_utf8_lossy(&bytes).trim(), HYPERV_VENDOR);
+    }
 
     #[test]
     fn windows_11_is_derived_from_build() {

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SettingsProvider 的出厂默认值。这些只在新建 userdata 时写入，不会改动已有数据。
+
+  客机是一台不接电池的“虚拟显示器主机”：Display 0 一旦熄屏，该显示上的应用会被暂停，
+  而宿主窗口还开着。Cuttlefish 的 health HAL 报告交流电在线，所以“插电时保持唤醒”
+  等于永不熄屏；同时把超时放宽到 30 分钟，避免有人关掉“保持唤醒”后几十秒就熄屏。
+  此前每个测试脚本都要手动 `settings put global stay_on_while_plugged_in 7`。
+
+  类型必须与框架一致：DatabaseHelper 以 `res.getBoolean(R.bool.def_stay_on_while_plugged_in)
+  ? 1 : 0` 写入，所以它是 bool，只能得到 1（BATTERY_PLUGGED_AC）。给同名资源写 integer
+  不会报错，却是另一个资源，不起作用。
+  def_screen_off_timeout 是 integer（毫秒）。
+-->
+<resources>
+    <bool name="def_stay_on_while_plugged_in">true</bool>
+    <integer name="def_screen_off_timeout">1800000</integer>
+</resources>

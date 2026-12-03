@@ -13,3 +13,9 @@
 /tools/m0/images/
 __pycache__/
 slirp_capture.pcap
+
+# ARM64 translation probe build output (ADR-0004 verification harness).
+/tools/dev/arm64-probe/build/
+
+/vendor/
+/.cargo/config.toml

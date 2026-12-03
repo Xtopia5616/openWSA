@@ -19,11 +19,12 @@
 | [ADR-0013](0013-file-sharing-vsock.md) | 文件共享走 vsock 双通道与挂载桥，不移植 virtio-fs | 已接受 |
 | [ADR-0014](0014-ime-guest-side.md) | 输入法采用宿主上屏提交桥加按键直通，不做完整 TSF 桥 | 已接受 |
 | [ADR-0015](0015-multi-window-scanout.md) | 多窗口采用每窗口独立 scanout，画面不做编码回传 | 已接受 |
-| [ADR-0016](0016-microg-optional.md) | microG 不默认集成 | 已接受 |
+| [ADR-0016](0016-microg-optional.md) | microG 不默认集成 | 已替代，见 ADR-0021 |
 | [ADR-0017](0017-vmm-sandbox-performance.md) | VMM 沙箱以性能优先，移除调试运行时依赖 | 已接受 |
 | [ADR-0018](0018-device-tree-desktop-and-hal.md) | 设备树采用桌面产品配置，剥离宿主侧模拟 HAL 与手机服务 | 已接受 |
 | [ADR-0019](0019-gpu-matrix-crosvm-only.md) | 社区 GPU 兼容性矩阵只验收 crosvm | 已接受 |
 | [ADR-0020](0020-whp-enlightenment-schedule.md) | WHP 合成时钟与通知端口前移至首发前落地 | 已接受 |
+| [ADR-0021](0021-microg-default-restricted-spoofing.md) | microG 默认编入镜像，签名伪造限定在固定包名与证书 | 已接受，待验证 |
 
 ## 写一条新 ADR
 

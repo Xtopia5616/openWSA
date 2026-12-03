@@ -1,0 +1,401 @@
+diff --git a/gpu_display/src/gpu_display_win/keyboard_input_manager.rs b/gpu_display/src/gpu_display_win/keyboard_input_manager.rs
+index 4f57f3500..fce6bc71f 100644
+--- a/gpu_display/src/gpu_display_win/keyboard_input_manager.rs
++++ b/gpu_display/src/gpu_display_win/keyboard_input_manager.rs
+@@ -2,6 +2,11 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++use std::collections::HashMap;
++use std::fs::OpenOptions;
++use std::io::Write;
++use std::sync::mpsc;
++
+ use base::error;
+ use base::warn;
+ use linux_input_sys::constants::LED_CAPSL;
+@@ -11,6 +16,7 @@ use sync::Mutex;
+ use winapi::shared::minwindef::BYTE;
+ use winapi::shared::minwindef::LPARAM;
+ use winapi::shared::minwindef::WPARAM;
++use winapi::shared::windef::HWND;
+ use winapi::um::errhandlingapi::GetLastError;
+ use winapi::um::winuser::GetKeyboardState;
+ use winapi::um::winuser::MapVirtualKeyW;
+@@ -19,8 +25,10 @@ use winapi::um::winuser::VK_CAPITAL;
+ use winapi::um::winuser::VK_NUMLOCK;
+ use winapi::um::winuser::VK_SCROLL;
+ 
++use super::window::BasicWindow;
+ use super::window::GuiWindow;
+ use super::window_message_dispatcher::DisplayEventDispatcher;
++use crate::gpu_display_win::window_message_processor::GCS_RESULTSTR;
+ use crate::gpu_display_win::window_message_processor::WindowMessage;
+ use crate::keycode_converter::KeycodeTranslator;
+ use crate::keycode_converter::KeycodeTypes;
+@@ -30,14 +38,37 @@ use crate::EventDeviceKind;
+ const LINUX_CAPS_LOCK_KEY: u16 = 58;
+ const LINUX_NUM_LOCK_KEY: u16 = 69;
+ 
++const VK_PROCESSKEY: WPARAM = 0xE5;
++const VK_PACKET: WPARAM = 0xE7;
++
++#[link(name = "imm32")]
++unsafe extern "system" {
++    fn ImmGetContext(hwnd: HWND) -> isize;
++    fn ImmReleaseContext(hwnd: HWND, himc: isize) -> i32;
++    fn ImmGetCompositionStringW(himc: isize, index: u32, buf: *mut u8, buf_len: u32) -> i32;
++    fn ImmAssociateContext(hwnd: HWND, himc: isize) -> isize;
++}
++
++#[derive(Default)]
++struct ImeBridgeState {
++    pending_high_surrogate: Option<(u32, u16)>,
++    suppress_ime_chars: HashMap<u32, usize>,
++}
++
+ pub struct KeyboardInputManager {
+     display_event_dispatcher: DisplayEventDispatcher,
+     keycode_translator: KeycodeTranslator,
+     guest_key_states: Mutex<KeyStates>,
++    ime_state: Mutex<ImeBridgeState>,
++    ime_tx: Option<mpsc::SyncSender<String>>,
++    host_ime_disabled: bool,
+ }
+ 
+ impl KeyboardInputManager {
+     pub fn new(display_event_dispatcher: DisplayEventDispatcher) -> KeyboardInputManager {
++        let host_ime_disabled = std::env::var_os("OPENWSA_IME_DISABLE").as_deref()
++            == Some(std::ffi::OsStr::new("1"));
++        let ime_tx = start_ime_bridge_sender();
+         Self {
+             display_event_dispatcher,
+             keycode_translator: KeycodeTranslator::new(KeycodeTypes::WindowsScancode),
+@@ -45,6 +76,9 @@ impl KeyboardInputManager {
+                 caps_lock_state: false,
+                 num_lock_state: false,
+             }),
++            ime_state: Mutex::new(ImeBridgeState::default()),
++            ime_tx,
++            host_ime_disabled,
+         }
+     }
+ 
+@@ -53,13 +87,31 @@ impl KeyboardInputManager {
+             WindowMessage::WindowActivate { is_activated } => {
+                 self.handle_window_activate(window, *is_activated)
+             }
+-            WindowMessage::KeyboardFocus => self.sync_key_states(window),
++            WindowMessage::KeyboardFocus => {
++                if self.host_ime_disabled {
++                    // SAFETY: `window.handle()` is a valid HWND owned by the WndProc thread.
++                    unsafe {
++                        ImmAssociateContext(window.handle(), 0);
++                    }
++                }
++                self.send_bridge_event(format!(
++                    "{{\"type\":\"focus\",\"scanout_id\":{}}}\n",
++                    window.scanout_id()
++                ));
++                self.sync_key_states(window);
++            }
+             WindowMessage::Key {
+                 is_sys_key: _,
+                 is_down,
+                 w_param,
+                 l_param,
+             } => self.handle_host_key_event(window, *is_down, *w_param, *l_param),
++            WindowMessage::ImeComposition { l_param, .. } => {
++                self.handle_ime_composition(window, *l_param);
++            }
++            WindowMessage::ImeChar { w_param, .. } => {
++                self.handle_ime_char(window, *w_param);
++            }
+             _ => (),
+         }
+     }
+@@ -90,9 +142,12 @@ impl KeyboardInputManager {
+         &self,
+         window: &GuiWindow,
+         key_down: bool,
+-        _w_param: WPARAM,
++        w_param: WPARAM,
+         l_param: LPARAM,
+     ) {
++        if !self.host_ime_disabled && should_skip_ime_vk(key_down, w_param) {
++            return;
++        }
+         let scancode = win_util::scancode_from_lparam(l_param);
+         let is_repeat = key_down && get_previous_key_down_from_lparam(l_param);
+         if let Some(linux_keycode) = self.keycode_translator.translate(scancode) {
+@@ -102,6 +157,72 @@ impl KeyboardInputManager {
+         }
+     }
+ 
++    fn handle_ime_composition(&self, window: &GuiWindow, l_param: LPARAM) {
++        if self.host_ime_disabled || (l_param & GCS_RESULTSTR) == 0 {
++            return;
++        }
++        let Some(text) = read_ime_result_string(unsafe { window.handle() }) else {
++            return;
++        };
++        let utf16_len = text.encode_utf16().count();
++        let scanout_id = window.scanout_id();
++        {
++            let mut state = self.ime_state.lock();
++            state.pending_high_surrogate = None;
++            if utf16_len > 0 {
++                state.suppress_ime_chars.insert(scanout_id, utf16_len);
++            }
++        }
++        self.send_bridge_event(format_ime_commit_event(scanout_id, &text));
++    }
++
++    fn handle_ime_char(&self, window: &GuiWindow, w_param: WPARAM) {
++        if self.host_ime_disabled {
++            return;
++        }
++        let scanout_id = window.scanout_id();
++        let code_unit = (w_param & 0xFFFF) as u16;
++        let text = {
++            let mut state = self.ime_state.lock();
++            if let Some(remaining) = state.suppress_ime_chars.get_mut(&scanout_id) {
++                if *remaining > 0 {
++                    *remaining -= 1;
++                    if *remaining == 0 {
++                        state.suppress_ime_chars.remove(&scanout_id);
++                    }
++                    return;
++                }
++            }
++            if (0xD800..=0xDBFF).contains(&code_unit) {
++                state.pending_high_surrogate = Some((scanout_id, code_unit));
++                return;
++            }
++            if (0xDC00..=0xDFFF).contains(&code_unit) {
++                if let Some((hi_scanout, hi)) = state.pending_high_surrogate.take() {
++                    if hi_scanout == scanout_id {
++                        String::from_utf16_lossy(&[hi, code_unit])
++                    } else {
++                        String::new()
++                    }
++                } else {
++                    String::new()
++                }
++            } else {
++                state.pending_high_surrogate = None;
++                String::from_utf16_lossy(&[code_unit])
++            }
++        };
++        if !text.is_empty() {
++            self.send_bridge_event(format_ime_commit_event(scanout_id, &text));
++        }
++    }
++
++    fn send_bridge_event(&self, line: String) {
++        if let Some(tx) = &self.ime_tx {
++            let _ = tx.try_send(line);
++        }
++    }
++
+     /// Checks if the caps lock and num lock key states differ between the guest & host. If they do,
+     /// send keys to the guest to resync it with the host.
+     fn sync_key_states(&self, window: &GuiWindow) {
+@@ -239,3 +360,132 @@ fn toggle_to_bool(key_state: BYTE) -> bool {
+ fn get_previous_key_down_from_lparam(l_param: isize) -> bool {
+     ((l_param >> 30) & 1) == 1
+ }
++
++fn should_skip_ime_vk(key_down: bool, w_param: WPARAM) -> bool {
++    key_down && (w_param == VK_PROCESSKEY || w_param == VK_PACKET)
++}
++
++fn read_ime_result_string(hwnd: HWND) -> Option<String> {
++    // SAFETY: `hwnd` is owned by the calling WndProc thread.
++    let himc = unsafe { ImmGetContext(hwnd) };
++    if himc == 0 {
++        return None;
++    }
++    // SAFETY: `himc` is a valid HIMC acquired from `ImmGetContext`.
++    let byte_len = unsafe {
++        ImmGetCompositionStringW(
++            himc,
++            GCS_RESULTSTR as u32,
++            std::ptr::null_mut(),
++            0,
++        )
++    };
++    let text = if byte_len > 0 {
++        let mut buf = vec![0u8; byte_len as usize];
++        // SAFETY: `buf` has exact size `byte_len` returned above.
++        let read = unsafe {
++            ImmGetCompositionStringW(
++                himc,
++                GCS_RESULTSTR as u32,
++                buf.as_mut_ptr(),
++                byte_len as u32,
++            )
++        };
++        if read > 0 {
++            decode_utf16_bytes(&buf[..(read as usize).min(buf.len())])
++        } else {
++            String::new()
++        }
++    } else {
++        String::new()
++    };
++    // SAFETY: matches `ImmGetContext(hwnd)`.
++    unsafe {
++        ImmReleaseContext(hwnd, himc);
++    }
++    (!text.is_empty()).then_some(text)
++}
++
++fn decode_utf16_bytes(bytes: &[u8]) -> String {
++    let units: Vec<u16> = bytes
++        .chunks_exact(2)
++        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
++        .take_while(|&u| u != 0)
++        .collect();
++    String::from_utf16_lossy(&units)
++}
++
++fn format_ime_commit_event(scanout_id: u32, text: &str) -> String {
++    let mut escaped = String::with_capacity(text.len() + 48);
++    escaped.push_str("{\"type\":\"ime_commit\",\"scanout_id\":");
++    escaped.push_str(&scanout_id.to_string());
++    escaped.push_str(",\"text\":\"");
++    for ch in text.chars() {
++        match ch {
++            '"' => escaped.push_str("\\\""),
++            '\\' => escaped.push_str("\\\\"),
++            '\n' => escaped.push_str("\\n"),
++            '\r' => escaped.push_str("\\r"),
++            '\t' => escaped.push_str("\\t"),
++            c if (c as u32) < 0x20 => {
++                use std::fmt::Write as _;
++                let _ = write!(&mut escaped, "\\u{:04x}", c as u32);
++            }
++            c => escaped.push(c),
++        }
++    }
++    escaped.push_str("\"}\n");
++    escaped
++}
++
++fn start_ime_bridge_sender() -> Option<mpsc::SyncSender<String>> {
++    let pipe_path = std::env::var_os("OPENWSA_IME_PIPE").filter(|v| !v.is_empty())?;
++    let (tx, rx) = mpsc::sync_channel::<String>(256);
++    if std::thread::Builder::new()
++        .name("openwsa-ime-bridge".to_string())
++        .spawn(move || {
++            let mut pipe: Option<std::fs::File> = None;
++            while let Ok(line) = rx.recv() {
++                if pipe.is_none() {
++                    pipe = OpenOptions::new().write(true).open(&pipe_path).ok();
++                }
++                if let Some(writer) = pipe.as_mut() {
++                    if writer.write_all(line.as_bytes()).is_err() || writer.flush().is_err() {
++                        pipe = None;
++                    }
++                }
++            }
++        })
++        .is_err()
++    {
++        return None;
++    }
++    Some(tx)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn ime_utf16_and_json_escape() {
++        let mut raw = Vec::new();
++        for unit in "你好\n\"\\".encode_utf16() {
++            raw.extend_from_slice(&unit.to_le_bytes());
++        }
++        let decoded = decode_utf16_bytes(&raw);
++        assert_eq!(decoded, "你好\n\"\\");
++        assert_eq!(
++            format_ime_commit_event(2, &decoded),
++            "{\"type\":\"ime_commit\",\"scanout_id\":2,\"text\":\"你好\\n\\\"\\\\\"}\n"
++        );
++    }
++
++    #[test]
++    fn ime_skips_vk_processkey_only_on_keydown() {
++        assert!(should_skip_ime_vk(true, VK_PROCESSKEY));
++        assert!(should_skip_ime_vk(true, VK_PACKET));
++        assert!(!should_skip_ime_vk(false, VK_PROCESSKEY));
++        assert!(!should_skip_ime_vk(true, b'A' as WPARAM));
++    }
++}
+diff --git a/gpu_display/src/gpu_display_win/mod.rs b/gpu_display/src/gpu_display_win/mod.rs
+index 71122cb65..fe8795cf6 100644
+--- a/gpu_display/src/gpu_display_win/mod.rs
++++ b/gpu_display/src/gpu_display_win/mod.rs
+@@ -24,7 +24,6 @@ use std::time::Duration;
+ 
+ use anyhow::bail;
+ use anyhow::format_err;
+-#[cfg(feature = "vulkan_display")]
+ use anyhow::Context;
+ use anyhow::Result;
+ use base::error;
+diff --git a/gpu_display/src/gpu_display_win/surface.rs b/gpu_display/src/gpu_display_win/surface.rs
+index f4b0d00f1..22ed52110 100644
+--- a/gpu_display/src/gpu_display_win/surface.rs
++++ b/gpu_display/src/gpu_display_win/surface.rs
+@@ -448,8 +448,11 @@ impl Surface {
+             WindowMessage::WindowActivate { .. }
+             | WindowMessage::Mouse(_)
+             | WindowMessage::KeyboardFocus => (),
+-            WindowMessage::Other(..) => {
+-                // Request default processing for messages that we don't explicitly handle.
++            WindowMessage::ImeComposition { .. }
++            | WindowMessage::ImeChar { .. }
++            | WindowMessage::Other(..) => {
++                // Request default processing so DefWindowProcW completes IME composition
++                // and updates candidate window placement cleanly.
+                 ret = None;
+             }
+         }
+diff --git a/gpu_display/src/gpu_display_win/window_message_processor.rs b/gpu_display/src/gpu_display_win/window_message_processor.rs
+index 4e477df61..daf7b63ce 100644
+--- a/gpu_display/src/gpu_display_win/window_message_processor.rs
++++ b/gpu_display/src/gpu_display_win/window_message_processor.rs
+@@ -255,6 +255,10 @@ impl From<UINT> for WindowVisibilityChange {
+     }
+ }
+ 
++pub(crate) const WM_IME_COMPOSITION: UINT = 0x010F;
++pub(crate) const WM_IME_CHAR: UINT = 0x0286;
++pub(crate) const GCS_RESULTSTR: LPARAM = 0x0800;
++
+ /// General window messages that multiple modules may want to process, such as the window manager,
+ /// input manager, IME handler, etc.
+ #[derive(Debug)]
+@@ -275,6 +279,10 @@ pub enum WindowMessage {
+         w_param: WPARAM,
+         l_param: LPARAM,
+     },
++    /// `WM_IME_COMPOSITION`, carrying IME composition flags in `l_param` (e.g., `GCS_RESULTSTR`).
++    ImeComposition { w_param: WPARAM, l_param: LPARAM },
++    /// `WM_IME_CHAR`, fallback UTF-16 code unit when host IME commits a character.
++    ImeChar { w_param: WPARAM, l_param: LPARAM },
+     /// `WM_DISPLAYCHANGE`, "sent to all windows when the display resolution has changed."
+     DisplayChange,
+     /// `WM_USER_HOST_VIEWPORT_CHANGE_INTERNAL`.
+@@ -412,6 +420,8 @@ impl From<&MessagePacket> for WindowMessage {
+                 w_param,
+                 l_param,
+             },
++            WM_IME_COMPOSITION => Self::ImeComposition { w_param, l_param },
++            WM_IME_CHAR => Self::ImeChar { w_param, l_param },
+             WM_DISPLAYCHANGE => Self::DisplayChange,
+             WM_USER_HOST_VIEWPORT_CHANGE_INTERNAL => Self::HostViewportChange { l_param },
+             _ => Self::Other(*packet),

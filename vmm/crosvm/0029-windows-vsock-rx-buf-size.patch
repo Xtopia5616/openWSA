@@ -1,0 +1,118 @@
+diff --git a/devices/device_virtio_vsock/src/sys/windows/vsock.rs b/devices/device_virtio_vsock/src/sys/windows/vsock.rs
+index f0e76d73e..e39aff6c8 100644
+--- a/devices/device_virtio_vsock/src/sys/windows/vsock.rs
++++ b/devices/device_virtio_vsock/src/sys/windows/vsock.rs
+@@ -587,49 +587,75 @@ impl Worker {
+                     }
+                 };
+ 
+-                let response_header = virtio_vsock_hdr {
+-                    src_cid: 2.into(),              // Host CID
+-                    dst_cid: self.guest_cid.into(), // Guest CID
+-                    src_port: Le32::from(port.host),
+-                    dst_port: guest_port,
+-                    len: Le32::from(data_size as u32),
+-                    type_: TYPE_STREAM_SOCKET.into(),
+-                    op: vsock_op::VIRTIO_VSOCK_OP_RW.into(),
+-                    buf_alloc: Le32::from(connection.buf_alloc as u32),
+-                    fwd_cnt: Le32::from(connection.recv_cnt as u32),
+-                    ..Default::default()
+-                };
+-
+-                connection.prev_recv_cnt = connection.recv_cnt;
+-
+-                // We have to only write to the queue once, so we construct a new buffer
+-                // with the concatenated header and data.
+                 const HEADER_SIZE: usize = std::mem::size_of::<virtio_vsock_hdr>();
+-                let data_read = &buffer[..data_size];
+-                let mut header_and_data = vec![0u8; HEADER_SIZE + data_size];
+-                header_and_data[..HEADER_SIZE].copy_from_slice(response_header.as_bytes());
+-                header_and_data[HEADER_SIZE..].copy_from_slice(data_read);
+-                {
++                let mut offset = 0usize;
++                let mut stopped = false;
++                while offset < data_size {
+                     let mut recv_queue_lock = recv_queue.lock().await;
+-                    let write_fut = self
+-                        .write_bytes_to_queue(
+-                            &mut recv_queue_lock,
+-                            &mut rx_queue_evt,
+-                            &header_and_data[..],
+-                        )
+-                        .fuse();
+-                    pin_mut!(write_fut);
+-                    // If `stop_rx` is fired but the virt queue is full, this loop will break
+-                    // without draining the `header_and_data`.
+-                    select_biased! {
+-                        _write = write_fut => {},
+-                        _ = stop_rx => {
+-                            break;
++                    let avail_res = {
++                        let next_fut = recv_queue_lock.next_async(&mut rx_queue_evt).fuse();
++                        pin_mut!(next_fut);
++                        select_biased! {
++                            desc = next_fut => Some(desc),
++                            _ = stop_rx => None,
++                        }
++                    };
++                    let Some(avail_res) = avail_res else {
++                        stopped = true;
++                        break;
++                    };
++                    let avail_desc = match avail_res {
++                        Ok(d) => d,
++                        Err(e) => {
++                            error!("vsock: failed to read descriptor {}", e);
++                            return Err(VsockError::AwaitQueue(e));
+                         }
++                    };
++                    let cap = avail_desc.writer.available_bytes();
++                    if cap <= HEADER_SIZE {
++                        error!(
++                            "vsock: port {}: rx descriptor too small ({} <= {} bytes)",
++                            port, cap, HEADER_SIZE
++                        );
++                        return Err(VsockError::WriteQueue(io::Error::new(
++                            io::ErrorKind::WriteZero,
++                            "rx descriptor smaller than vsock header",
++                        )));
+                     }
++                    // Linux 6.12 virtio-vsock RX descriptors can be <= 4 KiB (including skb overhead),
++                    // so split the pipe read across descriptors sized to `available_bytes()`.
++                    let chunk_len = (data_size - offset).min(cap - HEADER_SIZE);
++                    let response_header = virtio_vsock_hdr {
++                        src_cid: 2.into(),              // Host CID
++                        dst_cid: self.guest_cid.into(), // Guest CID
++                        src_port: Le32::from(port.host),
++                        dst_port: guest_port,
++                        len: Le32::from(chunk_len as u32),
++                        type_: TYPE_STREAM_SOCKET.into(),
++                        op: vsock_op::VIRTIO_VSOCK_OP_RW.into(),
++                        buf_alloc: Le32::from(connection.buf_alloc as u32),
++                        fwd_cnt: Le32::from(connection.recv_cnt as u32),
++                        ..Default::default()
++                    };
++                    connection.prev_recv_cnt = connection.recv_cnt;
++
++                    let mut header_and_data = vec![0u8; HEADER_SIZE + chunk_len];
++                    header_and_data[..HEADER_SIZE].copy_from_slice(response_header.as_bytes());
++                    header_and_data[HEADER_SIZE..]
++                        .copy_from_slice(&buffer[offset..offset + chunk_len]);
++                    if let Err(e) = self.write_bytes_to_queue_inner(
++                        &mut recv_queue_lock,
++                        avail_desc,
++                        &header_and_data[..],
++                    ) {
++                        return Err(e);
++                    }
++                    offset += chunk_len;
++                    connection.tx_cnt += chunk_len;
++                }
++                if stopped {
++                    break;
+                 }
+-
+-                connection.tx_cnt += data_size;
+ 
+                 // Start reading again so we receive the message and
+                 // event signal immediately.

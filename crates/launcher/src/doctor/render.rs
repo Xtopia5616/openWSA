@@ -1,6 +1,6 @@
 //! 探测结果的排版。
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
     Ok,
     Warn,

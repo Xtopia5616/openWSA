@@ -66,7 +66,7 @@
 │  自建 AOSP 17，x86_64_only，桌面产品配置 + 客机内静态默认 HAL          │
 │  自编内核（android16-6.12）：Hyper-V 客户机支持、无滴答、只走 HLT      │
 │  gfxstream 客户端驱动（Vulkan）+ ANGLE（GLES on Vulkan）                │
-│  Digitalis（NativeBridge）· microG（可选）· 桌面集成代理（vsock 双通道）│
+│  Digitalis（NativeBridge）· microG · 桌面集成代理（vsock 双通道）       │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -162,7 +162,7 @@ WHP 的特点是：VM exit 默认会从 Hypervisor 一路回到用户态的 VMM 
 
 - Digitalis 作为默认的 NativeBridge。
 - gfxstream 客户端驱动和 ANGLE。
-- microG 留作可选组件，默认镜像不含，签名伪造补丁默认关闭（实施修订，[ADR-0016](../adr/0016-microg-optional.md)）。
+- microG 默认编入镜像，签名伪造补丁只对固定包名与发布证书生效，构建时可关闭（实施修订，[ADR-0021](../adr/0021-microg-default-restricted-spoofing.md)）。
 - 桌面集成代理（系统应用），通过 vsock 控制与数据双通道负责窗口、输入法提交、通知、剪贴板、文件共享等与宿主的通信（[ADR-0013](../adr/0013-file-sharing-vsock.md)、[ADR-0014](../adr/0014-ime-guest-side.md)）。
 
 **构建设施：** 一台 Linux 构建机（经验值 64 GB 内存、400 GB 以上磁盘）或云主机。M0 和 M1 先用 Google 预编译的 Cuttlefish 镜像，不阻塞起步。
@@ -261,7 +261,7 @@ virtio-gpu 加 gfxstream。Vulkan 调用直接转发，GLES 由客户机内的 A
 - **文件共享只开放用户指定的目录**，默认不共享任何宿主路径，宿主代理做规范化路径边界校验。
 - **adb 默认关闭**，开启后只监听本机回环地址。
 - **剪贴板同步可关闭**，并且只在安卓应用窗口处于前台时把宿主剪贴板传入客户机。
-- **签名伪造补丁只对 microG 的包名和签名生效**，且默认镜像不启用（[ADR-0016](../adr/0016-microg-optional.md)）。
+- **签名伪造补丁只对 microG 的包名和签名生效**，权限不可由用户授予，构建时可关闭（[ADR-0021](../adr/0021-microg-default-restricted-spoofing.md)）。
 - **兼容包（libndk_translation）由用户自行提供**，项目不分发，下载器只校验哈希。
 
 ## 8. Play Integrity：为什么不做
@@ -291,7 +291,7 @@ virtio-gpu 加 gfxstream。Vulkan 调用直接转发，GLES 由客户机内的 A
 |---|---|---|---|
 | M0 | 启动基线与对照 | crosvm 和 gameDroid 的 VMM 各自在 WHP 上启动预编译的 Cuttlefish x86_64_only 镜像，多核时钟稳定；记录启动时间、Geekbench、VM exit 次数、空闲 CPU 占用 | crosvm Windows 构建；时钟 |
 | M1 | 真实 GPU 与底座决策 | gfxstream 在参考机（Intel 核显）上跑通 Vulkan 和 GLES，其他显卡按 [GPU 兼容性矩阵](../gpu-compatibility.md)记录；与 AVD、原生 Windows 对比跑分；按四项标准选定底座；评估多窗口方案和渲染器隔离 | 两个 VMM 的 gfxstream 都不可用时，转评估 OpenVMM 或 AEMU |
-| M2 | 自建镜像流水线 | 自动构建 AOSP 17：自编内核（Hyper-V 支持、无滴答、气球、无 `-dirty` 后缀）、桌面产品配置与静态默认 HAL、移除手机专属服务与 `buried_eth0`、集成 Digitalis；microG 留作可选（[ADR-0010](../adr/0010-kernel-builtin-scope.md)、[ADR-0016](../adr/0016-microg-optional.md)、[ADR-0018](../adr/0018-device-tree-desktop-and-hal.md)） | 构建资源；桌面产品配置裁剪边界 |
+| M2 | 自建镜像流水线 | 自动构建 AOSP 17：自编内核（Hyper-V 支持、无滴答、气球、无 `-dirty` 后缀）、桌面产品配置与静态默认 HAL、移除手机专属服务与 `buried_eth0`、集成 Digitalis 与 microG（[ADR-0010](../adr/0010-kernel-builtin-scope.md)、[ADR-0021](../adr/0021-microg-default-restricted-spoofing.md)、[ADR-0018](../adr/0018-device-tree-desktop-and-hal.md)） | 构建资源；桌面产品配置裁剪边界 |
 | M3 | 应用日常可用与底层收敛 | Rust 启动器接管 VM 编排（去外部 PS7/Python 运行依赖）；前移落地 WHP 合成时钟/定时器与 doorbell（[ADR-0020](../adr/0020-whp-enlightenment-schedule.md)）；宿主输入法上屏提交桥（[ADR-0014](../adr/0014-ime-guest-side.md)）、音频与麦克风、网络（含 Wi-Fi 能力上报与代理同步）、剪贴板、vsock 双通道文件共享（[ADR-0013](../adr/0013-file-sharing-vsock.md)）、APK 安装、应用模式双层动态内存；验证多 scanout 并发窗口原型与 `Display 0` 弹窗兜底（[ADR-0015](../adr/0015-multi-window-scanout.md)） | 多 scanout 并发提交内存；WHP 合成时钟对接 |
 | M4 | 桌面集成，首发 | 每应用窗口正式化、开始菜单、通知、文件拖放、动态 DPI 适配；VMM 沙箱（去除调试版 UCRT 依赖，[ADR-0017](../adr/0017-vmm-sandbox-performance.md)）；安装器（含启用 WHP 的引导）；达到 0.1 节的空闲 CPU 和内存目标 | 多窗口边界情况与长稳运行 |
 | M5 | 深度虚拟化优化与快照 | 细化 APIC 与空闲 HLT 退出、大页与预映射收益测量，每项单独量化收益；达到 0.1 节的 CPU 目标；评估快照保存与 3 秒内恢复 | 快照在 Windows WHP + gfxstream 下的恢复一致性 |

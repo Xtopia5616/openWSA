@@ -1,0 +1,68 @@
+// microG (ADR-0016): GmsCore as com.google.android.gms and FakeStore as com.android.vending.
+//
+// The APKs are the upstream release files, verified by image/microg/fetch.py against a pinned
+// SHA-256 and the microG release certificate. They must keep that signature: the framework
+// patch (OpenWsaSignatureSpoof) only honours packages signed with it, so the modules are
+// `presigned` and `preprocessed` (no re-signing, no zipalign, which would invalidate the
+// signing block). Dex pre-optimization is off for the same reason; ART compiles them on the
+// device. Everything lives in system_ext so the files stay outside the system/ artifact path
+// requirement of generic_system.mk.
+
+android_app_import {
+    name: "GmsCore",
+    apk: "GmsCore.apk",
+    presigned: true,
+    preprocessed: true,
+    privileged: true,
+    system_ext_specific: true,
+    // The upstream microG APKs ship compressed dex and JNI libraries. They are
+    // presigned, so the build cannot uncompress them without breaking the
+    // signature the framework patch pins. Privileged presigned APKs are normally
+    // rejected for this; skip the check and keep the upstream files untouched.
+    skip_preprocessed_apk_checks: true,
+    dex_preopt: {
+        enabled: false,
+    },
+    required: [
+        "privapp_permissions_org.microg",
+        "default_permissions_org.microg",
+        "sysconfig_org.microg",
+    ],
+}
+
+android_app_import {
+    name: "FakeStore",
+    apk: "FakeStore.apk",
+    presigned: true,
+    preprocessed: true,
+    privileged: true,
+    system_ext_specific: true,
+    skip_preprocessed_apk_checks: true,
+    dex_preopt: {
+        enabled: false,
+    },
+}
+
+prebuilt_etc {
+    name: "privapp_permissions_org.microg",
+    src: "privapp-permissions-microg.xml",
+    sub_dir: "permissions",
+    system_ext_specific: true,
+    filename_from_src: true,
+}
+
+prebuilt_etc {
+    name: "default_permissions_org.microg",
+    src: "default-permissions-microg.xml",
+    sub_dir: "default-permissions",
+    system_ext_specific: true,
+    filename_from_src: true,
+}
+
+prebuilt_etc {
+    name: "sysconfig_org.microg",
+    src: "sysconfig-microg.xml",
+    sub_dir: "sysconfig",
+    system_ext_specific: true,
+    filename_from_src: true,
+}

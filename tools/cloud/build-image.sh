@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Run or resume a full OpenWSA image build on a headless build machine.
+#
+# Wrap around image/aosp17.sh for machines that get interrupted: it verifies the
+# staged kernel, runs stage/preflight once (recorded by a stamp file), then runs
+# the build, which is resumable. image/aosp17.sh already removes empty build
+# artifacts left by a killed run, so this script does not repeat that.
+#
+# Preflight runs the fail-fast compiles by default (`m system_ext_sepolicy.cil`
+# and `m services`), so a SELinux neverallow or a broken microG prebuilt fails in
+# minutes instead of at the end of the build. Export OPENWSA_PREFLIGHT_FAILFAST=0
+# to skip them.
+#
+# Typical cloud use:
+#   tools/cloud/build-image.sh --source "$HOME/openwsa-aosp17" \
+#                              --kernel-dist "$HOME/openwsa-kernel-dist"
+#   # interrupted? run the same command again; stage/preflight are skipped and
+#   # ninja continues from the existing out/.
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd "$root"
+
+source_dir=${OPENWSA_AOSP_DIR:-$HOME/openwsa-aosp17}
+kernel_dist=${OPENWSA_KERNEL_DIST:-$HOME/openwsa-kernel-dist}
+product=openwsa_x86_64
+agent_dir=
+no_microg=0
+force_stage=0
+log=${OPENWSA_BUILD_LOG:-}
+
+usage() {
+    cat <<'EOF'
+Run or resume a full OpenWSA image build on a headless build machine.
+
+Wrap around image/aosp17.sh for machines that get interrupted: verify the staged
+kernel, run stage/preflight once (recorded by a stamp file), then run the build.
+image/aosp17.sh already removes empty build artifacts left by a killed run.
+
+Options:
+  --source DIR        AOSP checkout (default: $OPENWSA_AOSP_DIR or ~/openwsa-aosp17)
+  --kernel-dist DIR   image/kernel.sh dist directory (default: $OPENWSA_KERNEL_DIST
+                      or ~/openwsa-kernel-dist)
+  --product NAME      lunch product suffix (default: openwsa_x86_64)
+  --agent DIR         guest agent prebuilts (guest/agent/make-agent-prebuilts.ps1 output),
+                      passed to `aosp17.sh stage --agent`; changing it needs --force-stage
+  --no-microg         leave microG out of the image (ADR-0021); microG is staged by default
+                      and its pinned APKs are downloaded and verified on the build machine
+  --force-stage       re-run stage and preflight even when the stamp exists
+  --log FILE          tee all output to FILE
+
+Run the same command again after an interruption: stage/preflight are skipped and
+ninja continues from the existing out/.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --source) source_dir=$2; shift 2 ;;
+        --kernel-dist) kernel_dist=$2; shift 2 ;;
+        --product) product=$2; shift 2 ;;
+        --agent) agent_dir=$2; shift 2 ;;
+        --no-microg) no_microg=1; shift ;;
+        --force-stage) force_stage=1; shift ;;
+        --log) log=$2; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *)
+            echo "unknown argument: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+source_dir=$(realpath -m -- "$source_dir")
+kernel_dist=$(realpath -m -- "$kernel_dist")
+
+# preflight and build must see the same environment: Soong records CC_WRAPPER and
+# USE_CCACHE, and re-plans the whole build graph when either flips between runs.
+export OPENWSA_CCACHE=${OPENWSA_CCACHE:-1}
+
+stamp=$source_dir/.openwsa-staged
+if [[ -n $log ]]; then
+    mkdir -p -- "$(dirname -- "$log")"
+    exec >"$log" 2>&1
+fi
+
+echo "===== build start $(date -Is) ====="
+echo "repo:        $root"
+echo "source:      $source_dir"
+echo "kernel-dist: $kernel_dist"
+echo "product:     $product"
+
+bash image/kernel.sh verify "$kernel_dist"
+
+if [[ $force_stage == 1 || ! -f $stamp ]]; then
+    stage_args=()
+    [[ -z $agent_dir ]] || stage_args+=(--agent "$(realpath -m -- "$agent_dir")")
+    [[ $no_microg == 0 ]] || stage_args+=(--no-microg)
+    bash image/aosp17.sh stage "$source_dir" "$kernel_dist" "${stage_args[@]}"
+    preflight_args=(--soong)
+    # The two cheap compiles that otherwise fail hours into the build: SELinux
+    # neverallow rules and microG's presigned APK checks. Set
+    # OPENWSA_PREFLIGHT_FAILFAST=0 to skip them (e.g. while iterating on a tree
+    # that is known to break both).
+    [[ ${OPENWSA_PREFLIGHT_FAILFAST:-1} == 0 ]] || preflight_args+=(--failfast)
+    bash image/aosp17.sh preflight "$source_dir" "$product" "${preflight_args[@]}"
+    date -Is >"$stamp"
+    echo "stage and preflight recorded in $stamp"
+else
+    echo "stage/preflight skipped: $stamp exists (remove it or pass --force-stage)"
+fi
+
+bash image/aosp17.sh build "$source_dir" "$product"
+
+dist=$(find "$source_dir/out" -maxdepth 1 -type d -name 'm2-dist.*' -printf '%T@ %p\n' 2>/dev/null |
+    sort -rn | head -1 | cut -d' ' -f2-)
+echo "dist: ${dist:-none}"
+echo "===== build complete $(date -Is) ====="

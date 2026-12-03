@@ -30,7 +30,7 @@ OpenWSA 的 crosvm Windows 分支说明。源码在独立仓库，许可证 BSD-
 | `0006-windows-net-queue-start.patch` | Windows 的 vhost-user net 后端把 `workers.get(idx).is_some()` 当成"已有队列处理者"来判断，而 `workers` 是定长数组、该表达式恒为真；于是每个队列第一次启动都会去停一个不存在的 worker，net 设备进程退出、broker 把整个 VM 带走。改成检查元素本身（Linux 实现本来就是这样） |
 | `0007-windows-gpu-display-show-window.patch` | windowed 窗口以 `size2(1, 1)` 且不带 `WS_VISIBLE` 创建，负责调整尺寸与显示的 `WindowManager` 在开源树里是 `NoopWindowManager`（`show()` 没有调用者）。补丁在 WndProc 线程的 `Surface::new` 里按 `DisplayProperties` 算客户区，`get_adjusted_window_rect` 之后 `set_pos(..., SWP_NOACTIVATE \| SWP_NOZORDER \| SWP_SHOWWINDOW)`，scanout 0 的窗口因此可见 |
 | `0008-windows-gpu-display-dib-present.patch` | 补齐 Windows 2D 的 `framebuffer()` 和 `flip()`。GPU worker 写后缓冲并交换完成的帧，窗口线程用 `WM_PAINT` / `StretchDIBits` 呈现，缩放和触控共用等比区域。0008 还把 0007 的 `show_window_for_display` 改成可缩放窗口并加 `SWP_FRAMECHANGED`，所以单独应用 0007 时窗口仍是固定尺寸 |
-| `0009-windows-serial-input.patch` | Windows 的 8250 串口宿主到客机输入：`arch/src/serial/sys/windows.rs` 原来用一条 20 ms 轮询的同步 `ReadFile` 读重叠管道，实测整行会丢；它与设备侧的读者抢同一个管道实例，一行命令会被拆进两条队列。补丁删掉那条轮询读者，改由 `devices/src/serial/sys/windows.rs` 里的阻塞重叠读线程独占读取，按字节送进 UART。`--serial` 不再需要 `stdin=true`（该参数会关掉 `arch` 的读者，现在会关掉唯一读者） |
+| `0009-windows-serial-input.patch` | Windows 的 8250 串口宿主到客机输入：`arch/src/serial/sys/windows.rs` 原来用一条 20 ms 轮询的同步 `ReadFile` 读重叠管道，实测整行会丢；它与设备侧的读者抢同一个管道实例，一行命令会被拆进两条队列。补丁删掉那条轮询读者，改由 `devices/src/serial/sys/windows.rs` 里的阻塞重叠读线程独占读取，循环外复用 `Event::new_auto_reset()`，以重叠 `ConnectNamedPipe` 等待连接并在断开时 `DisconnectNamedPipe` 支持客户端重连，按字节送进 UART。`--serial` 不再需要 `stdin=true`（该参数会关掉 `arch` 的读者，现在会关掉唯一读者） |
 | `0010-windows-gpu-display-fit-workarea.patch` | 启动时按主显示器工作区等比缩放居中窗口（后续由 `0013`、`0015` 扩展到多显示器与动态工作区） |
 | `0011-windows-firmware-block-devices.patch` | Windows vhost-user 块设备传递 `--block` 的 PCI 地址。BIOS 启动时，前端按块后端默认的 256 项声明队列容量，U-Boot 可探测三块磁盘 |
 | `0012-windows-virtio-console-disconnect.patch` | logcat 等 virtio-console 的宿主命名管道客户端断开时，由输入线程结束读取并交还管道，避免 `BrokenPipe` 引发 panic 并拖延 VM 退出 |
@@ -42,16 +42,23 @@ OpenWSA 的 crosvm Windows 分支说明。源码在独立仓库，许可证 BSD-
 | `0018-whpx-balloon-page-reporting.patch` | 区分空闲页回报和气球充气。WHP 丢弃回报页的内容并保留 GPA 映射，客机收到完成通知后可以直接复用这些页 |
 | `0019-windows-gpu-sandbox.patch` | 修复 Windows 沙箱构建，在独立 GPU worker 创建窗口线程前降低令牌 |
 | `0020-windows-portrait-display-size.patch` | 窗口模式显式请求竖屏时，按竖屏方向应用客机分辨率上限 |
+| `0021-whpx-synthetic-features.patch` | 在 `WHvSetupPartition` 前查询并启用 `WHV_PARTITION_PROPERTY_CODE_SYNTHETIC_PROCESSOR_FEATURES_BANKS`（`bank0=0x440fff`），向客机暴露原生 Hyper-V CPUID 叶（`"Microsoft Hv"`）、Hypercall MSR、Reference TSC 页、SynIC 与合成定时器；客机切换为 `hyperv_clocksource_tsc_page` 并消除 `no_timer_check` 绕法 |
+| `0022-whpx-doorbell-notification-port.patch` | 在 `WhpxVm::register_ioevent` 上为 MMIO 地址动态加载 `WHvCreateNotificationPort` / `WHvDeleteNotificationPort` 创建 Doorbell 通知端口，由 WHP 在 Hypervisor 内直通触发宿主事件而不引发用户态 VM exit（保留 `handle_io_events` 回退路径） |
+| `0023-windows-pure-sandbox.patch` | 用原生 Win32 受限令牌（`CreateRestrictedToken`）、强制完整性级别（`SetTokenInformation`）与作业对象（`CreateJobObjectW` + UI 限制）替换 `sandbox` crate 对 Chromium 预编译 `libsandbox.lib` 与 `ucrtd`（`ucrtbased.dll`）的依赖，`win_util` 令牌只读查询改用 `TOKEN_QUERY`，消除不可再分发的调试版运行时依赖（[ADR-0017](../../docs/adr/0017-vmm-sandbox-performance.md)） |
+| `0024-whpx-balloon-discard-virtual-memory.patch` | 在 `WhpxVm::handle_inflate` 解映射并 `OfferVirtualMemory` 后追加 `DiscardVirtualMemory` 立即收缩工作集，并将 `handle_inflate` / `handle_deflate` 的逐页 `info!` 降级为 `debug!`（避免 1.5+ GiB 气球充气刷屏十万行日志） |
+| `0025-windows-gpu-display-ime-bridge.patch` | 在 `gpu_display_win` 中接入 `WM_IME_COMPOSITION`（`GCS_RESULTSTR`）、`WM_IME_CHAR` 与 `WM_SETFOCUS` 上屏事件通道（`OPENWSA_IME_PIPE`），屏蔽输入法合成期的 `VK_PROCESSKEY` 按键泄露并支持 `OPENWSA_IME_DISABLE=1` 调用 `ImmAssociateContext` 切换客机输入法（[ADR-0014](../../docs/adr/0014-ime-guest-side.md)） |
+| `0026-windows-gpu-display-drop-and-activate.patch` | 在 `gpu_display_win` 注册 `DragAcceptFiles` 并处理 `WM_DROPFILES`（`DragQueryFileW`/`DragFinish`）向 `OPENWSA_IME_PIPE` 发送 `file_drop` 事件，同时在 `WM_ACTIVATE` 上报 `window_activate` 以门控剪贴板同步 |
+| `0027-windows-snd-capture.patch` | 在 `src/sys/windows/generic.rs` 与 `broker.rs` 按环境变量 `OPENWSA_MIC_CAPTURE=1` 为 Card 0 启用 `winaudio` 麦克风采集输入设备与流 |
+| `0028-windows-process-dpi-awareness.patch` | 在 `NoopVirtualDisplayManager` 计算真实等比居中投影矩形，并在进程入口调用 `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)` 消除高 DPI 下 gfxstream 交换链尺寸折半导致的黑屏与崩溃 |
+| `0029-windows-vsock-rx-buf-size.patch` | 在 `device_virtio_vsock` Windows RX 分发路径按描述符 `available_bytes() - size_of::<virtio_vsock_hdr>()` 自动切片下发，适配 Linux 6.12 ≤ 4 KiB RX 描述符上限并消除 `WriteZero` 丢包 |
 
-这些补丁用于 M0 与 M1 实验，每个问题都应作为独立修复回馈上游或替换成正式实现。
+这些补丁用于 M0–M4 开发与验收，已全部由 CI 中的 `git apply --intent-to-add` 守护。
 
 ### 待收敛项与已知工程限制
 
-1. **补丁集结构化收敛**：`0007`、`0008`、`0010`、`0013`–`0017`、`0020` 共 9 个补丁叠加修改同一组 `gpu_display_win` 文件。M3 将把散装 `.patch` 折叠为独立 fork 仓库上的主题提交栈，并在 CI 中加入补丁 `git apply --check` 守护。
-2. **`0019` 的调试版 UCRT 依赖**：Chromium 预编译 `libsandbox.lib` 在 Release 构建下仍引用调试版 `ucrtd`（运行时加载 `ucrtbased.dll`），普通用户机器不含该 DLL 且不可再分发。M4 首发前按 [ADR-0017](../../docs/adr/0017-vmm-sandbox-performance.md) 移除该依赖（以正式版 UCRT 重编，或直接在 Rust 中调用 Win32 受限令牌与作业对象接口）。
-3. **`0009` 串口管道句柄抖动与断线重连**：`read_pipe_input` 目前每次读取新建 auto-reset 事件，遇到 `ERROR_PIPE_LISTENING` 时每 20 ms 轮询，且客户端断开后未调用 `DisconnectNamedPipe` 重新监听。后续改为循环外复用事件、用重叠 `ConnectNamedPipe` 阻塞等待连接并支持客户端重连。
-4. **`0018` 的工作集与提交内存分工**：`DiscardVirtualMemory` 只丢弃物理驻留页（降低 Working Set），不会减少进程的 Windows Commit Charge；后台空闲保活期需配合 `virtio-balloon` 主动充气解映射以释放提交内存额度。
-5. **WHP 低开销路径与宿主编排**：按 [ADR-0020](../../docs/adr/0020-whp-enlightenment-schedule.md)，M3 在 WHP 后端补齐 `"Microsoft Hv"` CPUID 签名、参考 TSC 页、合成定时器与 `WHvCreateNotificationPort`（doorbell），消除客机网络的 `no_timer_check` 绕法；同时将 `run-direct.ps1`（当前要求 PowerShell 7 与 Python 3）及管道辅助脚本收归 `openwsa` 启动器原生编排，显示 DPI 改走动态下发而非启动前重写 `initrd.img`。
+1. **补丁集结构化收敛**：`0007`、`0008`、`0010`、`0013`–`0017`、`0020`、`0025` 共 10 个补丁叠加修改同一组 `gpu_display_win` 文件。后续可折叠为独立 fork 仓库上的主题提交栈，现已在 CI 中通过 `0001`–`0025` 的 `git apply --intent-to-add` 守护。
+2. **`0018` + `0024` 的工作集与提交内存分工**：`DiscardVirtualMemory` 立即释放物理工作集（已实测 `1920 MiB` 气球下主进程 WS 从 `2508.8 MiB` 降至 `1717.6 MiB`），后台空闲保活期结合 `virtio-balloon` 与 `--balloon-page-reporting` 释放物理内存与提交占用。
+3. **宿主编排收敛**：`0009`（串口重连与事件复用）、`0021`/`0022`（[ADR-0020](../../docs/adr/0020-whp-enlightenment-schedule.md) WHP 合成特性与 Doorbell，去掉 `no_timer_check`）、`0023`（[ADR-0017](../../docs/adr/0017-vmm-sandbox-performance.md) 纯 Win32 沙箱、零 `ucrtbased.dll`）、`0024`（工作集即时收缩）与 `0025`（IME 上屏提交桥）已全部落地；`openwsa run` / `stop` / `balloon` / `display` 已可在 `crates/launcher` 中原生运行并承载 vsock 双通道（控制 5000 / 数据 5001）宿主桥。
 
 ## 启动
 

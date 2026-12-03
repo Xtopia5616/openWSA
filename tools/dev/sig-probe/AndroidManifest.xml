@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.openwsa.sigprobe"
+    android:versionCode="1"
+    android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="35" android:targetSdkVersion="35" />
+    <!-- 声明这个权限只是为了证明普通应用拿不到它、也伪造不了签名。 -->
+    <uses-permission android:name="android.permission.FAKE_PACKAGE_SIGNATURE" />
+    <application android:label="Sig Probe">
+        <!-- 与 microG 相同的元数据键。补丁要求「系统特权应用」，本应用不是，故不应生效。 -->
+        <meta-data android:name="fake-signature" android:value="AAAA" />
+        <activity android:name=".SigProbe" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

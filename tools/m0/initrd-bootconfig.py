@@ -53,6 +53,17 @@ def set_key(text: str, key: str, value: str) -> str:
     raise SystemExit(f"bootconfig 里没有 {key}")
 
 
+def add_key(text: str, key: str, value: str) -> str:
+    """新增一个键；键已存在时按 `set_key` 覆盖。"""
+    if any(
+        line.strip().startswith(key) and "=" in line for line in text.splitlines()
+    ):
+        return set_key(text, key, value)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    return text + f'{key} = "{value}"\n'
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--in", dest="src", required=True)
@@ -62,7 +73,14 @@ def main() -> int:
         action="append",
         default=[],
         metavar="KEY=VALUE",
-        help="改一个 androidboot 键，可重复",
+        help="改一个已存在的 androidboot 键，可重复",
+    )
+    ap.add_argument(
+        "--add",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="新增或覆盖一个 androidboot 键，可重复",
     )
     args = ap.parse_args()
 
@@ -74,6 +92,11 @@ def main() -> int:
             raise SystemExit(f"--set 需要 KEY=VALUE：{item}")
         key, _, value = item.partition("=")
         text = set_key(text, key.strip(), value.strip())
+    for item in args.add:
+        if "=" not in item:
+            raise SystemExit(f"--add 需要 KEY=VALUE：{item}")
+        key, _, value = item.partition("=")
+        text = add_key(text, key.strip(), value.strip())
 
     new_body = text.encode("utf-8")
     new_checksum = sum(new_body) & 0xFFFFFFFF

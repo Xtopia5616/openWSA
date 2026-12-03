@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     用 crosvm 的 WHP 后端直接启动 Cuttlefish 的内核，并补齐镜像依赖的宿主通道。
 
@@ -294,7 +294,17 @@ if ($WindowTouch) {
 }
 foreach ($device in $InputDevice) { $arguments += @('--input', $device) }
 $arguments += @($Kernel, '-i', $Initrd, '-p', $params, '--block', "path=$Disk")
-foreach ($disk in $ExtraBlock) { $arguments += @('--block', "path=$disk") }
+foreach ($disk in $ExtraBlock) {
+    $blockSpec = $disk
+    $diskPath = ($disk -split ',', 2)[0]
+    $diskLeaf = Split-Path -Leaf $diskPath
+    if (($diskLeaf -ieq 'persistent.cdisk' -or $diskLeaf -ieq 'persistent_composite.img') -and
+        $disk -notmatch '(?:^|,)pci-address=') {
+        # prepare-whp.py 固定 androidboot.boot_devices 包含 00:14.0，缺少它会找不到 /dev/block/by-name/frp。
+        $blockSpec = "$disk,pci-address=00:14.0"
+    }
+    $arguments += @('--block', "path=$blockSpec")
+}
 
 # 控制台：ttyS0（8250）或 /dev/hvc0（virtio-console）。两者在 Windows 上都走命名管道。
 # 8250 的宿主到客机输入由 `0009-windows-serial-input.patch` 在设备侧装的一条阻塞重叠读

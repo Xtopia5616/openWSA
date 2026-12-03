@@ -1,0 +1,373 @@
+diff --git a/hypervisor/src/whpx/vm.rs b/hypervisor/src/whpx/vm.rs
+index 454d185cc..5517baef1 100644
+--- a/hypervisor/src/whpx/vm.rs
++++ b/hypervisor/src/whpx/vm.rs
+@@ -10,6 +10,7 @@ use std::cmp::Reverse;
+ use std::collections::BTreeMap;
+ use std::collections::BinaryHeap;
+ use std::convert::TryInto;
++use std::mem::size_of;
+ use std::sync::Arc;
+ use std::sync::RwLock;
+ 
+@@ -17,6 +18,7 @@ use base::debug;
+ use base::error;
+ use base::info;
+ use base::pagesize;
++use base::warn;
+ use base::AsRawDescriptor;
+ use base::Error;
+ use base::Event;
+@@ -41,6 +43,7 @@ use vm_memory::GuestAddress;
+ use vm_memory::GuestMemory;
+ use winapi::shared::winerror::ERROR_BUSY;
+ use winapi::shared::winerror::ERROR_SUCCESS;
++use winapi::shared::winerror::S_OK;
+ use winapi::um::memoryapi::DiscardVirtualMemory;
+ use winapi::um::memoryapi::OfferVirtualMemory;
+ use winapi::um::memoryapi::ReclaimVirtualMemory;
+@@ -69,6 +72,78 @@ use crate::Vm;
+ use crate::VmCap;
+ use crate::VmX86_64;
+ 
++/// Enables WHP native Hyper-V synthetic processor features (Reference TSC, SynIC,
++/// synthetic timers, hypercall MSRs, frequency MSRs) before `WHvSetupPartition`.
++fn configure_synthetic_processor_features(partition: &SafePartition, apic_emulation: bool) -> bool {
++    let mut cap_banks = WHV_SYNTHETIC_PROCESSOR_FEATURES_BANKS {
++        BanksCount: 1,
++        ..Default::default()
++    };
++    let mut written_size = 0u32;
++    // SAFETY: `cap_banks` is zero-initialized with BanksCount=1 (16 bytes) matching WHP ABI.
++    let cap_res = check_whpx!(unsafe {
++        WHvGetCapability(
++            WHV_CAPABILITY_CODE_SYNTHETIC_PROCESSOR_FEATURES_BANKS,
++            &mut cap_banks as *mut _ as *mut c_void,
++            size_of::<WHV_SYNTHETIC_PROCESSOR_FEATURES_BANKS>() as UINT32,
++            &mut written_size,
++        )
++    });
++    if let Err(e) = cap_res {
++        warn!(
++            "WHP SyntheticProcessorFeaturesBanks capability unavailable ({e}); falling back to minimal Hyper-V CPUID"
++        );
++        return false;
++    }
++
++    let mut desired = WHV_SYNTH_FEATURE_HYPERVISOR_PRESENT
++        | WHV_SYNTH_FEATURE_HV1
++        | WHV_SYNTH_FEATURE_ACCESS_VP_RUNTIME_REG
++        | WHV_SYNTH_FEATURE_ACCESS_PARTITION_REFERENCE_COUNTER
++        | WHV_SYNTH_FEATURE_ACCESS_HYPERCALL_REGS
++        | WHV_SYNTH_FEATURE_ACCESS_VP_INDEX
++        | WHV_SYNTH_FEATURE_ACCESS_PARTITION_REFERENCE_TSC
++        | WHV_SYNTH_FEATURE_ACCESS_GUEST_IDLE_REG
++        | WHV_SYNTH_FEATURE_ACCESS_FREQUENCY_REGS
++        | WHV_SYNTH_FEATURE_FAST_HYPERCALL_OUTPUT;
++    if apic_emulation {
++        desired |= WHV_SYNTH_FEATURE_ACCESS_SYNIC_REGS
++            | WHV_SYNTH_FEATURE_ACCESS_SYNTHETIC_TIMER_REGS
++            | WHV_SYNTH_FEATURE_ACCESS_INTR_CTRL_REGS
++            | WHV_SYNTH_FEATURE_DIRECT_SYNTHETIC_TIMERS;
++    }
++
++    let enabled_bank0 = cap_banks.Bank0 & desired;
++    let banks = WHV_SYNTHETIC_PROCESSOR_FEATURES_BANKS {
++        BanksCount: 1,
++        Reserved0: 0,
++        Bank0: enabled_bank0,
++    };
++    // SAFETY: `partition` is an un-setup partition we own and `banks` lives for the call.
++    match check_whpx!(unsafe {
++        WHvSetPartitionProperty(
++            partition.partition,
++            WHV_PARTITION_PROPERTY_CODE_SYNTHETIC_PROCESSOR_FEATURES_BANKS,
++            &banks as *const _ as *const c_void,
++            size_of::<WHV_SYNTHETIC_PROCESSOR_FEATURES_BANKS>() as UINT32,
++        )
++    }) {
++        Ok(()) => {
++            info!(
++                "WHP native Hyper-V synthetic features enabled (bank0={:#x}, apic_emulation={})",
++                enabled_bank0, apic_emulation
++            );
++            true
++        }
++        Err(e) => {
++            warn!(
++                "WHvSetPartitionProperty(SyntheticProcessorFeaturesBanks, {enabled_bank0:#x}) failed ({e}); falling back to minimal Hyper-V CPUID"
++            );
++            false
++        }
++    }
++}
++
+ pub struct WhpxVm {
+     whpx: Whpx,
+     // reference counted, since it is shared with WhpxVcpu.
+@@ -107,37 +182,73 @@ impl WhpxVm {
+         })
+         .map_err(WhpxError::SetProcessorCount)?;
+ 
+-        // Pre-set any cpuid results in cpuid.
++        if apic_emulation && !Whpx::check_whpx_feature(WhpxFeature::LocalApicEmulation)? {
++            return Err(WhpxError::LocalApicEmulationNotSupported);
++        }
++
++        // Setup apic emulation mode before configuring Hyper-V synthetic processor features.
++        let mut property: WHV_PARTITION_PROPERTY = Default::default();
++        property.LocalApicEmulationMode = if apic_emulation {
++            // TODO(b/180966070): figure out if x2apic emulation mode is available on the host and
++            // enable it if it is.
++            WHV_X64_LOCAL_APIC_EMULATION_MODE_WHvX64LocalApicEmulationModeXApic
++        } else {
++            WHV_X64_LOCAL_APIC_EMULATION_MODE_WHvX64LocalApicEmulationModeNone
++        };
++
++        // safe because we own this partition, and the partition property is allocated on the stack.
++        check_whpx!(unsafe {
++            WHvSetPartitionProperty(
++                partition.partition,
++                WHV_PARTITION_PROPERTY_CODE_WHvPartitionPropertyCodeLocalApicEmulationMode,
++                &property as *const _ as *const c_void,
++                std::mem::size_of::<WHV_PARTITION_PROPERTY>() as UINT32,
++            )
++        })
++        .map_err(WhpxError::SetLocalApicEmulationMode)?;
++
++        let synthetic_features_enabled =
++            configure_synthetic_processor_features(&partition, apic_emulation);
++
++        // Pre-set any cpuid results in cpuid. When WHP synthetic processor features are active,
++        // avoid overriding 0x40000000..0x400000FF so WHP exposes native Hyper-V enlightenment leaves.
+         let mut cpuid_results: Vec<WHV_X64_CPUID_RESULT> = cpuid
+             .cpu_id_entries
+             .iter()
++            .filter(|entry| {
++                !synthetic_features_enabled
++                    || !(HYPERV_CPUID_VENDOR_AND_MAX_FUNCTIONS..=0x4000_00FF)
++                        .contains(&entry.function)
++            })
+             .map(WHV_X64_CPUID_RESULT::from)
+             .collect();
+ 
+-        // Leaf HYPERV_CPUID_VENDOR_AND_MAX_FUNCTIONS tells linux that it's running under Hyper-V.
+-        cpuid_results.push(WHV_X64_CPUID_RESULT {
+-            Function: HYPERV_CPUID_VENDOR_AND_MAX_FUNCTIONS,
+-            Reserved: [0u32; 3],
+-            // HYPERV_CPUID_MIN is the minimum leaf that we need to support returning to the guest
+-            Eax: HYPERV_CPUID_MIN,
+-            Ebx: u32::from_le_bytes([b'M', b'i', b'c', b'r']),
+-            Ecx: u32::from_le_bytes([b'o', b's', b'o', b'f']),
+-            Edx: u32::from_le_bytes([b't', b' ', b'H', b'v']),
+-        });
+-
+-        // HYPERV_CPUID_FEATURES leaf tells linux which Hyper-V features we support
+-        cpuid_results.push(WHV_X64_CPUID_RESULT {
+-            Function: HYPERV_CPUID_FEATURES,
+-            Reserved: [0u32; 3],
+-            // We only support frequency MSRs and the HV_ACCESS_TSC_INVARIANT feature, which means
+-            // TSC scaling/offseting is handled in hardware, not the guest.
+-            Eax: HV_ACCESS_FREQUENCY_MSRS
+-                | HV_ACCESS_TSC_INVARIANT
+-                | HV_MSR_REFERENCE_TSC_AVAILABLE,
+-            Ebx: 0,
+-            Edx: HV_FEATURE_FREQUENCY_MSRS_AVAILABLE,
+-            Ecx: 0,
+-        });
++        if !synthetic_features_enabled {
++            // Leaf HYPERV_CPUID_VENDOR_AND_MAX_FUNCTIONS tells linux that it's running under Hyper-V.
++            cpuid_results.push(WHV_X64_CPUID_RESULT {
++                Function: HYPERV_CPUID_VENDOR_AND_MAX_FUNCTIONS,
++                Reserved: [0u32; 3],
++                // HYPERV_CPUID_MIN is the minimum leaf that we need to support returning to the guest
++                Eax: HYPERV_CPUID_MIN,
++                Ebx: u32::from_le_bytes([b'M', b'i', b'c', b'r']),
++                Ecx: u32::from_le_bytes([b'o', b's', b'o', b'f']),
++                Edx: u32::from_le_bytes([b't', b' ', b'H', b'v']),
++            });
++
++            // HYPERV_CPUID_FEATURES leaf tells linux which Hyper-V features we support
++            cpuid_results.push(WHV_X64_CPUID_RESULT {
++                Function: HYPERV_CPUID_FEATURES,
++                Reserved: [0u32; 3],
++                // We only support frequency MSRs and the HV_ACCESS_TSC_INVARIANT feature, which means
++                // TSC scaling/offseting is handled in hardware, not the guest.
++                Eax: HV_ACCESS_FREQUENCY_MSRS
++                    | HV_ACCESS_TSC_INVARIANT
++                    | HV_MSR_REFERENCE_TSC_AVAILABLE,
++                Ebx: 0,
++                Edx: HV_FEATURE_FREQUENCY_MSRS_AVAILABLE,
++                Ecx: 0,
++            });
++        }
+ 
+         // safe because we own this partition, and the cpuid_results vec is local to this function.
+         check_whpx!(unsafe {
+@@ -190,31 +301,6 @@ impl WhpxVm {
+         })
+         .map_err(WhpxError::SetExtendedVmExits)?;
+ 
+-        if apic_emulation && !Whpx::check_whpx_feature(WhpxFeature::LocalApicEmulation)? {
+-            return Err(WhpxError::LocalApicEmulationNotSupported);
+-        }
+-
+-        // Setup apic emulation mode
+-        let mut property: WHV_PARTITION_PROPERTY = Default::default();
+-        property.LocalApicEmulationMode = if apic_emulation {
+-            // TODO(b/180966070): figure out if x2apic emulation mode is available on the host and
+-            // enable it if it is.
+-            WHV_X64_LOCAL_APIC_EMULATION_MODE_WHvX64LocalApicEmulationModeXApic
+-        } else {
+-            WHV_X64_LOCAL_APIC_EMULATION_MODE_WHvX64LocalApicEmulationModeNone
+-        };
+-
+-        // safe because we own this partition, and the partition property is allocated on the stack.
+-        check_whpx!(unsafe {
+-            WHvSetPartitionProperty(
+-                partition.partition,
+-                WHV_PARTITION_PROPERTY_CODE_WHvPartitionPropertyCodeLocalApicEmulationMode,
+-                &property as *const _ as *const c_void,
+-                std::mem::size_of::<WHV_PARTITION_PROPERTY>() as UINT32,
+-            )
+-        })
+-        .map_err(WhpxError::SetLocalApicEmulationMode)?;
+-
+         // safe because we own this partition
+         check_whpx!(unsafe { WHvSetupPartition(partition.partition) })
+             .map_err(WhpxError::SetupPartition)?;
+@@ -1150,4 +1236,97 @@ mod tests {
+         assert!(vm.msync_memory_region(slot, mem_size, 0).is_err());
+         assert!(vm.msync_memory_region(slot + 1, mem_size, 0).is_err());
+     }
++
++    #[test]
++    fn synthetic_processor_features_and_cpuid() {
++        use crate::VcpuExit;
++
++        if !Whpx::is_enabled() {
++            return;
++        }
++        let mut cap_banks = WHV_SYNTHETIC_PROCESSOR_FEATURES_BANKS {
++            BanksCount: 1,
++            ..Default::default()
++        };
++        let mut written = 0u32;
++        let supported = unsafe {
++            WHvGetCapability(
++                WHV_CAPABILITY_CODE_SYNTHETIC_PROCESSOR_FEATURES_BANKS,
++                &mut cap_banks as *mut _ as *mut c_void,
++                size_of::<WHV_SYNTHETIC_PROCESSOR_FEATURES_BANKS>() as UINT32,
++                &mut written,
++            )
++        } == S_OK;
++        if !supported {
++            return;
++        }
++
++        let mem =
++            GuestMemory::new(&[(GuestAddress(0), 0x1000)]).expect("failed to create guest memory");
++        let vm = new_vm(1, mem.clone());
++        let vcpu = vm.create_vcpu(0).expect("failed to create vcpu");
++
++        let mut sregs = vcpu.get_sregs().expect("get_sregs");
++        sregs.cs.base = 0;
++        sregs.cs.selector = 0;
++        sregs.ds.base = 0;
++        sregs.ds.selector = 0;
++        vcpu.set_sregs(&sregs).expect("set_sregs");
++
++        // Leaf 0x40000000 in 16-bit real mode: 66 b8 00 00 00 40 (mov eax, 0x40000000); cpuid; out 0xf4, al
++        mem.write_all_at_addr(
++            &[0x66, 0xB8, 0x00, 0x00, 0x00, 0x40, 0x0F, 0xA2, 0xE6, 0xF4],
++            GuestAddress(0),
++        )
++        .expect("write guest code");
++        let mut regs = vcpu.get_regs().expect("get_regs");
++        regs.rip = 0;
++        vcpu.set_regs(&regs).expect("set_regs");
++        let exit = vcpu.run().expect("vcpu run");
++        assert!(
++            matches!(exit, VcpuExit::Io),
++            "expected Io exit after leaf 0x40000000 cpuid, got {exit:?}"
++        );
++
++        let regs = vcpu.get_regs().expect("get_regs leaf 0x40000000");
++        assert!(
++            regs.rax as u32 >= 0x4000_0006,
++            "expected native WHP max Hyper-V leaf >= 0x40000006, got {:#x}",
++            regs.rax
++        );
++        let mut vendor = [0u8; 12];
++        vendor[0..4].copy_from_slice(&(regs.rbx as u32).to_le_bytes());
++        vendor[4..8].copy_from_slice(&(regs.rcx as u32).to_le_bytes());
++        vendor[8..12].copy_from_slice(&(regs.rdx as u32).to_le_bytes());
++        assert_eq!(&vendor, b"Microsoft Hv");
++
++        // Leaf 0x40000003: mov eax, 0x40000003; cpuid; out 0xf4, al
++        mem.write_all_at_addr(
++            &[0x66, 0xB8, 0x03, 0x00, 0x00, 0x40, 0x0F, 0xA2, 0xE6, 0xF4],
++            GuestAddress(0),
++        )
++        .expect("write guest code 0x40000003");
++        let mut regs = vcpu.get_regs().expect("get_regs");
++        regs.rip = 0;
++        vcpu.set_regs(&regs).expect("set_regs");
++        let exit = vcpu.run().expect("vcpu run");
++        assert!(
++            matches!(exit, VcpuExit::Io),
++            "expected Io exit after leaf 0x40000003 cpuid, got {exit:?}"
++        );
++
++        let regs = vcpu.get_regs().expect("get_regs leaf 0x40000003");
++        assert_ne!(
++            regs.rax as u32 & (1 << 5),
++            0,
++            "expected Hypercall MSRs privilege in 0x40000003 EAX, got {:#x}",
++            regs.rax
++        );
++        assert_ne!(
++            regs.rax as u32 & HV_MSR_REFERENCE_TSC_AVAILABLE,
++            0,
++            "expected Reference TSC privilege in 0x40000003 EAX, got {:#x}",
++            regs.rax
++        );
++    }
+ }
+diff --git a/hypervisor/src/whpx/whpx_sys.rs b/hypervisor/src/whpx/whpx_sys.rs
+index 433530056..d70c36c01 100644
+--- a/hypervisor/src/whpx/whpx_sys.rs
++++ b/hypervisor/src/whpx/whpx_sys.rs
+@@ -15,3 +15,32 @@ pub use bindings::*;
+ 
+ pub mod hyperv_tlfs;
+ pub use hyperv_tlfs::*;
++
++/// Capability code and partition property code for WHP synthetic processor features
++/// (Windows SDK 10.0.20348+ / WinHvPlatformDefs.h).
++pub const WHV_CAPABILITY_CODE_SYNTHETIC_PROCESSOR_FEATURES_BANKS: WHV_CAPABILITY_CODE = 0x0000_1008;
++pub const WHV_PARTITION_PROPERTY_CODE_SYNTHETIC_PROCESSOR_FEATURES_BANKS:
++    WHV_PARTITION_PROPERTY_CODE = 0x0000_100C;
++
++pub const WHV_SYNTH_FEATURE_HYPERVISOR_PRESENT: u64 = 1 << 0;
++pub const WHV_SYNTH_FEATURE_HV1: u64 = 1 << 1;
++pub const WHV_SYNTH_FEATURE_ACCESS_VP_RUNTIME_REG: u64 = 1 << 2;
++pub const WHV_SYNTH_FEATURE_ACCESS_PARTITION_REFERENCE_COUNTER: u64 = 1 << 3;
++pub const WHV_SYNTH_FEATURE_ACCESS_SYNIC_REGS: u64 = 1 << 4;
++pub const WHV_SYNTH_FEATURE_ACCESS_SYNTHETIC_TIMER_REGS: u64 = 1 << 5;
++pub const WHV_SYNTH_FEATURE_ACCESS_INTR_CTRL_REGS: u64 = 1 << 6;
++pub const WHV_SYNTH_FEATURE_ACCESS_HYPERCALL_REGS: u64 = 1 << 7;
++pub const WHV_SYNTH_FEATURE_ACCESS_VP_INDEX: u64 = 1 << 8;
++pub const WHV_SYNTH_FEATURE_ACCESS_PARTITION_REFERENCE_TSC: u64 = 1 << 9;
++pub const WHV_SYNTH_FEATURE_ACCESS_GUEST_IDLE_REG: u64 = 1 << 10;
++pub const WHV_SYNTH_FEATURE_ACCESS_FREQUENCY_REGS: u64 = 1 << 11;
++pub const WHV_SYNTH_FEATURE_FAST_HYPERCALL_OUTPUT: u64 = 1 << 18;
++pub const WHV_SYNTH_FEATURE_DIRECT_SYNTHETIC_TIMERS: u64 = 1 << 22;
++
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++pub struct WHV_SYNTHETIC_PROCESSOR_FEATURES_BANKS {
++    pub BanksCount: UINT32,
++    pub Reserved0: UINT32,
++    pub Bank0: UINT64,
++}

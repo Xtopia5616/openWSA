@@ -333,12 +333,16 @@ def write_boot_files(
             initrd.write(bootconfig)
         cmdline = " ".join(values_for(boot, "--cmdline") + values_for(vendor, "--vendor_cmdline")).strip()
         # Keep the cpufreq/cpuidle arguments in sync with device/openwsa_x86_64/BoardConfig.mk (ADR-0011).
+        # WHP exposes Hyper-V Reference TSC & synthetic timers (0021), so no_timer_check is not needed (ADR-0020).
         for argument in (
             "bootconfig",
-            "no_timer_check",
             "intel_pstate=disable",
             "cpuidle.off=1",
             "cpufreq.default_governor=performance",
+            # v4l2loopback options for the host camera bridge; keep in sync with BoardConfig.mk.
+            "v4l2loopback.exclusive_caps=1",
+            "v4l2loopback.video_nr=10",
+            "v4l2loopback.card_label=OpenWSA_Camera",
         ):
             if argument not in cmdline.split():
                 cmdline = f"{cmdline} {argument}".strip()

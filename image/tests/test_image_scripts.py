@@ -127,6 +127,73 @@ class VerifyModulesTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     verify_modules.main()
 
+    def _setup_manifest_tree(self, root: Path, ramdisk_extra: tuple[str, ...] = ()) -> tuple[Path, Path]:
+        """Product tree like Android 17: modules only in installed-files manifests."""
+        product_out = root / "product_out"
+        staged = root / "staged"
+        (staged / "vendor_dlkm").mkdir(parents=True)
+        product_out.mkdir()
+        for mod in ("gki_a.ko", "gki_b.ko"):
+            (staged / mod).write_bytes(make_ko_with_modinfo(self.RELEASE))
+        for mod in ("virtio_gpu.ko", "early_mod.ko"):
+            (staged / "vendor_dlkm" / mod).write_bytes(make_ko_with_modinfo(self.RELEASE))
+
+        manifests = {
+            "system_dlkm": ["gki_a.ko", "gki_b.ko"],
+            "vendor_dlkm": ["virtio_gpu.ko"],
+            "vendor-ramdisk": ["early_mod.ko", *ramdisk_extra],
+        }
+        for tag, mods in manifests.items():
+            lines = [f"{1000 + i:>12}  /{tag}/lib/modules/{mod}" for i, mod in enumerate(mods)]
+            (product_out / f"installed-files-{tag}.txt").write_text("\n".join(lines) + "\n")
+        return product_out, staged
+
+    def test_passes_with_manifest_only_partitions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            product_out, staged = self._setup_manifest_tree(Path(tmp))
+            with mock.patch("sys.argv", ["verify-modules.py", str(product_out), str(staged), self.RELEASE]):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = verify_modules.main()
+            self.assertEqual(rc, 0)
+            self.assertIn("system_dlkm 2", buf.getvalue())
+
+    def test_allows_gki_module_in_first_stage_ramdisk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            product_out, staged = self._setup_manifest_tree(Path(tmp), ramdisk_extra=("gki_a.ko",))
+            with mock.patch("sys.argv", ["verify-modules.py", str(product_out), str(staged), self.RELEASE]):
+                rc = verify_modules.main()
+            self.assertEqual(rc, 0)
+
+    def test_rejects_vendor_module_missing_from_manifest_vendor_dlkm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            product_out, staged = self._setup_manifest_tree(Path(tmp))
+            manifest = product_out / "installed-files-vendor_dlkm.txt"
+            manifest.write_text("")
+            with mock.patch("sys.argv", ["verify-modules.py", str(product_out), str(staged), self.RELEASE]):
+                with self.assertRaises(SystemExit) as ctx:
+                    verify_modules.main()
+            self.assertIn("vendor_dlkm module mismatch", str(ctx.exception))
+
+    def test_dummy_cpufreq_staged_but_not_installed_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            product_out, staged = self._setup_manifest_tree(Path(tmp))
+            (staged / "vendor_dlkm" / "dummy-cpufreq.ko").write_bytes(make_ko_with_modinfo(self.RELEASE))
+            with mock.patch("sys.argv", ["verify-modules.py", str(product_out), str(staged), self.RELEASE]):
+                rc = verify_modules.main()
+            self.assertEqual(rc, 0)
+
+    def test_dummy_cpufreq_installed_in_vendor_dlkm_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            product_out, staged = self._setup_manifest_tree(Path(tmp))
+            (staged / "vendor_dlkm" / "dummy-cpufreq.ko").write_bytes(make_ko_with_modinfo(self.RELEASE))
+            manifest = product_out / "installed-files-vendor_dlkm.txt"
+            manifest.write_text(manifest.read_text() + "     9999  /vendor_dlkm/lib/modules/dummy-cpufreq.ko\n")
+            with mock.patch("sys.argv", ["verify-modules.py", str(product_out), str(staged), self.RELEASE]):
+                with self.assertRaises(SystemExit) as ctx:
+                    verify_modules.main()
+            self.assertIn("dummy-cpufreq.ko", str(ctx.exception))
+
 
 class PrepareWhpTests(unittest.TestCase):
     RELEASE = "6.12.74-android16-6-g5d97738d6b33"
@@ -186,6 +253,180 @@ class PrepareWhpTests(unittest.TestCase):
             deps = overlay["lib/modules/modules.dep"].decode()
             self.assertIn("/lib/modules/zram.ko: /lib/modules/zsmalloc.ko", deps)
             self.assertIn("alias pci:v00001AF4d00001050* virtio_gpu", overlay["lib/modules/modules.alias"].decode())
+
+
+microg_fetch = load_module("microg_fetch", "microg/fetch.py")
+MICROG_DIR = IMAGE_DIR / "microg"
+
+
+def make_signed_apk(path: Path, cert_der: bytes, scheme_id: int = microg_fetch.SCHEME_V2) -> None:
+    """A ZIP with an APK signing block whose first signer carries one certificate."""
+    import zipfile
+
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("AndroidManifest.xml", b"\0")
+    raw = path.read_bytes()
+    eocd = raw.rfind(b"PK\x05\x06")
+    cd_offset = struct.unpack_from("<I", raw, eocd + 16)[0]
+
+    def u32(n: int) -> bytes:
+        return struct.pack("<I", n)
+
+    digests = u32(0)
+    certs = u32(len(cert_der)) + cert_der
+    signed = u32(len(digests)) + digests + u32(len(certs)) + certs
+    signer = u32(len(signed)) + signed
+    signers = u32(len(signer)) + signer
+    pair_value = u32(len(signers)) + signers
+    pair = struct.pack("<Q", 4 + len(pair_value)) + struct.pack("<I", scheme_id) + pair_value
+    block_size = len(pair) + 8 + 16
+    block = struct.pack("<Q", block_size) + pair + struct.pack("<Q", block_size) + microg_fetch.SIG_BLOCK_MAGIC
+    patched_eocd = bytearray(raw[eocd:])
+    struct.pack_into("<I", patched_eocd, 16, cd_offset + len(block))
+    path.write_bytes(raw[:cd_offset] + block + raw[cd_offset:eocd] + bytes(patched_eocd))
+
+
+class MicroGTests(unittest.TestCase):
+    def test_signing_certificate_is_read_from_v2_and_v3_blocks(self) -> None:
+        import hashlib
+
+        cert = b"0\x82fake-der-certificate"
+        for scheme in (microg_fetch.SCHEME_V2, microg_fetch.SCHEME_V3):
+            with tempfile.TemporaryDirectory() as tmp:
+                apk = Path(tmp) / "a.apk"
+                make_signed_apk(apk, cert, scheme)
+                self.assertEqual(microg_fetch.signing_cert_sha256(apk), [hashlib.sha256(cert).hexdigest()])
+
+    def test_unsigned_apk_is_rejected(self) -> None:
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = Path(tmp) / "a.apk"
+            with zipfile.ZipFile(apk, "w") as z:
+                z.writestr("AndroidManifest.xml", b"\0")
+            with self.assertRaises(microg_fetch.FetchError):
+                microg_fetch.signing_cert_sha256(apk)
+
+    def test_verify_checks_size_hash_and_certificate(self) -> None:
+        import hashlib
+
+        cert = b"0\x82fake-der-certificate"
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = Path(tmp) / "a.apk"
+            make_signed_apk(apk, cert)
+            asset = {"size": apk.stat().st_size, "sha256": microg_fetch.sha256_file(apk)}
+            good_cert = hashlib.sha256(cert).hexdigest()
+            self.assertIsNone(microg_fetch.verify(apk, asset, good_cert))
+            self.assertIn("certificate", microg_fetch.verify(apk, asset, "0" * 64))
+            self.assertIn("sha256", microg_fetch.verify(apk, dict(asset, sha256="0" * 64), good_cert))
+            self.assertIn("size", microg_fetch.verify(apk, dict(asset, size=1), good_cert))
+            self.assertEqual(microg_fetch.verify(Path(tmp) / "missing.apk", asset, good_cert), "missing")
+
+    def test_lock_and_framework_patch_pin_the_same_certificate(self) -> None:
+        import json
+
+        lock = json.loads((MICROG_DIR / "microg.lock.json").read_text(encoding="utf-8"))
+        patch = (MICROG_DIR / "patches/frameworks/base/0001-openwsa-restricted-signature-spoofing.patch").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(f'"{lock["signing_cert_sha256"]}"', patch)
+        self.assertEqual({a["package"] for a in lock["assets"]}, {"com.google.android.gms", "com.android.vending"})
+        for package in {a["package"] for a in lock["assets"]}:
+            self.assertIn(f'"{package}"', patch)
+        self.assertEqual({a["install_as"] for a in lock["assets"]}, {"GmsCore.apk", "FakeStore.apk"})
+
+    def test_integration_xml_is_well_formed_and_consistent(self) -> None:
+        import xml.etree.ElementTree as ET
+
+        integration = MICROG_DIR / "integration"
+        privapp = ET.parse(integration / "privapp-permissions-microg.xml").getroot()
+        packages = {e.get("package"): e for e in privapp.findall("privapp-permissions")}
+        self.assertEqual(set(packages), {"com.google.android.gms", "com.android.vending"})
+        for package, element in packages.items():
+            self.assertIn(
+                "android.permission.FAKE_PACKAGE_SIGNATURE",
+                [p.get("name") for p in element.findall("permission")],
+                package,
+            )
+        # FakeStore must never hold the permissions that install or remove other apps.
+        vending_granted = {p.get("name") for p in packages["com.android.vending"].findall("permission")}
+        self.assertNotIn("android.permission.INSTALL_PACKAGES", vending_granted)
+        self.assertNotIn("android.permission.DELETE_PACKAGES", vending_granted)
+
+        defaults = ET.parse(integration / "default-permissions-microg.xml").getroot()
+        self.assertEqual(
+            {e.get("package") for e in defaults.findall("exception")},
+            {"com.google.android.gms", "com.android.vending"},
+        )
+        sysconfig = ET.parse(integration / "sysconfig-microg.xml").getroot()
+        self.assertEqual(sysconfig.tag, "config")
+
+        bp = (integration / "Android.bp").read_text(encoding="utf-8")
+        for module in ("GmsCore", "FakeStore"):
+            self.assertIn(f'name: "{module}"', bp)
+        self.assertEqual(bp.count("presigned: true"), 2)
+        self.assertEqual(bp.count("system_ext_specific: true"), 5)
+        mk = (integration / "microg-prebuilts.mk").read_text(encoding="utf-8")
+        for module in ("GmsCore", "FakeStore", "privapp_permissions_org.microg",
+                       "default_permissions_org.microg", "sysconfig_org.microg"):
+            self.assertIn(module, mk)
+
+    def test_aosp17_stages_microg_and_applies_its_patch(self) -> None:
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        self.assertIn("microg/fetch.py", script)
+        self.assertIn("--no-microg", script)
+        self.assertIn("OpenWsaSignatureSpoof.java", script)
+        mk = (IMAGE_DIR / "device/openwsa_x86_64/openwsa_x86_64.mk").read_text(encoding="utf-8")
+        self.assertIn("microg/microg-prebuilts.mk", mk)
+
+    def test_preflight_failfast_compiles_the_targets_that_fail_late(self) -> None:
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        self.assertIn("--failfast", script)
+        self.assertIn("OPENWSA_PREFLIGHT_FAILFAST", script)
+        # Both compiles sit behind the flag: preflight without --failfast stays
+        # a cheap validation pass over lunch variables and the patch stack.
+        gated = script.index("preflight_failfast == 1")
+        self.assertLess(gated, script.index("m system_ext_sepolicy.cil"))
+        self.assertLess(gated, script.index("m services"))
+
+    def test_cloud_build_turns_on_failfast_preflight(self) -> None:
+        script = (IMAGE_DIR.parent / "tools" / "cloud" / "build-image.sh").read_text(encoding="utf-8")
+        self.assertIn("preflight_args+=(--failfast)", script)
+        self.assertIn('"${preflight_args[@]}"', script)
+
+
+class OverlayTests(unittest.TestCase):
+    """Resource types must match the framework's, or the overlay silently does nothing."""
+
+    OVERLAY = IMAGE_DIR / "device/openwsa_x86_64/overlay/frameworks/base"
+
+    def test_settings_provider_defaults_use_the_framework_resource_types(self) -> None:
+        import xml.etree.ElementTree as ET
+
+        root = ET.parse(self.OVERLAY / "packages/SettingsProvider/res/values/defaults.xml").getroot()
+        tags = {e.get("name"): e.tag for e in root}
+        # DatabaseHelper: res.getBoolean(R.bool.def_stay_on_while_plugged_in) ? 1 : 0
+        self.assertEqual(tags["def_stay_on_while_plugged_in"], "bool")
+        self.assertEqual(root.find("bool[@name='def_stay_on_while_plugged_in']").text, "true")
+        self.assertEqual(tags["def_screen_off_timeout"], "integer")
+
+
+class CameraStreamPolicyTests(unittest.TestCase):
+    """The agent may write /dev/video10 only through the AOSP neverallow carve-out."""
+
+    PATCH = IMAGE_DIR / "patches/system/sepolicy/0001-openwsa-agent-video-device.patch"
+    AGENT_TE = IMAGE_DIR.parent / "guest/agent/integration/sepolicy/openwsa_agent.te"
+
+    def test_patch_declares_and_excludes_the_agent_attribute(self) -> None:
+        patch = self.PATCH.read_text(encoding="utf-8")
+        self.assertIn("attribute openwsa_camera_writer_domain;", patch)
+        self.assertIn("-openwsa_camera_writer_domain", patch)
+        self.assertIn("video_device:chr_file", patch)
+
+    def test_agent_policy_opts_into_the_patch_attribute(self) -> None:
+        te = self.AGENT_TE.read_text(encoding="utf-8")
+        self.assertIn("typeattribute openwsa_agent openwsa_camera_writer_domain;", te)
+        self.assertIn("allow openwsa_agent video_device:chr_file rw_file_perms;", te)
 
 
 if __name__ == "__main__":

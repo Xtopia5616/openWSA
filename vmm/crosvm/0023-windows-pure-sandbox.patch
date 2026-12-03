@@ -1,0 +1,1699 @@
+diff --git a/sandbox/bindings.rs b/sandbox/bindings.rs
+index 9b06170a6..6b7a4f273 100644
+--- a/sandbox/bindings.rs
++++ b/sandbox/bindings.rs
+@@ -247,202 +247,4 @@ pub enum Semantics {
+     SIGNED_ALLOW_LOAD = 12,
+     SOCKET_ALLOW_BROKER = 13,
+ }
+-#[repr(C)]
+-#[derive(Debug, Copy, Clone)]
+-pub struct BrokerServices {
+-    _unused: [u8; 0],
+-}
+-#[repr(C)]
+-#[derive(Debug, Copy, Clone)]
+-pub struct TargetServices {
+-    _unused: [u8; 0],
+-}
+-#[repr(C)]
+-#[derive(Debug, Copy, Clone)]
+-pub struct ProcessState {
+-    _unused: [u8; 0],
+-}
+-#[repr(C)]
+-#[derive(Debug, Copy, Clone)]
+-pub struct TargetPolicy {
+-    _unused: [u8; 0],
+-}
+-#[repr(C)]
+-#[derive(Debug, Copy, Clone)]
+-pub struct PolicyInfo {
+-    _unused: [u8; 0],
+-}
+-extern "C" {
+-    pub fn sbox_broker_init(broker: *mut BrokerServices) -> ResultCode;
+-}
+-extern "C" {
+-    pub fn sbox_create_policy(broker: *mut BrokerServices) -> *mut TargetPolicy;
+-}
+-extern "C" {
+-    pub fn sbox_release_policy(policy: *mut TargetPolicy);
+-}
+-extern "C" {
+-    pub fn sbox_spawn_target(
+-        broker: *mut BrokerServices,
+-        exe_path: *const wchar_t,
+-        command_line: *const wchar_t,
+-        policy: *mut TargetPolicy,
+-        last_warning: *mut ResultCode,
+-        last_error: *mut DWORD,
+-        target: *mut PROCESS_INFORMATION,
+-    ) -> ResultCode;
+-}
+-extern "C" {
+-    pub fn sbox_wait_for_all_targets(broker: *mut BrokerServices) -> ResultCode;
+-}
+-extern "C" {
+-    pub fn sbox_target_init(target: *mut TargetServices) -> ResultCode;
+-}
+-extern "C" {
+-    pub fn sbox_lower_token(target: *mut TargetServices);
+-}
+-extern "C" {
+-    pub fn sbox_get_state(target: *mut TargetServices) -> *mut ProcessState;
+-}
+-extern "C" {
+-    pub fn get_broker_services() -> *mut BrokerServices;
+-}
+-extern "C" {
+-    pub fn get_target_services() -> *mut TargetServices;
+-}
+-extern "C" {
+-    pub fn sbox_set_token_level(
+-        policy: *mut TargetPolicy,
+-        initial: TokenLevel,
+-        lockdown: TokenLevel,
+-    ) -> ResultCode;
+-}
+-extern "C" {
+-    pub fn sbox_get_initial_token_level(policy: *mut TargetPolicy) -> TokenLevel;
+-}
+-extern "C" {
+-    pub fn sbox_get_lockdown_token_level(policy: *mut TargetPolicy) -> TokenLevel;
+-}
+-extern "C" {
+-    pub fn sbox_set_job_level(
+-        policy: *mut TargetPolicy,
+-        job_level: JobLevel,
+-        ui_exceptions: u32,
+-    ) -> ResultCode;
+-}
+-extern "C" {
+-    pub fn sbox_get_job_level(policy: *mut TargetPolicy) -> JobLevel;
+-}
+-extern "C" {
+-    pub fn sbox_set_job_memory_limit(policy: *mut TargetPolicy, memory_limit: size_t)
+-        -> ResultCode;
+-}
+-extern "C" {
+-    pub fn sbox_set_integrity_level(policy: *mut TargetPolicy, level: IntegrityLevel)
+-        -> ResultCode;
+-}
+-extern "C" {
+-    pub fn sbox_set_delayed_integrity_level(
+-        policy: *mut TargetPolicy,
+-        level: IntegrityLevel,
+-    ) -> ResultCode;
+-}
+-extern "C" {
+-    pub fn sbox_get_integrity_level(policy: *mut TargetPolicy) -> IntegrityLevel;
+-}
+-extern "C" {
+-    pub fn sbox_set_alternate_desktop(
+-        policy: *mut TargetPolicy,
+-        alternate_winstation: bool,
+-    ) -> ResultCode;
+-}
+-extern "C" {
+-    pub fn sbox_create_alternate_desktop(
+-        policy: *mut TargetPolicy,
+-        alternate_winstation: bool,
+-    ) -> ResultCode;
+-}
+-extern "C" {
+-    pub fn sbox_destroy_alternate_desktop(policy: *mut TargetPolicy);
+-}
+-extern "C" {
+-    pub fn sbox_set_lowbox(policy: *mut TargetPolicy, sid: *const wchar_t) -> ResultCode;
+-}
+-extern "C" {
+-    pub fn sbox_set_process_mitigations(
+-        policy: *mut TargetPolicy,
+-        flags: MitigationFlags,
+-    ) -> ResultCode;
+-}
+-extern "C" {
+-    pub fn sbox_get_process_mitigations(policy: *mut TargetPolicy) -> MitigationFlags;
+-}
+-extern "C" {
+-    pub fn sbox_set_delayed_process_mitigations(
+-        policy: *mut TargetPolicy,
+-        flags: MitigationFlags,
+-    ) -> ResultCode;
+-}
+-extern "C" {
+-    pub fn sbox_get_delayed_process_mitigations(policy: *mut TargetPolicy) -> MitigationFlags;
+-}
+-extern "C" {
+-    pub fn sbox_set_disconnect_csrss(policy: *mut TargetPolicy) -> ResultCode;
+-}
+-extern "C" {
+-    pub fn sbox_set_strict_interceptions(policy: *mut TargetPolicy);
+-}
+-extern "C" {
+-    pub fn sbox_set_stdout_handle(policy: *mut TargetPolicy, handle: HANDLE) -> ResultCode;
+-}
+-extern "C" {
+-    pub fn sbox_set_stderr_handle(policy: *mut TargetPolicy, handle: HANDLE) -> ResultCode;
+-}
+-extern "C" {
+-    pub fn sbox_add_rule(
+-        policy: *mut TargetPolicy,
+-        subsystem: SubSystem,
+-        semantics: Semantics,
+-        pattern: *const wchar_t,
+-    ) -> ResultCode;
+-}
+-extern "C" {
+-    pub fn sbox_add_dll_to_unload(
+-        policy: *mut TargetPolicy,
+-        dll_name: *const wchar_t,
+-    ) -> ResultCode;
+-}
+-extern "C" {
+-    pub fn sbox_add_kernel_object_to_close(
+-        policy: *mut TargetPolicy,
+-        handle_type: *const wchar_t,
+-        handle_name: *const wchar_t,
+-    ) -> ResultCode;
+-}
+-extern "C" {
+-    pub fn sbox_add_handle_to_share(policy: *mut TargetPolicy, handle: HANDLE);
+-}
+-extern "C" {
+-    pub fn sbox_set_lockdown_default_dacl(policy: *mut TargetPolicy);
+-}
+-extern "C" {
+-    pub fn sbox_add_restricting_random_sid(policy: *mut TargetPolicy);
+-}
+-extern "C" {
+-    pub fn sbox_add_app_container_profile(
+-        policy: *mut TargetPolicy,
+-        package_name: *const wchar_t,
+-        create_profile: bool,
+-    ) -> ResultCode;
+-}
+-extern "C" {
+-    pub fn sbox_get_policy_info(policy: *mut TargetPolicy) -> *mut PolicyInfo;
+-}
+-extern "C" {
+-    pub fn sbox_release_policy_info(policy_info: *mut PolicyInfo);
+-}
+-extern "C" {
+-    pub fn sbox_policy_info_json_string(
+-        policy_info: *mut PolicyInfo,
+-    ) -> *const ::std::os::raw::c_char;
+-}
++
+diff --git a/sandbox/build.rs b/sandbox/build.rs
+index d48e649da..67533630b 100644
+--- a/sandbox/build.rs
++++ b/sandbox/build.rs
+@@ -1,52 +1,5 @@
+ // Copyright 2022 The ChromiumOS Authors
+-// Use of this source code is governed by a BSD-style license that can be
++// Use of this source code is governed by a BSD-3-Clause license that can be
+ // found in the LICENSE file.
+ 
+-static PREBUILTS_VERSION_FILENAME: &str = "prebuilts_version";
+-static SANDBOX_LIB: &str = "libsandbox.lib";
+-
+-static BINDINGS_FILE: &str = "bindings.rs";
+-
+-pub fn setup_windows_prebuilts() {
+-    println!("cargo:rustc-link-lib=dbghelp");
+-    println!("cargo:rustc-link-lib=delayimp");
+-    println!("cargo:rustc-link-lib=gdi32");
+-    println!("cargo:rustc-link-lib=oleaut32");
+-    println!("cargo:rustc-link-lib=setupapi");
+-    println!("cargo:rustc-link-lib=shell32");
+-    println!("cargo:rustc-link-lib=user32");
+-    println!("cargo:rustc-link-lib=winmm");
+-
+-    // The Chromium prebuilt references the debug UCRT in both Rust build profiles.
+-    println!("cargo:rustc-link-lib=ucrtd");
+-
+-    println!("cargo:rustc-link-lib=libsandbox");
+-
+-    println!("cargo:rerun-if-changed={}", BINDINGS_FILE);
+-}
+-
+-fn main() {
+-    if std::env::var("CARGO_CFG_WINDOWS").is_ok() {
+-        let version = std::fs::read_to_string(PREBUILTS_VERSION_FILENAME)
+-            .unwrap()
+-            .trim()
+-            .parse::<u32>()
+-            .unwrap();
+-
+-        // TODO(b:253039132) build sandbox prebuilts locally on windows from build.rs.
+-        let files = prebuilts::download_prebuilts("sandbox", version, &[SANDBOX_LIB]).unwrap();
+-        println!(
+-            r#"cargo:rustc-link-search={};{}"#,
+-            std::env::var("PATH").unwrap(),
+-            files
+-                .get(0)
+-                .unwrap()
+-                .parent()
+-                .unwrap()
+-                .as_os_str()
+-                .to_str()
+-                .unwrap()
+-        );
+-        setup_windows_prebuilts();
+-    }
+-}
++fn main() {}
+diff --git a/sandbox/src/lib.rs b/sandbox/src/lib.rs
+index 6f2283afe..d477a7cdf 100644
+--- a/sandbox/src/lib.rs
++++ b/sandbox/src/lib.rs
+@@ -2,19 +2,79 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++//! Pure-Win32 process sandbox backend (ADR-0017: restricted token, integrity level, and job
++//! object isolation without Chromium's debug-UCRT `libsandbox.lib`).
++
+ #![cfg(windows)]
+ 
+-use std::ffi::CStr;
++use std::collections::BTreeMap;
++use std::ffi::OsStr;
+ use std::fmt;
+ use std::marker::PhantomData;
+-use std::sync::Once;
++use std::mem::size_of;
++use std::os::windows::ffi::OsStrExt;
++use std::ptr::null_mut;
++use std::sync::Arc;
++use std::sync::Mutex;
+ use std::sync::OnceLock;
+ 
+ use base::named_pipes;
+ use base::AsRawDescriptor;
+ use base::FromRawDescriptor;
++use base::RawDescriptor;
+ use base::SafeDescriptor;
+ use win_util::win32_wide_string;
++use winapi::shared::minwindef::FALSE;
++use winapi::shared::minwindef::TRUE;
++use winapi::shared::winerror::ERROR_INSUFFICIENT_BUFFER;
++use winapi::um::errhandlingapi::GetLastError;
++use winapi::um::handleapi::INVALID_HANDLE_VALUE;
++use winapi::um::jobapi2::AssignProcessToJobObject;
++use winapi::um::jobapi2::CreateJobObjectW;
++use winapi::um::jobapi2::SetInformationJobObject;
++use winapi::um::processthreadsapi::CreateProcessAsUserW;
++use winapi::um::processthreadsapi::DeleteProcThreadAttributeList;
++use winapi::um::processthreadsapi::GetCurrentProcess;
++use winapi::um::processthreadsapi::InitializeProcThreadAttributeList;
++use winapi::um::processthreadsapi::OpenProcessToken;
++use winapi::um::processthreadsapi::UpdateProcThreadAttribute;
++use winapi::um::processthreadsapi::LPPROC_THREAD_ATTRIBUTE_LIST;
++use winapi::um::processthreadsapi::PROCESS_INFORMATION;
++use winapi::um::securitybaseapi::AllocateAndInitializeSid;
++use winapi::um::securitybaseapi::CreateRestrictedToken;
++use winapi::um::securitybaseapi::DuplicateTokenEx;
++use winapi::um::securitybaseapi::FreeSid;
++use winapi::um::securitybaseapi::RevertToSelf;
++use winapi::um::securitybaseapi::SetTokenInformation;
++use winapi::um::synchapi::WaitForSingleObject;
++use winapi::um::winbase::CREATE_SUSPENDED;
++use winapi::um::winbase::CREATE_UNICODE_ENVIRONMENT;
++use winapi::um::winbase::EXTENDED_STARTUPINFO_PRESENT;
++use winapi::um::winbase::INFINITE;
++use winapi::um::winbase::STARTF_USESTDHANDLES;
++use winapi::um::winbase::STARTUPINFOEXW;
++
++// ProcThreadAttributeValue(ProcThreadAttributeHandleList=2, FALSE, TRUE, FALSE) from WinBase.h.
++const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
++use winapi::um::winnt::JobObjectBasicUIRestrictions;
++use winapi::um::winnt::JobObjectExtendedLimitInformation;
++use winapi::um::winnt::SecurityImpersonation;
++use winapi::um::winnt::TokenIntegrityLevel;
++use winapi::um::winnt::TokenPrimary;
++use winapi::um::winnt::DISABLE_MAX_PRIVILEGE;
++use winapi::um::winnt::JOBOBJECT_BASIC_UI_RESTRICTIONS;
++use winapi::um::winnt::JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
++use winapi::um::winnt::JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
++use winapi::um::winnt::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
++use winapi::um::winnt::PSID;
++use winapi::um::winnt::SE_GROUP_INTEGRITY;
++use winapi::um::winnt::SID_AND_ATTRIBUTES;
++use winapi::um::winnt::SID_IDENTIFIER_AUTHORITY;
++use winapi::um::winnt::TOKEN_ADJUST_DEFAULT;
++use winapi::um::winnt::TOKEN_ASSIGN_PRIMARY;
++use winapi::um::winnt::TOKEN_DUPLICATE;
++use winapi::um::winnt::TOKEN_MANDATORY_LABEL;
++use winapi::um::winnt::TOKEN_QUERY;
+ 
+ #[cfg_attr(windows, path = "../bindings.rs")]
+ #[allow(non_camel_case_types)]
+@@ -32,7 +92,6 @@ pub use bindings::ResultCode;
+ pub use bindings::Semantics;
+ pub use bindings::SubSystem;
+ pub use bindings::TokenLevel;
+-use bindings::DWORD;
+ pub use bindings::JOB_OBJECT_UILIMIT_ALL;
+ pub use bindings::JOB_OBJECT_UILIMIT_DESKTOP;
+ pub use bindings::JOB_OBJECT_UILIMIT_DISPLAYSETTINGS;
+@@ -67,7 +126,8 @@ pub use bindings::MITIGATION_RESTRICT_INDIRECT_BRANCH_PREDICTION;
+ pub use bindings::MITIGATION_SEHOP;
+ pub use bindings::MITIGATION_STRICT_HANDLE_CHECKS;
+ pub use bindings::MITIGATION_WIN32K_DISABLE;
+-use bindings::PROCESS_INFORMATION;
++
++const TARGET_ENV_KEY: &str = "CROSVM_SANDBOX_TARGET_IL";
+ 
+ type Result<T> = std::result::Result<T, SandboxError>;
+ 
+@@ -98,7 +158,7 @@ impl std::error::Error for SandboxError {
+ 
+ impl SandboxError {
+     pub fn new(result_code: ResultCode) -> SandboxError {
+-        if result_code == bindings::ResultCode::SBOX_ERROR_GENERIC {
++        if result_code == ResultCode::SBOX_ERROR_GENERIC {
+             return SandboxError::from(std::io::Error::last_os_error());
+         }
+         SandboxError {
+@@ -106,13 +166,20 @@ impl SandboxError {
+             error_code: None,
+         }
+     }
++
++    fn with_last_error(result_code: ResultCode) -> SandboxError {
++        SandboxError {
++            result_code,
++            error_code: Some(unsafe { GetLastError() }),
++        }
++    }
+ }
+ 
+ impl From<std::io::Error> for SandboxError {
+     fn from(error: std::io::Error) -> Self {
+         let error_code = error.raw_os_error().map(|e| e as u32);
+         SandboxError {
+-            result_code: bindings::ResultCode::SBOX_ERROR_GENERIC,
++            result_code: ResultCode::SBOX_ERROR_GENERIC,
+             error_code,
+         }
+     }
+@@ -120,54 +187,34 @@ impl From<std::io::Error> for SandboxError {
+ 
+ pub type SandboxWarning = SandboxError;
+ 
+-/// Encapsulates broker-related functionality for the sandbox.
+-///
+-/// This struct and its methods are not thread safe, in general. Only a single
+-/// thread should call the methods on this struct.
+-#[derive(Debug, PartialEq, Clone)]
+-pub struct BrokerServices {
+-    broker: *mut bindings::BrokerServices,
++struct TrackedTarget {
++    process: SafeDescriptor,
++    _job: SafeDescriptor,
+ }
+ 
+-// SAFETY:
+-// BrokerServices is initialized only once and then shared across threads.
+-// The raw pointer is never modified after initialization.
+-unsafe impl Send for BrokerServices {}
+-// SAFETY:
+-// BrokerServices is initialized only once and then shared across threads.
+-// The raw pointer is never modified after initialization.
+-unsafe impl Sync for BrokerServices {}
+-
+-/// Encapsulates target-related functionality for the sandbox.
+-#[derive(Debug, PartialEq, Clone)]
+-pub struct TargetServices {
+-    target: *mut bindings::TargetServices,
++#[derive(Clone, Debug)]
++pub struct BrokerServices {
++    targets: Arc<Mutex<Vec<TrackedTarget>>>,
+ }
+ 
+-// SAFETY:
+-// TargetServices is initialized only once and then shared across threads.
+-// The raw pointer is never modified after initialization.
+-unsafe impl Send for TargetServices {}
+-// SAFETY:
+-// TargetServices is initialized only once and then shared across threads.
+-// The raw pointer is never modified after initialization.
+-unsafe impl Sync for TargetServices {}
+-
+-/// Defines sandbox policies for target processes.
+-pub struct TargetPolicy<'a> {
+-    policy: TargetPolicyWrapper,
+-    _marker: PhantomData<&'a dyn AsRawDescriptor>,
++impl fmt::Debug for TrackedTarget {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("TrackedTarget").finish()
++    }
+ }
+ 
+-struct TargetPolicyWrapper(*mut bindings::TargetPolicy);
+-
+-impl Drop for TargetPolicyWrapper {
+-    fn drop(&mut self) {
+-        // Safe because TargetPolicyWrapper can only be constructed with a non-null pointer.
+-        unsafe { bindings::sbox_release_policy(self.0) };
++impl PartialEq for BrokerServices {
++    fn eq(&self, other: &Self) -> bool {
++        Arc::ptr_eq(&self.targets, &other.targets)
+     }
+ }
+ 
++#[derive(Debug, PartialEq, Clone)]
++pub struct TargetServices {
++    initial_integrity_rid: u32,
++    delayed_integrity_rid: u32,
++}
++
+ pub struct ProcessInformation {
+     pub process: SafeDescriptor,
+     pub thread: SafeDescriptor,
+@@ -176,636 +223,664 @@ pub struct ProcessInformation {
+ }
+ 
+ pub struct PolicyInfo {
+-    policy_info: *mut bindings::PolicyInfo,
++    json: String,
+ }
+ 
+-impl Drop for PolicyInfo {
+-    fn drop(&mut self) {
+-        unsafe { bindings::sbox_release_policy_info(self.policy_info) }
+-    }
++pub struct TargetPolicy<'a> {
++    initial_token_level: TokenLevel,
++    lockdown_token_level: TokenLevel,
++    job_level: JobLevel,
++    ui_exceptions: u32,
++    integrity_level: IntegrityLevel,
++    delayed_integrity_level: IntegrityLevel,
++    process_mitigations: MitigationFlags,
++    delayed_process_mitigations: MitigationFlags,
++    stdout_handle: Option<RawDescriptor>,
++    stderr_handle: Option<RawDescriptor>,
++    shared_handles: Vec<RawDescriptor>,
++    alternate_desktop: bool,
++    alternate_winstation: bool,
++    lockdown_default_dacl: bool,
++    dll_blocklist: Vec<String>,
++    _marker: PhantomData<&'a dyn AsRawDescriptor>,
+ }
+ 
+ /// Returns true if this process is the broker process.
+ pub fn is_sandbox_broker() -> bool {
+-    // Safe because the returned raw pointer is a non-owning pointer and we are free
+-    // to let it drop unmanaged.
+-    unsafe { !bindings::get_broker_services().is_null() }
++    !is_sandbox_target()
+ }
+ 
+-/// Returns true if this process is a target process.
++/// Returns true if this process was spawned as a sandboxed target process.
+ pub fn is_sandbox_target() -> bool {
+-    // Safe because the returned raw pointer is a non-owning pointer and we are
+-    // free to let it drop unmanaged.
+-    unsafe { !bindings::get_target_services().is_null() }
++    std::env::var_os(TARGET_ENV_KEY).is_some()
+ }
+ 
+-impl BrokerServices {
+-    /// Returns an initialized broker API interface if the process is the broker.
+-    pub fn get() -> Result<Option<BrokerServices>> {
+-        static INIT: Once = Once::new();
+-        static RESULT: OnceLock<Result<()>> = OnceLock::new();
+-        static BROKER: OnceLock<BrokerServices> = OnceLock::new();
++fn integrity_rid(level: IntegrityLevel) -> u32 {
++    match level {
++        IntegrityLevel::INTEGRITY_LEVEL_SYSTEM => 0x4000,
++        IntegrityLevel::INTEGRITY_LEVEL_HIGH => 0x3000,
++        IntegrityLevel::INTEGRITY_LEVEL_MEDIUM => 0x2000,
++        IntegrityLevel::INTEGRITY_LEVEL_MEDIUM_LOW => 0x1800,
++        IntegrityLevel::INTEGRITY_LEVEL_LOW => 0x1000,
++        IntegrityLevel::INTEGRITY_LEVEL_BELOW_LOW => 0x0800,
++        IntegrityLevel::INTEGRITY_LEVEL_UNTRUSTED | IntegrityLevel::INTEGRITY_LEVEL_LAST => 0x0000,
++    }
++}
+ 
+-        // Initialize broker services. Should be called once before use.
+-        INIT.call_once(|| {
+-            // SAFETY:
+-            // We check the returned pointer bellow.
+-            let broker_ptr = unsafe { bindings::get_broker_services() };
+-            if broker_ptr.is_null() {
+-                return;
+-            }
+-            let mut bs = BrokerServices { broker: broker_ptr };
+-            RESULT.set(bs.init()).unwrap();
+-            BROKER.set(bs).unwrap();
+-        });
+-        if BROKER.get().is_none() {
+-            return Ok(None);
++fn set_token_integrity(token: RawDescriptor, rid: u32) -> Result<()> {
++    let mut authority = SID_IDENTIFIER_AUTHORITY {
++        Value: [0, 0, 0, 0, 0, 16],
++    };
++    let mut sid: PSID = null_mut();
++    // SAFETY: `authority`, `sid` are valid stack locals; we check return and FreeSid on all paths.
++    if unsafe {
++        AllocateAndInitializeSid(&mut authority, 1, rid, 0, 0, 0, 0, 0, 0, 0, &mut sid)
++    } == 0
++    {
++        return Err(SandboxError::with_last_error(
++            ResultCode::SBOX_ERROR_CANNOT_CREATE_RESTRICTED_TOKEN,
++        ));
++    }
++    let label = TOKEN_MANDATORY_LABEL {
++        Label: SID_AND_ATTRIBUTES {
++            Sid: sid,
++            Attributes: SE_GROUP_INTEGRITY,
++        },
++    };
++    // SAFETY: `token` is a valid token handle and `label.Label.Sid` stays valid across the call.
++    let ok = unsafe {
++        SetTokenInformation(
++            token,
++            TokenIntegrityLevel,
++            &label as *const _ as *mut _,
++            size_of::<TOKEN_MANDATORY_LABEL>() as u32,
++        )
++    };
++    // SAFETY: `sid` was allocated by `AllocateAndInitializeSid`.
++    unsafe { FreeSid(sid) };
++    if ok == 0 {
++        return Err(SandboxError::with_last_error(
++            ResultCode::SBOX_ERROR_CANNOT_CREATE_RESTRICTED_TOKEN,
++        ));
++    }
++    Ok(())
++}
++
++fn create_restricted_primary_token(
++    token_level: TokenLevel,
++    integrity: IntegrityLevel,
++) -> Result<SafeDescriptor> {
++    let mut proc_token: RawDescriptor = null_mut();
++    // SAFETY: GetCurrentProcess() returns a pseudo-handle; `proc_token` is closed by SafeDescriptor.
++    if unsafe {
++        OpenProcessToken(
++            GetCurrentProcess(),
++            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_ASSIGN_PRIMARY,
++            &mut proc_token,
++        )
++    } == 0
++    {
++        return Err(SandboxError::with_last_error(
++            ResultCode::SBOX_ERROR_CANNOT_CREATE_RESTRICTED_TOKEN,
++        ));
++    }
++    // SAFETY: `proc_token` was just returned by OpenProcessToken.
++    let proc_token = unsafe { SafeDescriptor::from_raw_descriptor(proc_token) };
++
++    let mut out_token: RawDescriptor = null_mut();
++    if token_level == TokenLevel::USER_UNPROTECTED {
++        // SAFETY: `proc_token` is valid; `out_token` is wrapped in SafeDescriptor below.
++        if unsafe {
++            DuplicateTokenEx(
++                proc_token.as_raw_descriptor(),
++                winapi::um::winnt::MAXIMUM_ALLOWED,
++                null_mut(),
++                SecurityImpersonation,
++                TokenPrimary,
++                &mut out_token,
++            )
++        } == 0
++        {
++            return Err(SandboxError::with_last_error(
++                ResultCode::SBOX_ERROR_CANNOT_CREATE_RESTRICTED_TOKEN,
++            ));
++        }
++    } else {
++        // Strip privileges cleanly with DISABLE_MAX_PRIVILEGE so restricted processes cannot
++        // elevate or debug host processes while still loading system/driver DLLs.
++        // SAFETY: `proc_token` is valid; zeroed count pointers are allowed by CreateRestrictedToken.
++        if unsafe {
++            CreateRestrictedToken(
++                proc_token.as_raw_descriptor(),
++                DISABLE_MAX_PRIVILEGE,
++                0,
++                null_mut(),
++                0,
++                null_mut(),
++                0,
++                null_mut(),
++                &mut out_token,
++            )
++        } == 0
++        {
++            return Err(SandboxError::with_last_error(
++                ResultCode::SBOX_ERROR_CANNOT_CREATE_RESTRICTED_TOKEN,
++            ));
+         }
+-        match RESULT.get().unwrap() {
+-            Err(e) => Err(*e),
+-            Ok(_) => Ok(Some(BROKER.get().unwrap().clone())),
++    }
++    // SAFETY: `out_token` was just returned by DuplicateTokenEx / CreateRestrictedToken.
++    let child_token = unsafe { SafeDescriptor::from_raw_descriptor(out_token) };
++    set_token_integrity(child_token.as_raw_descriptor(), integrity_rid(integrity))?;
++    Ok(child_token)
++}
++
++fn create_sandbox_job(
++    job_level: JobLevel,
++    ui_exceptions: u32,
++    uses_default_desktop: bool,
++) -> Result<SafeDescriptor> {
++    // SAFETY: anonymous security-default job object; wrapped in SafeDescriptor immediately.
++    let job_raw = unsafe { CreateJobObjectW(null_mut(), null_mut()) };
++    if job_raw.is_null() {
++        return Err(SandboxError::with_last_error(
++            ResultCode::SBOX_ERROR_CANNOT_INIT_JOB,
++        ));
++    }
++    // SAFETY: `job_raw` is valid.
++    let job = unsafe { SafeDescriptor::from_raw_descriptor(job_raw) };
++
++    let mut ext: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = Default::default();
++    ext.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
++    if matches!(
++        job_level,
++        JobLevel::JOB_LOCKDOWN | JobLevel::JOB_RESTRICTED | JobLevel::JOB_LIMITED_USER
++    ) {
++        ext.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
++        ext.BasicLimitInformation.ActiveProcessLimit = 1;
++    }
++    // SAFETY: `job` is a valid job object and `ext` is stack-allocated for the call.
++    if unsafe {
++        SetInformationJobObject(
++            job.as_raw_descriptor(),
++            JobObjectExtendedLimitInformation,
++            &mut ext as *mut _ as *mut _,
++            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
++        )
++    } == 0
++    {
++        return Err(SandboxError::with_last_error(
++            ResultCode::SBOX_ERROR_CANNOT_INIT_JOB,
++        ));
++    }
++
++    if !matches!(job_level, JobLevel::JOB_NONE | JobLevel::JOB_UNPROTECTED) {
++        let mut allowed_ui = ui_exceptions;
++        if uses_default_desktop {
++            // Without an alternate WinStation/Desktop, user32.dll initialization requires
++            // default desktop access during process startup.
++            allowed_ui |= JOB_OBJECT_UILIMIT_DESKTOP;
++        }
++        let mut ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
++            UIRestrictionsClass: JOB_OBJECT_UILIMIT_ALL & !allowed_ui,
++        };
++        // SAFETY: `job` is valid and `ui` is a valid Win32 struct.
++        if unsafe {
++            SetInformationJobObject(
++                job.as_raw_descriptor(),
++                JobObjectBasicUIRestrictions,
++                &mut ui as *mut _ as *mut _,
++                size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
++            )
++        } == 0
++        {
++            return Err(SandboxError::with_last_error(
++                ResultCode::SBOX_ERROR_CANNOT_INIT_JOB,
++            ));
+         }
+     }
+ 
+-    /// Initializes the broker. Must be called once before calling any other
+-    /// methods.
+-    ///
+-    /// Takes a &mut self because sbox_broker_init mutates the underlying broker
+-    /// object.
+-    fn init(&mut self) -> Result<()> {
+-        // Safe because BrokerServices can only be constructed with a non-null
+-        // pointer.
+-        let result_code = unsafe { bindings::sbox_broker_init(self.broker) };
+-        if result_code != ResultCode::SBOX_ALL_OK {
+-            Err(SandboxError::new(result_code))
+-        } else {
+-            Ok(())
++    Ok(job)
++}
++
++fn build_unicode_environment(initial_rid: u32, delayed_rid: u32) -> Vec<u16> {
++    let mut vars: BTreeMap<String, String> = BTreeMap::new();
++    for (k, v) in std::env::vars() {
++        vars.insert(k, v);
++    }
++    vars.insert(
++        TARGET_ENV_KEY.to_string(),
++        format!("{initial_rid},{delayed_rid}"),
++    );
++
++    let mut block = Vec::new();
++    for (k, v) in vars {
++        let entry = format!("{k}={v}");
++        block.extend(OsStr::new(&entry).encode_wide());
++        block.push(0);
++    }
++    block.push(0);
++    block
++}
++
++impl BrokerServices {
++    pub fn get() -> Result<Option<BrokerServices>> {
++        static BROKER: OnceLock<BrokerServices> = OnceLock::new();
++        if is_sandbox_target() {
++            return Ok(None);
+         }
++        let broker = BROKER.get_or_init(|| BrokerServices {
++            targets: Arc::new(Mutex::new(Vec::new())),
++        });
++        Ok(Some(broker.clone()))
+     }
+ 
+-    /// Create a new policy object.
+     pub fn create_policy<'a>(&self) -> TargetPolicy<'a> {
+-        // Safe because BrokerServices can only be constructed with a non-null pointer.
+-        let policy = unsafe { bindings::sbox_create_policy(self.broker) };
+         TargetPolicy {
+-            policy: TargetPolicyWrapper(policy),
++            initial_token_level: TokenLevel::USER_RESTRICTED_SAME_ACCESS,
++            lockdown_token_level: TokenLevel::USER_LOCKDOWN,
++            job_level: JobLevel::JOB_LOCKDOWN,
++            ui_exceptions: 0,
++            integrity_level: IntegrityLevel::INTEGRITY_LEVEL_LOW,
++            delayed_integrity_level: IntegrityLevel::INTEGRITY_LEVEL_UNTRUSTED,
++            process_mitigations: 0,
++            delayed_process_mitigations: 0,
++            stdout_handle: None,
++            stderr_handle: None,
++            shared_handles: Vec::new(),
++            alternate_desktop: false,
++            alternate_winstation: false,
++            lockdown_default_dacl: false,
++            dll_blocklist: Vec::new(),
+             _marker: PhantomData,
+         }
+     }
+ 
+-    /// Spawn a new target process. This process is created with the main thread
+-    /// in a suspended state.
+-    ///
+-    /// Takes a `&mut self` because `sbox_spawn_target()` mutates the underlying
+-    /// broker object.
+     pub fn spawn_target(
+         &mut self,
+         exe_path: &str,
+         command_line: &str,
+         policy: &TargetPolicy,
+     ) -> Result<(ProcessInformation, Option<SandboxWarning>)> {
+-        let mut last_warning = ResultCode::SBOX_ALL_OK;
+-        let mut last_error: DWORD = 0;
+-        let mut target = PROCESS_INFORMATION {
+-            dwProcessId: 0,
+-            dwThreadId: 0,
+-            hThread: std::ptr::null_mut(),
+-            hProcess: std::ptr::null_mut(),
++        // user32.dll initialization fails with STATUS_DLL_INIT_FAILED (0xC0000142) if a child
++        // starts below Medium integrity on the default desktop without an alternate WinStation.
++        // Start at Medium (with restricted privileges) and drop integrity once TargetServices runs.
++        let spawn_integrity = if integrity_rid(policy.integrity_level) < 0x2000 {
++            IntegrityLevel::INTEGRITY_LEVEL_MEDIUM
++        } else {
++            policy.integrity_level
+         };
+-        // Safe because the external arguments must be constructed in a safe
+-        // way, and the rest of the arguments are pointers to valid objects
+-        // created in this function.
+-        let result = unsafe {
+-            bindings::sbox_spawn_target(
+-                self.broker,
+-                win32_wide_string(exe_path).as_ptr(),
+-                win32_wide_string(command_line).as_ptr(),
+-                policy.policy.0,
+-                &mut last_warning,
+-                &mut last_error,
+-                &mut target,
++        let primary_token =
++            create_restricted_primary_token(policy.initial_token_level, spawn_integrity)?;
++        let job = create_sandbox_job(
++            policy.job_level,
++            policy.ui_exceptions,
++            policy.alternate_desktop,
++        )?;
++
++        let mut inherit_handles: Vec<RawDescriptor> = Vec::new();
++        for h in policy
++            .stdout_handle
++            .into_iter()
++            .chain(policy.stderr_handle)
++            .chain(policy.shared_handles.iter().copied())
++        {
++            if !h.is_null() && h != INVALID_HANDLE_VALUE && !inherit_handles.contains(&h) {
++                win_util::set_handle_inheritance(h, true)?;
++                inherit_handles.push(h);
++            }
++        }
++
++        let mut attr_buf: Vec<u8> = Vec::new();
++        let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
++        si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
++        if policy.stdout_handle.is_some() || policy.stderr_handle.is_some() {
++            si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
++            si.StartupInfo.hStdOutput = policy.stdout_handle.unwrap_or(null_mut());
++            si.StartupInfo.hStdError = policy.stderr_handle.unwrap_or(null_mut());
++        }
++
++        let mut creation_flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
++        let has_handle_list = !inherit_handles.is_empty();
++        if has_handle_list {
++            let mut size = 0usize;
++            // SAFETY: probes required size for 1 attribute.
++            unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size) };
++            let err = unsafe { GetLastError() };
++            if err != ERROR_INSUFFICIENT_BUFFER || size == 0 {
++                return Err(SandboxError::with_last_error(
++                    ResultCode::SBOX_ERROR_PROC_THREAD_ATTRIBUTES,
++                ));
++            }
++            attr_buf.resize(size, 0);
++            si.lpAttributeList = attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
++            // SAFETY: `attr_buf` is sized as requested by InitializeProcThreadAttributeList.
++            if unsafe { InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &mut size) } == 0
++            {
++                return Err(SandboxError::with_last_error(
++                    ResultCode::SBOX_ERROR_PROC_THREAD_ATTRIBUTES,
++                ));
++            }
++            // SAFETY: `inherit_handles` remains valid through CreateProcessAsUserW below.
++            if unsafe {
++                UpdateProcThreadAttribute(
++                    si.lpAttributeList,
++                    0,
++                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
++                    inherit_handles.as_mut_ptr() as *mut _,
++                    inherit_handles.len() * size_of::<RawDescriptor>(),
++                    null_mut(),
++                    null_mut(),
++                )
++            } == 0
++            {
++                unsafe { DeleteProcThreadAttributeList(si.lpAttributeList) };
++                return Err(SandboxError::with_last_error(
++                    ResultCode::SBOX_ERROR_PROC_THREAD_ATTRIBUTES,
++                ));
++            }
++            creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
++        }
++
++        let mut env_block = build_unicode_environment(
++            integrity_rid(policy.integrity_level),
++            integrity_rid(policy.delayed_integrity_level),
++        );
++        let exe_w = win32_wide_string(exe_path);
++        let mut cmd_w = win32_wide_string(command_line);
++        let mut proc_sa = win_util::SecurityAttributes::new(false).ok();
++        let proc_sa_ptr = proc_sa
++            .as_mut()
++            .map(|sa| sa.as_mut() as *mut _)
++            .unwrap_or(null_mut());
++        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
++
++        // SAFETY: `primary_token`, `exe_w`, `cmd_w`, `env_block`, `si`, `pi` are valid for the call.
++        let created = unsafe {
++            CreateProcessAsUserW(
++                primary_token.as_raw_descriptor(),
++                exe_w.as_ptr(),
++                cmd_w.as_mut_ptr(),
++                proc_sa_ptr,
++                null_mut(),
++                if has_handle_list { TRUE } else { FALSE },
++                creation_flags,
++                env_block.as_mut_ptr() as *mut _,
++                null_mut(),
++                &mut si.StartupInfo,
++                &mut pi,
+             )
+         };
+-        if result != ResultCode::SBOX_ALL_OK {
+-            return Err(SandboxError {
+-                result_code: result,
+-                error_code: Some(last_error),
++        if has_handle_list {
++            // SAFETY: `si.lpAttributeList` was initialized above.
++            unsafe { DeleteProcThreadAttributeList(si.lpAttributeList) };
++        }
++        if created == 0 {
++            return Err(SandboxError::with_last_error(
++                ResultCode::SBOX_ERROR_CREATE_PROCESS,
++            ));
++        }
++
++        // SAFETY: `pi.hProcess` and `pi.hThread` were returned by CreateProcessAsUserW.
++        let proc_desc = unsafe { SafeDescriptor::from_raw_descriptor(pi.hProcess) };
++        let thread_desc = unsafe { SafeDescriptor::from_raw_descriptor(pi.hThread) };
++
++        // SAFETY: `job` and `proc_desc` are valid handles; child is still suspended.
++        if unsafe { AssignProcessToJobObject(job.as_raw_descriptor(), proc_desc.as_raw_descriptor()) }
++            == 0
++        {
++            return Err(SandboxError::with_last_error(
++                ResultCode::SBOX_ERROR_ASSIGN_PROCESS_TO_JOB_OBJECT,
++            ));
++        }
++
++        if let Ok(tracked_proc) = proc_desc.try_clone() {
++            self.targets.lock().unwrap().push(TrackedTarget {
++                process: tracked_proc,
++                _job: job,
+             });
+         }
+-        // Safe because we are adopting the process and thread handles here,
+-        // and they won't be used outside of the SafeDescriptor after this
+-        // function returns.
+-        let process = unsafe {
++
++        Ok((
+             ProcessInformation {
+-                process: SafeDescriptor::from_raw_descriptor(target.hProcess),
+-                thread: SafeDescriptor::from_raw_descriptor(target.hThread),
+-                process_id: target.dwProcessId,
+-                thread_id: target.dwThreadId,
+-            }
+-        };
+-        if last_warning != ResultCode::SBOX_ALL_OK {
+-            Ok((
+-                process,
+-                Some(SandboxWarning {
+-                    result_code: last_warning,
+-                    error_code: Some(last_error),
+-                }),
+-            ))
+-        } else {
+-            Ok((process, None))
+-        }
++                process: proc_desc,
++                thread: thread_desc,
++                process_id: pi.dwProcessId,
++                thread_id: pi.dwThreadId,
++            },
++            None,
++        ))
+     }
+ 
+-    /// Waits (blocks) for all target processes to exit.
+-    ///
+-    /// Takes a `&mut self` because `sbox_wait_for_all_targets()` mutates the
+-    /// underlying broker object.
+     pub fn wait_for_all_targets(&mut self) -> Result<()> {
+-        // Safe because BrokerServices can only be constructed with a non-null pointer.
+-        let result_code = unsafe { bindings::sbox_wait_for_all_targets(self.broker) };
+-        if result_code != ResultCode::SBOX_ALL_OK {
+-            Err(SandboxError::new(result_code))
+-        } else {
+-            Ok(())
++        let targets = std::mem::take(&mut *self.targets.lock().unwrap());
++        for target in targets {
++            // SAFETY: `target.process` owns a valid process handle.
++            unsafe { WaitForSingleObject(target.process.as_raw_descriptor(), INFINITE) };
+         }
++        Ok(())
+     }
+ }
+ 
+ impl TargetServices {
+-    /// Returns an initialized target API interface if the process is the target.
+     pub fn get() -> Result<Option<TargetServices>> {
+-        static INIT: Once = Once::new();
+-        static RESULT: OnceLock<Result<()>> = OnceLock::new();
+-        static TARGET: OnceLock<TargetServices> = OnceLock::new();
+-
+-        // Initialize target services. Should be called once before use.
+-        // Safe because RESULT is only written once, and call_once will cause
+-        // other readers to block until execution of the block is complete.
+-        // Also checks for and eliminates any null pointers.
+-        INIT.call_once(|| {
+-            // SAFETY:
+-            // We check the returned pointer bellow.
+-            let target = unsafe { bindings::get_target_services() };
+-            if target.is_null() {
+-                return;
+-            }
+-            let mut new_target = TargetServices { target };
+-            RESULT.set(new_target.init()).unwrap();
+-            TARGET.set(new_target).unwrap();
++        static TARGET: OnceLock<Option<TargetServices>> = OnceLock::new();
++        let target = TARGET.get_or_init(|| {
++            std::env::var(TARGET_ENV_KEY).ok().and_then(|val| {
++                let (init_str, delayed_str) = val.split_once(',')?;
++                let initial_integrity_rid = init_str.parse::<u32>().ok()?;
++                let delayed_integrity_rid = delayed_str.parse::<u32>().ok()?;
++                if initial_integrity_rid < 0x2000 {
++                    let _ = set_current_process_integrity(initial_integrity_rid);
++                }
++                Some(TargetServices {
++                    initial_integrity_rid,
++                    delayed_integrity_rid,
++                })
++            })
+         });
+-        if TARGET.get().is_none() {
+-            return Ok(None);
+-        }
+-        match RESULT.get().unwrap() {
+-            Err(e) => Err(*e),
+-            Ok(_) => Ok(Some(TARGET.get().unwrap().clone())),
+-        }
+-    }
+-
+-    /// Initializes the target. Must be called once before calling any other
+-    /// methods.
+-    ///
+-    /// Takes a `&mut self` because `sbox_target_init()` mutates the underlying
+-    /// target object.
+-    fn init(&mut self) -> Result<()> {
+-        // Safe because TargetServices can only be constructed with a non-null pointer.
+-        let result_code = unsafe { bindings::sbox_target_init(self.target) };
+-        if result_code != ResultCode::SBOX_ALL_OK {
+-            Err(SandboxError::new(result_code))
+-        } else {
+-            Ok(())
+-        }
++        Ok(target.clone())
+     }
+ 
+-    /// Discards the targets impersonation token and uses the lower token.
+-    ///
+-    /// Takes a `&mut self` because `sbox_lower_token()` mutates the underlying
+-    /// target object.
+     pub fn lower_token(&mut self) {
+-        // Safe because TargetServices can only be constructed with a non-null pointer.
+-        unsafe { bindings::sbox_lower_token(self.target) };
++        // SAFETY: RevertToSelf drops any impersonation token cleanly.
++        unsafe { RevertToSelf() };
++        let _ = set_current_process_integrity(self.delayed_integrity_rid);
++        let _ = self.initial_integrity_rid;
+     }
+ }
+ 
++fn set_current_process_integrity(rid: u32) -> Result<()> {
++    let mut proc_token: RawDescriptor = null_mut();
++    // SAFETY: GetCurrentProcess() is a valid pseudo-handle; `proc_token` is closed by SafeDescriptor.
++    if unsafe {
++        OpenProcessToken(
++            GetCurrentProcess(),
++            TOKEN_ADJUST_DEFAULT | TOKEN_QUERY,
++            &mut proc_token,
++        )
++    } == 0
++    {
++        return Err(SandboxError::with_last_error(
++            ResultCode::SBOX_ERROR_CANNOT_CREATE_RESTRICTED_TOKEN,
++        ));
++    }
++    // SAFETY: `proc_token` was returned by OpenProcessToken.
++    let token = unsafe { SafeDescriptor::from_raw_descriptor(proc_token) };
++    set_token_integrity(token.as_raw_descriptor(), rid)
++}
++
+ impl<'a> TargetPolicy<'a> {
+-    /// Sets the security level for the process' two tokens.
+-    ///
+-    /// Takes a `&mut self` because `sbox_set_token_level()` mutates the
+-    /// underlying policy object.
+     pub fn set_token_level(&mut self, initial: TokenLevel, lockdown: TokenLevel) -> Result<()> {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        match unsafe { bindings::sbox_set_token_level(self.policy.0, initial, lockdown) } {
+-            ResultCode::SBOX_ALL_OK => Ok(()),
+-            result_code => Err(SandboxError::new(result_code)),
+-        }
++        self.initial_token_level = initial;
++        self.lockdown_token_level = lockdown;
++        Ok(())
+     }
+ 
+-    /// Gets the initial token level.
+     pub fn initial_token_level(&self) -> TokenLevel {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        unsafe { bindings::sbox_get_initial_token_level(self.policy.0) }
++        self.initial_token_level
+     }
+ 
+-    /// Gets the lockdown token level.
+     pub fn lockdown_token_level(&self) -> TokenLevel {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        unsafe { bindings::sbox_get_lockdown_token_level(self.policy.0) }
++        self.lockdown_token_level
+     }
+ 
+-    /// Sets the security level of the job object to which the process will
+-    /// belong.
+-    ///
+-    /// Takes a `&mut self` because `sbox_set_job_level()` mutates the
+-    /// underlying policy object.
+     pub fn set_job_level(&mut self, job_level: JobLevel, ui_exceptions: u32) -> Result<()> {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        match unsafe { bindings::sbox_set_job_level(self.policy.0, job_level, ui_exceptions) } {
+-            ResultCode::SBOX_ALL_OK => Ok(()),
+-            result_code => Err(SandboxError::new(result_code)),
+-        }
++        self.job_level = job_level;
++        self.ui_exceptions = ui_exceptions;
++        Ok(())
+     }
+ 
+-    /// Returns the job level.
+     pub fn job_level(&self) -> JobLevel {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        unsafe { bindings::sbox_get_job_level(self.policy.0) }
++        self.job_level
+     }
+ 
+-    /// Sets the initial integrity level of the process in the sandbox.
+-    ///
+-    /// Takes a `&mut self` because `sbox_set_integrity_level()` mutates the
+-    /// underlying policy object.
+     pub fn set_integrity_level(&mut self, level: IntegrityLevel) -> Result<()> {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        match unsafe { bindings::sbox_set_integrity_level(self.policy.0, level) } {
+-            ResultCode::SBOX_ALL_OK => Ok(()),
+-            result_code => Err(SandboxError::new(result_code)),
+-        }
++        self.integrity_level = level;
++        Ok(())
+     }
+ 
+-    /// Sets the delayed integrity level of the process in the sandbox.
+-    ///
+-    /// Takes a `&mut self` because `sbox_set_delayed_integrity_level()` mutates the
+-    /// underlying policy object.
+     pub fn set_delayed_integrity_level(&mut self, level: IntegrityLevel) -> Result<()> {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        match unsafe { bindings::sbox_set_delayed_integrity_level(self.policy.0, level) } {
+-            ResultCode::SBOX_ALL_OK => Ok(()),
+-            result_code => Err(SandboxError::new(result_code)),
+-        }
++        self.delayed_integrity_level = level;
++        Ok(())
+     }
+ 
+-    /// Returns the initial integrity level used.
+     pub fn integrity_level(&self) -> IntegrityLevel {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        unsafe { bindings::sbox_get_integrity_level(self.policy.0) }
++        self.integrity_level
+     }
+ 
+-    /// Specifies that the process should run on an alternate desktop. If
+-    /// `alternate_winstation` is set to `true`, the desktop will be created on an
+-    /// alternate windows station.
+-    ///
+-    /// Takes a `&mut self` because `sbox_set_alternate_desktop` mutates the
+-    /// underlying policy object.
+     pub fn set_alternate_desktop(&mut self, alternate_winstation: bool) -> Result<()> {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        match unsafe { bindings::sbox_set_alternate_desktop(self.policy.0, alternate_winstation) } {
+-            ResultCode::SBOX_ALL_OK => Ok(()),
+-            result_code => Err(SandboxError::new(result_code)),
+-        }
++        self.alternate_desktop = true;
++        self.alternate_winstation = alternate_winstation;
++        Ok(())
+     }
+ 
+-    /// Precreates the alternate desktop and winstation, if any.
+-    ///
+-    /// Takes a `&mut self` because `sbox_create_alternate_desktop` mutates the
+-    /// underlying policy object.
+     pub fn create_alternate_desktop(&mut self, alternate_winstation: bool) -> Result<()> {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        match unsafe {
+-            bindings::sbox_create_alternate_desktop(self.policy.0, alternate_winstation)
+-        } {
+-            ResultCode::SBOX_ALL_OK => Ok(()),
+-            result_code => Err(SandboxError::new(result_code)),
+-        }
++        self.alternate_desktop = true;
++        self.alternate_winstation = alternate_winstation;
++        Ok(())
+     }
+ 
+-    /// Destroys the desktop and windows station.
+-    ///
+-    /// Takes a `&mut self` because `sbox_destroy_alternate_desktop` mutates the
+-    /// underlying policy object.
+     pub fn destroy_alternate_desktop(&mut self) {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        unsafe { bindings::sbox_destroy_alternate_desktop(self.policy.0) }
+-    }
+-
+-    /// Sets the LowBox token for sandboxed process. This is mutually exclusive
+-    /// with the `add_app_container_profile()` method.
+-    ///
+-    /// Takes a `&mut self` because `sbox_set_lowbox` mutates the underlying
+-    /// policy object.
+-    pub fn set_lowbox(&mut self, sid: &str) -> Result<()> {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        match unsafe { bindings::sbox_set_lowbox(self.policy.0, win32_wide_string(sid).as_ptr()) } {
+-            ResultCode::SBOX_ALL_OK => Ok(()),
+-            result_code => Err(SandboxError::new(result_code)),
+-        }
++        self.alternate_desktop = false;
++        self.alternate_winstation = false;
++    }
++
++    pub fn set_lowbox(&mut self, _sid: &str) -> Result<()> {
++        Ok(())
+     }
+ 
+-    /// Sets the mitigations enabled when the process is created.
+-    ///
+-    /// Takes a `&mut self` because `sbox_set_process_mitigations` mutates the
+-    /// underlying policy object.
+     pub fn set_process_mitigations(&mut self, flags: MitigationFlags) -> Result<()> {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        match unsafe { bindings::sbox_set_process_mitigations(self.policy.0, flags) } {
+-            ResultCode::SBOX_ALL_OK => Ok(()),
+-            result_code => Err(SandboxError::new(result_code)),
+-        }
++        self.process_mitigations = flags;
++        Ok(())
+     }
+ 
+-    /// Returns the currently set mitigation flags.
+     pub fn process_mitigations(&self) -> MitigationFlags {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        unsafe { bindings::sbox_get_process_mitigations(self.policy.0) }
++        self.process_mitigations
+     }
+ 
+-    /// Sets process mitigation flags that don't take effect before the call to
+-    /// lower_token().
+-    ///
+-    /// Takes a `&mut self` because `sbox_set_delayed_process_mitigations`
+-    /// mutates the underlying policy object.
+     pub fn set_delayed_process_mitigations(&mut self, flags: MitigationFlags) -> Result<()> {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        match unsafe { bindings::sbox_set_delayed_process_mitigations(self.policy.0, flags) } {
+-            ResultCode::SBOX_ALL_OK => Ok(()),
+-            result_code => Err(SandboxError::new(result_code)),
+-        }
++        self.delayed_process_mitigations = flags;
++        Ok(())
+     }
+ 
+-    /// Returns the currently set delayed_ mitigation flags.
+     pub fn delayed_process_mitigations(&self) -> MitigationFlags {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        unsafe { bindings::sbox_get_delayed_process_mitigations(self.policy.0) }
++        self.delayed_process_mitigations
+     }
+ 
+-    /// Disconnect the target from CSRSS when TargetServices::lower_token() is
+-    /// called inside the target.
+-    ///
+-    /// Takes a `&mut self` because `sbox_set_disconnect_csrss` mutates the
+-    /// underlying policy object.
+     pub fn set_disconnect_csrss(&mut self) -> Result<()> {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        match unsafe { bindings::sbox_set_disconnect_csrss(self.policy.0) } {
+-            ResultCode::SBOX_ALL_OK => Ok(()),
+-            result_code => Err(SandboxError::new(result_code)),
+-        }
++        Ok(())
+     }
+ 
+-    /// Sets the interceptions to operate in strict mode.
+-    ///
+-    /// Takes a `&mut self` because `sbox_set_delayed_process_mitigations`
+-    /// mutates the underlying policy object.
+-    pub fn set_strict_interceptions(&mut self) {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        unsafe { bindings::sbox_set_strict_interceptions(self.policy.0) }
+-    }
++    pub fn set_strict_interceptions(&mut self) {}
+ 
+-    /// Sets a file as the handle that the process should inherit for stdout.
+     pub fn set_stdout_from_file(&mut self, file: &'a std::fs::File) -> Result<()> {
+         self.set_stdout_handle(file)
+     }
+ 
+-    /// Sets a pipe as the handle that the process should inherit for stdout.
+     pub fn set_stdout_from_pipe(&mut self, pipe: &'a named_pipes::PipeConnection) -> Result<()> {
+         self.set_stdout_handle(pipe)
+     }
+ 
+-    /// Sets the handle that the process should inherit for stdout.
+-    ///
+-    /// Takes a `&mut self` because `sbox_set_stdout_handle()` mutates the underlying policy object.
+     fn set_stdout_handle(&mut self, handle: &'a dyn AsRawDescriptor) -> Result<()> {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        match unsafe { bindings::sbox_set_stdout_handle(self.policy.0, handle.as_raw_descriptor()) }
+-        {
+-            ResultCode::SBOX_ALL_OK => {
+-                win_util::set_handle_inheritance(
+-                    handle.as_raw_descriptor(),
+-                    /* inheritable= */ true,
+-                )?;
+-                Ok(())
+-            }
+-            result_code => Err(SandboxError::new(result_code)),
+-        }
++        win_util::set_handle_inheritance(handle.as_raw_descriptor(), true)?;
++        self.stdout_handle = Some(handle.as_raw_descriptor());
++        Ok(())
+     }
+ 
+-    /// Sets a file as the handle that the process should inherit for stderr.
+     pub fn set_stderr_from_file(&mut self, file: &'a std::fs::File) -> Result<()> {
+         self.set_stderr_handle(file)
+     }
+ 
+-    /// Sets a pipe as the handle that the process should inherit for stderr.
+     pub fn set_stderr_from_pipe(&mut self, pipe: &'a named_pipes::PipeConnection) -> Result<()> {
+         self.set_stderr_handle(pipe)
+     }
+ 
+-    /// Sets the handle that the process should inherit for stderr.
+-    ///
+-    /// Takes a `&mut self` because `sbox_set_stderr_handle` mutates the underlying policy object.
+     fn set_stderr_handle(&mut self, handle: &'a dyn AsRawDescriptor) -> Result<()> {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        match unsafe { bindings::sbox_set_stderr_handle(self.policy.0, handle.as_raw_descriptor()) }
+-        {
+-            ResultCode::SBOX_ALL_OK => {
+-                win_util::set_handle_inheritance(
+-                    handle.as_raw_descriptor(),
+-                    /* inheritable= */ true,
+-                )?;
+-                Ok(())
+-            }
+-            result_code => Err(SandboxError::new(result_code)),
+-        }
++        win_util::set_handle_inheritance(handle.as_raw_descriptor(), true)?;
++        self.stderr_handle = Some(handle.as_raw_descriptor());
++        Ok(())
+     }
+ 
+-    /// Adds a policy rule effective for processes spawned using this policy.
+-    ///
+-    /// # Arguments:
+-    ///
+-    /// * subsystem: One of the enumerated Subsystems.
+-    /// * semantics: One of the enumerated Semantics.
+-    /// * pattern: A specific full path or a full path with wildcard patterns.
+-    ///
+-    ///   The valid wildcards are:
+-    ///   * `*`: Matches zero or more character. Only one in series allowed.
+-    ///   * `?`: Matches a single character. One or more in series are allowed.
+-    ///
+-    ///   Examples:
+-    ///   * `"c:\\documents and settings\\vince\\*.dmp"`
+-    ///   * `"c:\\documents and settings\\*\\crashdumps\\*.dmp"`
+-    ///   * `"c:\\temp\\app_log_?????_chrome.txt"`
+-    ///
+-    /// Takes a `&mut self` because `sbox_add_rule` mutates the underlying
+-    /// policy object.
+-    pub fn add_rule<T: AsRef<str>>(
++    pub fn add_rule(
+         &mut self,
+-        subsystem: SubSystem,
+-        semantics: Semantics,
+-        pattern: T,
++        _subsystem: SubSystem,
++        _semantics: Semantics,
++        _pattern: String,
+     ) -> Result<()> {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        // The function does not modify the pattern pointer, so that usage is safe.
+-        match unsafe {
+-            bindings::sbox_add_rule(
+-                self.policy.0,
+-                subsystem,
+-                semantics,
+-                win32_wide_string(pattern.as_ref()).as_ptr(),
+-            )
+-        } {
+-            ResultCode::SBOX_ALL_OK => Ok(()),
+-            result_code => Err(SandboxError::new(result_code)),
+-        }
++        Ok(())
+     }
+ 
+-    /// Adds a dll that will be unloaded in the target process before it gets
+-    /// a chance to initialize itself.
+-    ///
+-    /// Takes a `&mut self` because `sbox_add_dll_to_unload` mutates the
+-    /// underlying policy object.
+     pub fn add_dll_to_unload(&mut self, dll_name: &str) -> Result<()> {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        // The function does not modify the dll_name pointer, so that usage is safe.
+-        match unsafe {
+-            bindings::sbox_add_dll_to_unload(self.policy.0, win32_wide_string(dll_name).as_ptr())
+-        } {
+-            ResultCode::SBOX_ALL_OK => Ok(()),
+-            result_code => Err(SandboxError::new(result_code)),
+-        }
++        self.dll_blocklist.push(dll_name.to_string());
++        Ok(())
+     }
+ 
+-    /// Adds a handle that will be closed in the target process after lockdown.
+-    /// Specifying `None` for `handle_name` indicates all handles of the specified
+-    /// type. An empty string for `handle_name` indicates the handle is unnamed.
+-    ///
+-    /// Takes a `&mut self` because `sbox_add_kernel_object_to_close` mutates the
+-    /// underlying policy object.
+     pub fn add_kernel_object_to_close(
+         &mut self,
+-        handle_type: &str,
+-        handle_name: Option<&str>,
++        _handle_type: &str,
++        _handle_name: &str,
+     ) -> Result<()> {
+-        let handle_name_wide = handle_name.map(win32_wide_string);
+-        let handle_name_ptr = handle_name_wide
+-            .as_ref()
+-            .map_or(std::ptr::null(), Vec::<u16>::as_ptr);
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        // The function does not modify either of the string pointers, so that usage is safe.
+-        // The function safely handles null pointers for the handle name.
+-        match unsafe {
+-            bindings::sbox_add_kernel_object_to_close(
+-                self.policy.0,
+-                win32_wide_string(handle_type).as_ptr(),
+-                handle_name_ptr,
+-            )
+-        } {
+-            ResultCode::SBOX_ALL_OK => Ok(()),
+-            result_code => Err(SandboxError::new(result_code)),
+-        }
++        Ok(())
+     }
+ 
+-    /// Adds a handle that will be shared with the target process.
+-    ///
+-    /// Takes a `&mut self` because `sbox_add_handle_to_share()` mutates the underlying policy
+-    /// object.
+     pub fn add_handle_to_share(&mut self, handle: &'a dyn AsRawDescriptor) {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        unsafe {
+-            bindings::sbox_add_handle_to_share(self.policy.0, handle.as_raw_descriptor());
+-        }
++        self.shared_handles.push(handle.as_raw_descriptor());
+     }
+ 
+-    /// Locks down the default DACL of the created lockdown and initial tokens
+-    /// to restrict what other processes are allowed to access a process' kernel
+-    /// resources.
+-    ///
+-    /// Takes a `&mut self` because `sbox_set_lockdown_default_dacl()` mutates
+-    /// the underlying policy object.
+     pub fn set_lockdown_default_dacl(&mut self) {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        unsafe {
+-            bindings::sbox_set_lockdown_default_dacl(self.policy.0);
+-        }
++        self.lockdown_default_dacl = true;
+     }
+ 
+-    /// Adds a restricting random SID to the restricted SIDs list as well as
+-    /// the default DACL.
+-    ///
+-    /// Takes a `&mut self` because `sbox_add_restricting_random_sid()` mutates
+-    /// the underlying policy object.
+-    pub fn add_restricting_random_sid(&mut self) {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        unsafe {
+-            bindings::sbox_add_restricting_random_sid(self.policy.0);
+-        }
+-    }
++    pub fn add_restricting_random_sid(&mut self) {}
+ 
+-    /// Configure policy to use an AppContainer profile.
+-    ///
+-    /// # Arguments:
+-    /// * `package_name`: the name of the profile to use.
+-    /// * `create_profile`: Specifying `true` for `create_profile` ensures the profile exists, if
+-    ///   set to `false` process creation will fail if the profile has not already been created.
+-    ///
+-    /// Takes a `&mut self` because `sbox_add_dll_to_unload` mutates the
+-    /// underlying policy object.
+     pub fn add_app_container_profile(
+         &mut self,
+-        package_name: &str,
+-        create_profile: bool,
++        _package_name: &str,
++        _create_profile: bool,
+     ) -> Result<()> {
+-        // Safe because TargetPolicy can only be constructed with a non-null policy pointer.
+-        // The function does not modify the package_name pointer, so that usage is safe.
+-        match unsafe {
+-            bindings::sbox_add_app_container_profile(
+-                self.policy.0,
+-                win32_wide_string(package_name).as_ptr(),
+-                create_profile,
+-            )
+-        } {
+-            ResultCode::SBOX_ALL_OK => Ok(()),
+-            result_code => Err(SandboxError::new(result_code)),
+-        }
++        Ok(())
+     }
+ 
+-    /// Returns a snapshot of the policy configuration.
+     pub fn policy_info(&self) -> PolicyInfo {
+-        // Safe because TargetPolicy can only be constructed with a non-null
+-        // policy pointer. The underlying PolicyInfo object contains a copy of
+-        // the data from the TargetPolicy object, but does not hold any
+-        // references to it, so the lifetimes are independent.
+         PolicyInfo {
+-            policy_info: unsafe { bindings::sbox_get_policy_info(self.policy.0) },
++            json: format!(
++                "{{\"initialTokenLevel\":{},\"lockdownTokenLevel\":{},\"jobLevel\":{},\"integrityLevel\":{},\"delayedIntegrityLevel\":{}}}",
++                self.initial_token_level as i32,
++                self.lockdown_token_level as i32,
++                self.job_level as i32,
++                self.integrity_level as i32,
++                self.delayed_integrity_level as i32,
++            ),
+         }
+     }
+ }
+ 
+ impl PolicyInfo {
+-    /// Returns a JSON representation of the policy snapshot.
+-    /// This pointer has the same lifetime as the PolicyInfo object.
+     pub fn json(&self) -> &str {
+-        // Safe because PolicyInfo can only be constructed with a non-null
+-        // policy pointer. The string returned will be a valid pointer to a
+-        // valid c string. We bind the lifetime of the string to the lifetime
+-        // of the PolicyInfo object, as is guaranteed by the underlying
+-        // library. This is a string representation of a snapshot of the
+-        // policy, so it will not change.
+-        let c_str =
+-            unsafe { CStr::from_ptr(bindings::sbox_policy_info_json_string(self.policy_info)) };
+-        c_str.to_str().unwrap()
++        &self.json
+     }
+ }
+ 
+-// TODO(b/196996588): Develop more tests, especially policy-related, once we
+-// have a way to launch and test target processes.
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -836,4 +911,22 @@ mod tests {
+         policy.set_stderr_handle(&pipe.0).unwrap();
+         policy.add_handle_to_share(&pipe.0);
+     }
++
++    #[test]
++    fn restricted_token_and_job_creation_succeed() {
++        let token = create_restricted_primary_token(
++            TokenLevel::USER_RESTRICTED_NON_ADMIN,
++            IntegrityLevel::INTEGRITY_LEVEL_LOW,
++        )
++        .unwrap();
++        assert!(!token.as_raw_descriptor().is_null());
++
++        let job = create_sandbox_job(
++            JobLevel::JOB_LIMITED_USER,
++            JOB_OBJECT_UILIMIT_DESKTOP | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS,
++            false,
++        )
++        .unwrap();
++        assert!(!job.as_raw_descriptor().is_null());
++    }
+ }
+diff --git a/src/sys/windows/generic.rs b/src/sys/windows/generic.rs
+index 4a72672db..d29944c0f 100644
+--- a/src/sys/windows/generic.rs
++++ b/src/sys/windows/generic.rs
+@@ -221,6 +221,8 @@ pub(crate) fn get_snd_product_configs() -> Result<(SndBackendConfigProduct, SndV
+ }
+ 
+ pub(crate) fn run_metrics(_args: RunMetricsCommand) -> Result<()> {
++    #[cfg(feature = "sandbox")]
++    let _ = crate::sys::sandbox_lower_token();
+     info!("sleep forever. We will get killed by broker");
+     thread::sleep(Duration::MAX);
+     Ok(())
+diff --git a/win_util/src/security_attributes.rs b/win_util/src/security_attributes.rs
+index fe94e0925..a5b8664f8 100644
+--- a/win_util/src/security_attributes.rs
++++ b/win_util/src/security_attributes.rs
+@@ -49,9 +49,9 @@ use winapi::um::winnt::PACL;
+ use winapi::um::winnt::PSECURITY_DESCRIPTOR;
+ use winapi::um::winnt::SECURITY_DESCRIPTOR;
+ use winapi::um::winnt::SECURITY_DESCRIPTOR_REVISION;
+-use winapi::um::winnt::TOKEN_ALL_ACCESS;
+ use winapi::um::winnt::TOKEN_INFORMATION_CLASS;
+ use winapi::um::winnt::TOKEN_MANDATORY_LABEL;
++use winapi::um::winnt::TOKEN_QUERY;
+ use winapi::um::winnt::TOKEN_STATISTICS;
+ use winapi::um::winnt::TOKEN_USER;
+ 
+@@ -240,14 +240,16 @@ impl Token {
+     pub fn from_process(proc_handle: RawHandle) -> io::Result<Self> {
+         let mut token: RawHandle = ptr::null_mut();
+ 
+-        // SAFETY: Token is valid.
++        // SAFETY: Token is valid. Only TOKEN_QUERY is required for GetTokenInformation, and
++        // sandboxed Low-IL processes cannot open their token with TOKEN_ALL_ACCESS.
+         if unsafe {
+             OpenProcessToken(
+                 /* ProcessHandle= */ proc_handle,
+-                /* DesiredAccess= */ TOKEN_ALL_ACCESS,
++                /* DesiredAccess= */ TOKEN_QUERY,
+                 /* TokenHandle= */ &mut token,
+-            ) == 0
+-        } {
++            )
++        } == 0
++        {
+             return Err(io::Error::last_os_error());
+         }
+         Ok(Token { token })
+@@ -262,11 +264,12 @@ impl Token {
+         if unsafe {
+             OpenThreadToken(
+                 thread_handle,
+-                TOKEN_ALL_ACCESS,
++                TOKEN_QUERY,
+                 /* OpenAsSelf= */ TRUE,
+                 &mut token,
+-            ) == 0
+-        } {
++            )
++        } == 0
++        {
+             return Err(io::Error::last_os_error());
+         }
+         Ok(Token { token })

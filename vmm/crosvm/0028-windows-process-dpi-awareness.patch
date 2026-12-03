@@ -1,0 +1,132 @@
+diff --git a/gpu_display/src/gpu_display_win/virtual_display_manager.rs b/gpu_display/src/gpu_display_win/virtual_display_manager.rs
+index a5c33b0b5..78aa521dc 100644
+--- a/gpu_display/src/gpu_display_win/virtual_display_manager.rs
++++ b/gpu_display/src/gpu_display_win/virtual_display_manager.rs
+@@ -2,10 +2,12 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++use euclid::point2;
+ use euclid::Box2D;
+ use euclid::Size2D;
+ use euclid::Transform2D;
+ 
++use super::window::fit_client_size;
+ use super::HostWindowSpace;
+ use super::VirtualDisplaySpace;
+ 
+@@ -13,27 +15,72 @@ type HostWindowSize = Size2D<i32, HostWindowSpace>;
+ type VirtualDisplaySize = Size2D<i32, VirtualDisplaySpace>;
+ type HostToGuestTransform = Transform2D<f64, HostWindowSpace, VirtualDisplaySpace>;
+ 
+-/// This struct is managing the host window to guest display coordinates transform.
++/// 客机画面在宿主窗口里的等比居中矩形，以及由它导出的宿主到客机坐标变换。
++///
++/// 上游的 `VirtualDisplayManager` 跟随窗口消息维护这套映射；这棵树里它和
++/// `WindowManager` 一样只剩 noop 桩：投影矩形恒为空、变换恒为单位映射。
++/// gfxstream 的上屏子窗口按投影矩形创建（`gfxstream_backend_setup_window`），
++/// 空矩形会建出 0×0 的 Vulkan 交换链，窗口因此始终黑屏，所以这里补上真实计算。
+ pub struct NoopVirtualDisplayManager {
++    host_viewport_size: HostWindowSize,
++    virtual_display_size: VirtualDisplaySize,
+     host_to_guest_transform: HostToGuestTransform,
+ }
+ 
+ impl NoopVirtualDisplayManager {
+     pub fn new(
+-        _host_viewport_size: &HostWindowSize,
+-        _virtual_display_size: &VirtualDisplaySize,
++        host_viewport_size: &HostWindowSize,
++        virtual_display_size: &VirtualDisplaySize,
+     ) -> Self {
+-        Self {
++        let mut manager = Self {
++            host_viewport_size: *host_viewport_size,
++            virtual_display_size: *virtual_display_size,
+             host_to_guest_transform: Default::default(),
+-        }
++        };
++        manager.update_host_guest_transforms(host_viewport_size);
++        manager
+     }
+ 
+     /// Returns the rectangle to show the virtual display in the host window coordinate.
++    ///
++    /// 窗口小于客机分辨率时等比缩进窗口，大于客机分辨率时按 1:1 居中（不放大）。
+     pub fn get_virtual_display_projection_box(&self) -> Box2D<i32, HostWindowSpace> {
+-        Default::default()
++        let host = self.host_viewport_size;
++        let guest = self.virtual_display_size;
++        if host.width <= 0 || host.height <= 0 || guest.width <= 0 || guest.height <= 0 {
++            return Default::default();
++        }
++        let size = fit_client_size(guest.cast_unit(), host);
++        let origin = point2(
++            (host.width - size.width) / 2,
++            (host.height - size.height) / 2,
++        );
++        Box2D::new(origin, origin + size.to_vector())
+     }
+ 
+-    pub fn update_host_guest_transforms(&mut self, _host_viewport_size: &HostWindowSize) {}
++    pub fn update_host_guest_transforms(&mut self, host_viewport_size: &HostWindowSize) {
++        self.host_viewport_size = *host_viewport_size;
++
++        let projection = self.get_virtual_display_projection_box();
++        let display = self.virtual_display_size;
++        let (width, height) = (projection.width(), projection.height());
++        if width <= 0 || height <= 0 {
++            self.host_to_guest_transform = Default::default();
++            return;
++        }
++
++        // 先减去显示区域原点，再按等比缩放换算成客机像素。
++        let scale_x = f64::from(display.width) / f64::from(width);
++        let scale_y = f64::from(display.height) / f64::from(height);
++        self.host_to_guest_transform = Transform2D::new(
++            scale_x,
++            0.0,
++            0.0,
++            scale_y,
++            -f64::from(projection.min.x) * scale_x,
++            -f64::from(projection.min.y) * scale_y,
++        );
++    }
+ 
+     pub fn get_host_to_guest_transform(&self) -> &HostToGuestTransform {
+         &self.host_to_guest_transform
+diff --git a/src/main.rs b/src/main.rs
+index 278328a27..059bcbd42 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -915,7 +915,30 @@ fn crosvm_main<I: IntoIterator<Item = String>>(args: I) -> Result<CommandStatus>
+     })
+ }
+ 
++#[cfg(windows)]
++fn declare_process_dpi_awareness() {
++    #[link(name = "user32")]
++    unsafe extern "system" {
++        fn SetProcessDpiAwarenessContext(value: isize) -> i32;
++    }
++
++    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
++    const PER_MONITOR_AWARE_V2: isize = -4;
++
++    // 只有 WndProc 线程按补丁 0013 声明了 Per-Monitor V2；gfxstream 的 GPU 线程仍是
++    // DPI-unaware，200% 缩放下会把窗口客户区按缩放比虚拟化（720x1080 读成 360x540），
++    // 与 DisplaySurface 的物理像素尺寸对不上，Vulkan 交换链创建失败、窗口黑屏。
++    // 进程级声明后所有线程统一按物理像素看窗口；已设置过时调用失败，忽略即可。
++    // SAFETY: 只设置本进程的 DPI 感知，没有指针参数，可在任何线程调用。
++    unsafe {
++        SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2);
++    }
++}
++
+ fn main() {
++    #[cfg(windows)]
++    declare_process_dpi_awareness();
++
+     syslog::early_init();
+     debug!("crosvm started.");
+     let res = crosvm_main(std::env::args());

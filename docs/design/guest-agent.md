@@ -1,0 +1,154 @@
+# 客机桌面集成代理（OpenWSA Agent）协议与组件设计
+
+本文规定 M3/M4 客机侧桌面集成代理的传输协议、组件职责、权限模型与构建/部署方式。
+宿主侧（`crates/launcher/src/vm/bridge.rs`）与客机侧（`guest/agent/`）必须同时满足本文。
+
+代理是一个系统应用（`org.openwsa.agent`），以 vsock 双通道与宿主通信：
+
+- **控制通道**：客机 vsock CID 2，端口 `5000`，NDJSON 请求/应答，用于窗口与输入、剪贴板、
+  通知、命令轮询、应用清单等小消息。
+- **数据通道**：客机 vsock CID 2，端口 `5001`，NDJSON 头加可选二进制载荷，用于文件分块读写与
+  APK 传输，避免大块传输阻塞控制信令（[ADR-0013](../adr/0013-file-sharing-vsock.md)）。
+
+两条连接都由**客机主动发起**：客机连上 `\\.\pipe\<host-guid>\vsock-5000` / `vsock-5001`
+（crosvm 侧把这些命名管道当作连接目标），宿主在 `openwsa run` 内以管道服务端监听。
+
+## 1. 传输层
+
+- vsock 客户端在 NDK 里实现（`guest/agent/jni/agentbridge.c`），只暴露
+  `nativeConnect(cid, port) -> fd` 与 `nativeClose(fd)`；Java 侧用 `ParcelFileDescriptor.adoptFd(fd)`
+  包装成 `FileInputStream` / `FileOutputStream`。
+- 一行一条 UTF-8 JSON，`\n` 结尾。请求行不超过 64 KiB；数据通道单块载荷不超过 4 MiB。
+- 连接断开后由客机侧自动重连（退避 500 ms 起，上限 5 s），断开期间请求排队或失败返回。
+- 所有字段名与字符串值直接沿用宿主 `bridge.rs` 的写法，字符串转义遵循 JSON。
+
+## 2. 控制通道操作（客机 → 宿主请求，宿主 → 客机应答）
+
+| `op` | 请求字段 | 应答 |
+|---|---|---|
+| `PING` | — | `{"ok":true,"protocol":"openwsa-vsock-v1","channels":["control","data"]}` |
+| `IME_POLL` | — | `{"ok":true,"events":[{"seq":N,"scanout_id":N,"text":"…"}]}` |
+| `FOCUS_GET` | — | `{"ok":true,"focused_scanout":N}` |
+| `CLIPBOARD_GET` | — | `{"ok":true,"text":"…"}`；宿主禁用剪贴板时 `{"ok":false,"error":"clipboard_disabled"}` |
+| `CLIPBOARD_SET` | `text` | `{"ok":bool}` |
+| `PROXY_INFO` | — | `{"ok":true,"enabled":bool,"server":"…","transport":"wifi_unmetered"}` |
+| `DISPLAY0_ALERT` | `package`,`title` | `{"ok":true,"id":N,"focused_scanout":N,"needs_fallback":bool}` |
+| `DISPLAY0_PENDING` | — | `{"ok":true,"alerts":[{"id":N,"package":"…","title":"…","timestamp_ms":N}]}` |
+| `DISPLAY0_DISMISS` | `id` | `{"ok":true,"removed":bool}` |
+| `CMD_POLL` | `max`（可选） | `{"ok":true,"commands":[{"id":N,"op":"…"}]}` |
+| `CMD_RESULT` | `id`,`ok`,`error`（可选） | `{"ok":true}` |
+| `APP_REPORT` | `package`,`label`,`activity`,`icon_png_b64` | `{"ok":true}` |
+| `APPS_CLEAR` | — | `{"ok":true}` |
+| `NOTIFY_POST` | `id`,`package`,`title`,`text` | `{"ok":true}` |
+| `NOTIFY_REMOVE` | `id` | `{"ok":true}` |
+| `STATUS_REPORT` | `boot_completed`,`ime_ready`,`accessibility`,`notification`,`display_count`,`native_bridge` | `{"ok":true}` |
+| `EVENT_LOG` | `level`,`message` | `{"ok":true}` |
+
+未知 `op` 返回 `{"ok":false,"error":"unknown_op:<op>"}`。
+
+### 2.1 宿主命令（`CMD_POLL` 下发）
+
+宿主命令带自增 `id`，客机执行后必须用 `CMD_RESULT` 回报，宿主据此判定安装/启动结果。
+
+| 命令 `op` | 字段 | 语义 |
+|---|---|---|
+| `APP_LAUNCH` | `package`,`activity`（可空）,`display_id`（可空） | 在指定显示上启动应用主 Activity |
+| `APP_STOP` | `package` | `force-stop` 该应用 |
+| `APK_INSTALL` | `name`,`size` | 通过数据通道读取宿主暂存的 APK 并静默安装 |
+| `DISPLAY0_FOCUS` | — | 把 `Display 0` 的窗口前置（弹窗兜底） |
+| `CAMERA_FRAME` | `drop_id`,`name`,`size`,`width`,`height` | 单帧静态图经数据通道取回，落 `MediaStore` 的 `Pictures/OpenWSA`；不写视频节点 |
+| `CAMERA_STREAM_START` | `width`,`height`,`format`（`yuyv`\|`mjpg`，默认 `yuyv`）,`fps`（默认 30，上限 60）,`source`（`host`\|`test`，默认 `host`） | 打开 `/dev/video10` 并 `VIDIOC_S_FMT`，之后持续写帧；已在运行则按新参数重启。`test` 源只支持 `yuyv`，由客机自己生成滚动色条 |
+| `CAMERA_STREAM_STOP` | — | 停止视频流并关闭节点 |
+
+### 2.2 客机侧轮询节奏
+
+- `CMD_POLL`：250 ms
+- `IME_POLL`：100 ms
+- 剪贴板双向同步：500 ms
+- `PROXY_INFO`：5 s（仅变化时写设置）
+- `STATUS_REPORT`：启动完成后一次，之后每 30 s 一次
+- 应用清单：启动完成后一次，收到 `PACKAGE_ADDED/REMOVED/CHANGED/REPLACED` 后延迟 1 s 重报
+
+## 3. 数据通道操作
+
+沿用宿主 `bridge.rs` 的 `FS_*` 语义，另加 APK 传输：
+
+| `op` | 请求字段 | 应答 |
+|---|---|---|
+| `FS_ROOTS` | — | `{"ok":true,"roots":["alias",…]}` |
+| `FS_LIST` | `path` | `{"ok":true,"entries":[{"name":"…","is_dir":bool,"size":N}]}` |
+| `FS_STAT` | `path` | `{"ok":true,"is_dir":bool,"size":N}` |
+| `FS_READ` | `path`,`offset`,`len` | `{"ok":true,"bytes":N}` + 紧随其后的 N 字节载荷 |
+| `FS_WRITE` | `path`,`offset`,`bytes` | 先发头行，再发 `bytes` 字节载荷；应答 `{"ok":true,"written":N}` |
+| `APK_INFO` | — | `{"ok":true,"name":"…","size":N}`；宿主没有暂存 APK 时 `{"ok":false,"error":"no_apk"}` |
+| `APK_READ` | `offset`,`len` | `{"ok":true,"bytes":N}` + 载荷 |
+| `CAMERA_PULL` | `seq`（客机已写入的最新序号）,`wait_ms`（最长等待） | 有比 `seq` 新的帧：`{"ok":true,"seq":S,"bytes":N}` + 一整帧（`yuyv` 必须恰好 `width×height×2` 字节，`mjpg` 不超过 4 MiB，大小不符的帧被丢弃）；没有新帧：`{"ok":true,"bytes":0}`；宿主不支持：`{"ok":false,"error":"unknown_op:CAMERA_PULL"}`，客机据此结束视频流 |
+
+`CAMERA_PULL` 由客机在视频流线程里循环发起，每次最多阻塞 `wait_ms`，期间数据通道上的其他请求（文件、APK）要排队等待，所以宿主应尽快返回。
+
+路径语义：`<alias>/<相对路径>`；`alias` 必须是宿主 `--share` 明确授权的根，越权由宿主拒绝
+（`{"ok":false,"error":"…"}`），客机侧只做展示，不做信任判断。
+
+## 4. 客机组件
+
+| 组件 | 文件 | 职责 |
+|---|---|---|
+| `AgentService` | `AgentService.java` | 前台服务；持有控制/数据通道客户端，驱动全部轮询循环 |
+| `Vsock` | `Vsock.java` | JNI 包装：连接、关闭 |
+| `ControlClient` | `ControlClient.java` | 控制通道连接与同步请求、自动重连、命令队列执行结果回报 |
+| `DataClient` | `DataClient.java` | 数据通道连接与分块读写（`FS_*`、`APK_*`） |
+| `ImeService` | `ImeService.java` | 辅助 `InputMethodService`；接收 `IME_POLL` 事件并 `commitText()`；无软键盘 |
+| `ClipboardSync` | `ClipboardSync.java` | 双向剪贴板同步（默认输入法进程可后台访问剪贴板） |
+| `AppCatalog` | `AppCatalog.java` | 枚举可启动应用并 `APPS_CLEAR` + `APP_REPORT` |
+| `NotificationBridge` | `NotificationBridge.java` | `NotificationListenerService`，转发/撤回 Windows 通知 |
+| `PopupWatcher` | `PopupWatcher.java` | `AccessibilityService`，检测 `Display 0` 系统弹窗并上报 |
+| `CommandRouter` | `CommandRouter.java` | 执行宿主命令（启动/停止/安装/聚焦） |
+| `ApkInstaller` | `ApkInstaller.java` | 通过数据通道拉取 APK 并用 `PackageInstaller` 静默安装 |
+| `OpenWsaDocuments` | `OpenWsaDocuments.java` | SAF `DocumentsProvider`，把共享目录暴露给系统文件选择器 |
+| `V4l2Sink` / `CameraStream` | `V4l2Sink.java`、`CameraStream.java`、`jni/agentbridge.c` | v4l2loopback 输出端：JNI 协商格式并整帧写入；`CameraStream` 驱动 `host` 拉流或 `test` 色条 |
+| `CameraTestReceiver` | `CameraTestReceiver.java` | 在客机 shell 里启停视频流的广播入口，受 `android.permission.DUMP` 保护，用法见类注释 |
+| `Provisioner` | `Provisioner.java` | 首次启动设置默认输入法、通知监听、无障碍、代理 |
+| `AgentReceiver` | `AgentReceiver.java` | `BOOT_COMPLETED` / 包变更广播入口 |
+| `Json` | `Json.java` | 基于 `org.json` 的收发辅助与转义 |
+
+默认输入法即 `ImeService`，它让代理进程获得后台剪贴板访问能力（Android 10+ 的限制），
+同时承接宿主输入法上屏提交（[ADR-0014](../adr/0014-ime-guest-side.md)）。
+
+## 5. 权限与集成
+
+- 清单权限：`RECEIVE_BOOT_COMPLETED`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_SPECIAL_USE`、
+  `POST_NOTIFICATIONS`、`WRITE_SECURE_SETTINGS`、`BIND_NOTIFICATION_LISTENER_SERVICE`、
+  `BIND_ACCESSIBILITY_SERVICE`、`BIND_INPUT_METHOD`、`MANAGE_DOCUMENTS`、`INSTALL_PACKAGES`、
+  `QUERY_ALL_PACKAGES`、`INTERACT_ACROSS_USERS`、`REQUEST_INSTALL_PACKAGES`。
+- 系统应用安装到 `/system/priv-app/OpenWSAAgent/`，平台签名，`android:sharedUserId` 不设；
+  privileged 权限由 `privapp-permissions` 白名单放行。
+- SELinux：集成时在设备树 `sepolicy/` 里为代理域开放 vsock socket 与剪贴板、设置写入所需的
+  权限；开发期在镜像上 `setenforce 0` 验证功能。
+- 调试期可用 `pm install` 安装普通 APK，此时 `WRITE_SECURE_SETTINGS` 等受限，需用控制台
+  `settings put …` 预置默认输入法/通知监听/无障碍。
+
+## 6. 构建与部署
+
+```powershell
+pwsh guest/agent/build-agent.ps1            # 产物 guest/agent/build/openwsa-agent.apk
+pwsh guest/agent/make-agent-disk.ps1        # 产物 guest/agent/build/openwsa-agent.img
+```
+
+- 工具链与 `tools/dev/arm64-probe/` 相同：Android SDK `build-tools/37.0.0`、`platforms/android-37/android.jar`、
+  Android Studio JBR、NDK `r28c`（`.artifacts/ndk/`）。
+- 只编译 x86_64 原生库（`lib/x86_64/libopenwsa_agent.so`）。
+- APK 用本地调试 keystore 签名；集成到镜像时由 AOSP 平台密钥重签（`--agent` 预编译包路径）。
+- 开发期部署：把 `openwsa-agent.img` 作为只读盘挂到客机（`--block ...,pci-address=00:15.0`），
+  在客机里 `head -c <size> /dev/block/vdc > /data/local/tmp/agent.apk && pm install -r`。
+
+## 7. 验收点
+
+1. 客机启动后代理自动运行，`STATUS_REPORT` 在宿主日志中可见，`PING` 协议名正确。
+2. 宿主输入法输入中文，客机聚焦输入框收到 `commitText` 文本。
+3. 宿主复制文本 → 客机剪贴板可粘贴；客机复制文本 → 宿主剪贴板可粘贴。
+4. `openwsa apps` 能看到客机应用清单；`openwsa launch <包名>` 在独立 scanout 显示上打开应用。
+5. 客机通知出现在宿主 Windows 通知里。
+6. 权限弹窗落在 `Display 0` 时宿主收到 `DISPLAY0_ALERT`（`needs_fallback`）。
+7. 系统文件选择器能看到「OpenWSA 共享」，能浏览与读写 `--share` 授权的目录。
+8. `openwsa install <apk>` 经数据通道完成静默安装。
+9. 客机内 `settings get global http_proxy` 与宿主 `PROXY_INFO` 一致（宿主启用代理时）。

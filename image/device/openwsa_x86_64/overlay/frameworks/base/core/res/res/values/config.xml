@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  桌面产品的显示策略覆盖。
+
+  AOSP 17 的 SecondaryDisplayPolicy 在“内部显示不能托管桌面会话”时会把
+  Settings.Secure.MIRROR_BUILT_IN_DISPLAY 强制设为 1，DisplayManagerService 随即令
+  扩展显示的 Display.canHostTasks=false，在附加显示上启动应用会被
+  ActivityTaskSupervisor 拒绝（SecurityException）。
+
+  打开这两个布尔值后，镜像被当成本地桌面模式受支持，镜像不再强制开镜像，
+  扩展显示可以承接任务。注意：已存在的 userdata 里 mirror_built_in_display 可能
+  仍是 1，需要重置为 0（或使用全新 userdata）才会生效。
+-->
+<resources>
+    <bool name="config_canInternalDisplayHostDesktops">true</bool>
+    <bool name="config_isDesktopModeSupported">true</bool>
+
+    <!--
+      默认不显示锁屏。镜像没有设置锁屏密码，开机后的锁屏只会挡住应用：
+      桌面模式的 FullscreenReconnectHandler 在“Keyguard is locked”时直接放弃，
+      `openwsa launch` 起的 Activity 落在锁屏后面（见 2026-11-25-m0-handoff.md）。
+      用户在设置里自己设了锁屏密码后，LockPatternUtils 仍会照常锁定。
+    -->
+    <bool name="config_disableLockscreenByDefault">true</bool>
+</resources>

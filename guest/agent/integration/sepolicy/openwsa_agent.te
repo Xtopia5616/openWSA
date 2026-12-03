@@ -1,0 +1,46 @@
+# OpenWSA guest agent domain: platform-signed priv-app that talks to the host VMM
+# over vsock. The standard app_domain() rules already cover binder access to the
+# activity/package/clipboard/notification/settings services, so this file only
+# adds the vsock socket and the framework-served proxy file descriptors used by
+# the SAF DocumentsProvider.
+
+# The agent is a platform-signed priv-app on /system, so the Treble labeling test
+# (build/soong/fsgen treble_labeling_tests) requires its domain to be coredomain;
+# without the attribute the image build fails with "All platform apps must be
+# labeled with a coredomain type".
+type openwsa_agent, domain, coredomain;
+app_domain(openwsa_agent)
+net_domain(openwsa_agent)
+
+# app_domain() alone does not grant service_manager lookups: the platform grants
+# `app_api_service` find to priv_app_all / platform_app_all explicitly, and a
+# device-defined app domain has to ask for it. Without this the agent's
+# ActivityThread.attach() NPEs on a null IActivityManager and the process is
+# killed with "failed to attach" before the vsock client ever runs.
+allow openwsa_agent app_api_service:service_manager find;
+
+# system/sepolicy/private/domain.te neverallows vsock use outside the AVF
+# domains; `unconstrained_vsock_violators` is the sanctioned exemption attribute
+# for out-of-tree device domains (system/sepolicy/public/attributes), so the
+# agent can be the vsock client the launcher expects.
+typeattribute openwsa_agent unconstrained_vsock_violators;
+
+# vsock client to the host (control 5000, data 5001).
+allow openwsa_agent self:vsock_socket { create connect read write getattr getopt setopt shutdown };
+
+# Host camera bridge: feed frames into the v4l2loopback node (/dev/video10) that
+# the external camera provider enumerates. AOSP's private/app.te neverallows app
+# domains from writing video_device and carves out only the DeviceAsWebcam
+# service. The same exception is applied to this agent by
+# image/patches/system/sepolicy/0001-openwsa-agent-video-device.patch, which adds
+# the public attribute and subtracts it from the neverallow; the typeattribute
+# below opts the agent into it. DAC access comes from the `camera` group the
+# CAMERA permission grants (ueventd: /dev/video* 0660 system camera).
+typeattribute openwsa_agent openwsa_camera_writer_domain;
+
+allow openwsa_agent video_device:chr_file rw_file_perms;
+allow openwsa_agent device:dir r_dir_perms;
+
+# SAF proxy file descriptors are app-data fds served by the framework.
+allow openwsa_agent fuse:fd use;
+allow openwsa_agent app_fuse_file:file { read write getattr };

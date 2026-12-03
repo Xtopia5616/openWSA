@@ -1,0 +1,82 @@
+diff --git a/hypervisor/src/whpx/vm.rs b/hypervisor/src/whpx/vm.rs
+index 6581a43b5..d399956e3 100644
+--- a/hypervisor/src/whpx/vm.rs
++++ b/hypervisor/src/whpx/vm.rs
+@@ -537,7 +537,7 @@ impl WhpxVm {
+     /// This will make crosvm unable to access the memory, and allow Windows to reclaim it for other
+     /// uses when memory is in demand.
+     fn handle_inflate(&self, guest_address: GuestAddress, size: u64) -> Result<()> {
+-        info!(
++        debug!(
+             "Balloon: Requested WHPX unmap of addr: {:?}, size: {:?}",
+             guest_address, size
+         );
+@@ -556,8 +556,8 @@ impl WhpxVm {
+             .get_host_address(guest_address)
+             .map_err(|_| Error::new(1))? as *mut c_void;
+ 
+-        // Safe because we have just successfully unmapped this range from the
+-        // guest partition, so we know it's unused.
++        // Offer first so handle_deflate's ReclaimVirtualMemory state remains valid, then
++        // DiscardVirtualMemory so Windows immediately decommits physical pages from WS.
+         let result =
+             unsafe { OfferVirtualMemory(host_address, size as usize, VmOfferPriorityBelowNormal) };
+ 
+@@ -566,6 +566,14 @@ impl WhpxVm {
+             error!("Freeing memory failed with error: {}", err);
+             return Err(err);
+         }
++
++        let discard_result = unsafe { DiscardVirtualMemory(host_address, size as usize) };
++        if discard_result != ERROR_SUCCESS {
++            debug!(
++                "Balloon: DiscardVirtualMemory on {:?} ({} bytes) returned {}",
++                guest_address, size, discard_result
++            );
++        }
+         Ok(())
+     }
+ 
+@@ -577,8 +585,8 @@ impl WhpxVm {
+     /// partition. Remapped memory has no guarantee of content, and the guest should not expect
+     /// it to.
+     fn handle_deflate(&self, guest_address: GuestAddress, size: u64) -> Result<()> {
+-        info!(
+-            "Balloon: Requested WHPX unmap of addr: {:?}, size: {:?}",
++        debug!(
++            "Balloon: Requested WHPX remap of addr: {:?}, size: {:?}",
+             guest_address, size
+         );
+ 
+@@ -1532,4 +1540,31 @@ mod tests {
+         vm.unregister_ioevent(evt, IoEventAddress::Mmio(0x2000), Datamatch::AnyLength)
+             .expect("unregister_ioevent");
+     }
++
++    #[test]
++    fn balloon_inflate_and_deflate() {
++        if !Whpx::is_enabled() {
++            return;
++        }
++        let page_size = pagesize() as u64;
++        let mem_size = page_size * 16;
++        let mem = GuestMemory::new(&[(GuestAddress(0), mem_size)])
++            .expect("failed to create guest memory");
++        // Fault pages in so the working set backs them before inflate.
++        for offset in (0..mem_size).step_by(page_size as usize) {
++            mem.write_all_at_addr(&[0x5Au8; 64], GuestAddress(offset))
++                .expect("touch guest page");
++        }
++        let vm = new_vm(1, mem);
++        vm.handle_balloon_event(BalloonEvent::Inflate(MemRegion {
++            guest_address: GuestAddress(page_size * 2),
++            size: page_size * 4,
++        }))
++        .expect("balloon inflate");
++        vm.handle_balloon_event(BalloonEvent::Deflate(MemRegion {
++            guest_address: GuestAddress(page_size * 2),
++            size: page_size * 4,
++        }))
++        .expect("balloon deflate");
++    }
+ }

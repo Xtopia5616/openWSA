@@ -52,10 +52,30 @@ $(call inherit-product, device/google/cuttlefish/vsoc_x86_64/bootloader.mk)
 # Desktop form factor and freeform multi-window capability (ADR-0015, ADR-0018)
 PRODUCT_CHARACTERISTICS := desktop
 
+# Desktop-mode support booleans (config_canInternalDisplayHostDesktops /
+# config_isDesktopModeSupported). Without them SecondaryDisplayPolicy forces
+# Settings.Secure.MIRROR_BUILT_IN_DISPLAY=1, which makes Display.canHostTasks
+# false and makes ActivityTaskSupervisor reject launches on extra displays.
+PRODUCT_PACKAGE_OVERLAYS += device/openwsa/openwsa_x86_64/overlay
+
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.software.freeform_window_management.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.software.freeform_window_management.xml \
     frameworks/native/data/etc/android.hardware.touchscreen.multitouch.distinct.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.touchscreen.multitouch.distinct.xml \
     frameworks/native/data/etc/aosp_excluded_hardware.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/aosp_excluded_hardware.xml
+
+# Host camera bridge. The Cuttlefish vendor already ships the V4L2 external camera
+# provider (com.google.emulated.camera.provider.hal.v4l2) and the v4l2loopback
+# module; this declares the external-camera feature so apps that gate on it see
+# it. The loopback options live in BoardConfig.mk (BOARD_KERNEL_CMDLINE).
+PRODUCT_COPY_FILES += \
+    frameworks/native/data/etc/android.hardware.camera.external.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.external.xml
+
+# Language packs. The host's language is applied at first boot (LOCALE_INFO), which only
+# changes the UI if the framework carries that locale's resources. Product variables from the
+# inherited makefiles are merged with this node's own values afterwards, so this only adds
+# locales; `aosp17.sh preflight` checks that the merged list still starts with en_US (the
+# image default) and contains the Chinese variants.
+PRODUCT_LOCALES := en_US zh_CN zh_TW zh_HK
 
 PRODUCT_NAME := openwsa_x86_64
 PRODUCT_DEVICE := openwsa_x86_64
@@ -74,8 +94,24 @@ PRODUCT_PRODUCT_PROPERTIES += \
     ro.enable.nonprotected_appsearch_vm=true
 
 # Default ARM64 -> x86_64 NativeBridge via Digitalis (ADR-0004).
-# Inherit staged prebuilts when provided via `aosp17.sh stage --digitalis`,
-# or an in-tree vendor/digitalis/prebuilts checkout.
+#
+# Source integration is the supported route: `aosp17.sh sync` swaps
+# frameworks/libs/binary_translation for the Digitalis android17 fork
+# (OPENWSA_DIGITALIS_SOURCE=1) and this inherit builds the translator, the 21
+# proxy libraries, the ARM64 guest world and the binfmt_misc runners from that
+# source. The prebuilt bundle cannot be used on Android 17: its product makefile
+# copies guest ELF libraries through PRODUCT_COPY_FILES, which fsgen rejects.
+#
+# Stock AOSP carries only enable_riscv64_to_x86_64.mk, so gate on the file
+# existing; a tree synced without the overlay keeps stock Berberis (RISC-V only).
+DIGITALIS_ENABLE_MK := frameworks/libs/binary_translation/enable_arm64_to_x86_64.mk
+ifneq ($(wildcard $(DIGITALIS_ENABLE_MK)),)
+$(call inherit-product, $(DIGITALIS_ENABLE_MK))
+endif
+#
+# Kept for a tree that stages the upstream bundle anyway (`stage --digitalis`);
+# stock AOSP carries no enable_arm64_to_x86_64.mk, so the inherit above is a
+# no-op until the Digitalis fork is checked out.
 $(call inherit-product-if-exists, device/openwsa/openwsa_x86_64/digitalis/digitalis-prebuilts.mk)
 $(call inherit-product-if-exists, vendor/digitalis/prebuilts/digitalis-prebuilts.mk)
 
@@ -85,8 +121,40 @@ $(call inherit-product-if-exists, vendor/digitalis/prebuilts/digitalis-prebuilts
 $(call inherit-product-if-exists, device/openwsa/openwsa_x86_64/agent/openwsa-agent-prebuilts.mk)
 $(call inherit-product-if-exists, vendor/openwsa/agent/openwsa-agent-prebuilts.mk)
 
+# microG (ADR-0016): GmsCore, FakeStore, their permission files, and the framework patch
+# staged beside them. Present unless the tree was staged with --no-microg.
+$(call inherit-product-if-exists, device/openwsa/openwsa_x86_64/microg/microg-prebuilts.mk)
+
+# The AOSP handheld baseline pulls in the NFC stack. A desktop product has no NFC
+# hardware, and ADR-0018 keeps phone-only user-space services out of the image, so
+# drop the app and its Cuttlefish overlay after every inherit has been evaluated.
+PRODUCT_PACKAGES := $(filter-out NfcNci cuttlefish_overlay_nfc,$(PRODUCT_PACKAGES))
+
 # Keep release builds Soong-only when RELEASE_SOONG_ONLY_CUTTLEFISH is enabled.
 ifeq ($(TARGET_PRODUCT),openwsa_x86_64)
 PRODUCT_SOONG_ONLY := $(RELEASE_SOONG_ONLY_CUTTLEFISH)
 PRODUCT_SOONG_INCREMENTAL_ANALYSIS := $(RELEASE_SOONG_INCREMENTAL_ANALYSIS)
 endif
+
+# Artifact path waivers for the Digitalis integration (ADR-0004).
+#
+# generic_system.mk requires everything installed under system/ to come from the
+# system makefile itself, and rejects system-partition properties set outside it.
+# The Digitalis makefile does both legitimately: it documents the native bridge
+# properties, and native_bridge_support lists libblasV8 because the non-native-
+# bridge variant is a required dependency of libnative_bridge_guest_libRSSupport
+# (b/376873507). PRODUCT_ARTIFACT_PATH_REQUIREMENT_ALLOWED_LIST is the waiver for
+# the file; PRODUCT_ARTIFACT_PATH_REQUIREMENT_SYSPROP_ALLOWED_LIST is the narrow
+# waiver for the properties (AOSP uses it for apexd.config.compressed_apex).
+# Both live at the end of the file so they are collected after every inherit
+# above has appended its own entries.
+PRODUCT_ARTIFACT_PATH_REQUIREMENT_ALLOWED_LIST += system/lib64/libblasV8.so
+PRODUCT_ARTIFACT_PATH_REQUIREMENT_SYSPROP_ALLOWED_LIST += ro.berberis.flags ro.dalvik.vm.isa.arm64 ro.dalvik.vm.native.bridge ro.enable.native.bridge.exec
+
+# The guest agent is a device-owned priv-app staged as an android_app_import; the
+# APK lands under system/priv-app/ and the privileged-permission allowlist under
+# system/etc/permissions/, both of which generic_system.mk claims. Waive exactly
+# those two files instead of relaxing the whole check.
+PRODUCT_ARTIFACT_PATH_REQUIREMENT_ALLOWED_LIST += \
+    system/priv-app/OpenWSAAgent/OpenWSAAgent.apk \
+    system/etc/permissions/privapp-permissions-openwsa-agent.xml

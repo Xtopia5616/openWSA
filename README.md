@@ -23,7 +23,7 @@ M0 与 M1 已完成。M1 在 Intel Arc B390 上验证了 gfxstream 的 Vulkan �
 | 输入法 | 宿主上屏提交桥（`WM_IME_COMPOSITION` / `WM_IME_CHAR` 经 vsock 提交）加按键直通，不做完整双向 TSF 桥（[ADR-0014](docs/adr/0014-ime-guest-side.md)） |
 | 文件共享 | 经 vsock 控制/数据双通道传输，结合 SAF 与用户态挂载路径，不移植 virtio-fs（[ADR-0013](docs/adr/0013-file-sharing-vsock.md)） |
 | VMM 沙箱 | 进程隔离加受限令牌，性能优先，首发前移除调试版 UCRT 依赖（[ADR-0017](docs/adr/0017-vmm-sandbox-performance.md)） |
-| microG | 可选组件，默认镜像不含（[ADR-0016](docs/adr/0016-microg-optional.md)） |
+| microG | 默认编入镜像，签名伪造限定在固定包名与证书；构建时可用 `--no-microg` 去掉（[ADR-0021](docs/adr/0021-microg-default-restricted-spoofing.md)） |
 | Play Integrity | 不尝试通过，不绕过（[ADR-0006](docs/adr/0006-play-integrity.md)） |
 | 模拟器检测 | 只提供机型外观配置，不隐藏虚拟机特征（[ADR-0007](docs/adr/0007-emulator-detection.md)） |
 | 显卡适配 | 以参考机（Intel Arc B390）为基线，其他显卡由社区只测 crosvm 通路提交，见 [GPU 兼容性矩阵](docs/gpu-compatibility.md)（[ADR-0009](docs/adr/0009-gpu-coverage-baseline.md)、[ADR-0019](docs/adr/0019-gpu-matrix-crosvm-only.md)） |
@@ -46,7 +46,7 @@ M0 与 M1 已完成。M1 在 Intel Arc B390 上验证了 gfxstream 的 Vulkan �
 │  自建 AOSP 17，x86_64_only，桌面产品配置 + 客机内静态默认 HAL          │
 │  自编内核（android16-6.12）：Hyper-V 客户机支持、无滴答、只走 HLT      │
 │  gfxstream 客户端驱动（Vulkan）+ ANGLE（GLES on Vulkan）                │
-│  Digitalis（NativeBridge）· microG（可选）· 桌面集成代理（vsock 双通道）│
+│  Digitalis（NativeBridge）· microG · 桌面集成代理（vsock 双通道）       │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -61,7 +61,7 @@ M0 与 M1 已完成。M1 在 Intel Arc B390 上验证了 gfxstream 的 Vulkan �
 | 启动器脚手架与 `openwsa doctor` | 已完成基线，2026-11-25；M3 补齐提交内存、硬件 Vulkan 与启动编排 |
 | M0：crosvm 与 gameDroid VMM 的 WHP 基线 | 已完成。两个 VMM 在 WHP 上启动同一镜像，多核时钟达标，启动时间和空闲 CPU 已记录，crosvm 已采集 VM exit。最终交替 Geekbench 5 复测中，crosvm 的单核 / 多核中位数为 942 / 1777，gameDroid 为 893 / 1844。见 [M0 基线记录](docs/status/2026-11-25-m0-baseline.md) |
 | M1：gfxstream 与 VMM 底座定案 | 已完成，2026-11-29 收口。Intel 上两种 VMM 通过 Vulkan 与 GLES，已有 AVD 和原生 Windows 的 GLES 对照。crosvm 已验证 scanout 热插拔、受限 GPU 子进程和 WHP 回报页复用；四项标准已满足，[ADR-0002](docs/adr/0002-vmm-base-selection.md) 已定案 crosvm。参考机的 Google Play Games PC 对照标记为无法启动，不再尝试。参考机之外的显卡由 [GPU 兼容性矩阵](docs/gpu-compatibility.md)跟踪。见 [M1 VMM 评估](docs/status/2026-11-26-m1-vmm.md) |
-| M2 自建镜像流水线 | 进行中。干净版本号的最终 `openwsa` 内核已在本地 WSL2 完成合批编译与校验（`6.12.74-android16-6-g5d97738d6b33`，无 `-dirty` 后缀）；`openwsa_x86_64` 设备树已完成桌面产品配置、静态 `com.android.hardware.sensors` APEX、手机服务裁剪、`buried_eth0` 禁用与 Digitalis 接入位改造，并在试同步检出完成 `stage`、GNU Make 解析与模块校验；待云构建机恢复并放入 Digitalis 预编译包后执行 1 次合批完整构建与 WHP 验收。见 [系统镜像构建](image/README.md) |
+| M2 自建镜像流水线 | 已完成（2026-12-02）。干净版本号的最终 `openwsa` 内核已在本地 WSL2 完成合批编译与校验（`6.12.74-android16-6-g5d97738d6b33`，无 `-dirty` 后缀）；`openwsa_x86_64` 桌面镜像在云构建机完成整包构建，含 131 个自编内核模块，Digitalis 以源码方式合入，产物下载后 SHA-256 复核通过。WHP 验收通过：`sys.boot_completed` 28.48 秒、`desktop` 特征、dm-verity `enforcing`、`cpufreq` 与 `cpuidle` 为空、退出码全 0，GPU 读回探针 `VULKAN=PASS`（Arc B390）与 `GLES=PASS`（ANGLE 3.2），ARM64-only 探针实测翻译执行。见 [云端构建记录](docs/status/2026-12-02-m2-cloud-build.md)、[Digitalis 接入记录](docs/status/2026-12-02-digitalis-integration.md) 与 [系统镜像构建](image/README.md) |
 
 参考机器（Intel Arc 核显、WHP 已启用）的探测结果记录在 [docs/status/2026-11-25-environment.md](docs/status/2026-11-25-environment.md)。这台机器也是显卡适配的验收基线，其他显卡的结果记录在 [GPU 兼容性矩阵](docs/gpu-compatibility.md)。
 
@@ -78,7 +78,9 @@ cargo build --workspace
 cargo run -p openwsa-launcher -- doctor
 ```
 
-`doctor` 检查 Windows 版本、WHP 接口与虚拟机监控程序、VBS、固件虚拟化、显示适配器、Vulkan 物理设备、内存与进程权限。默认退出码为 0；`--strict` 在任一检查失败时返回 1，供安装脚本与 CI 调用。
+启动器只依赖 `windows-sys`（用于注册表读写）。需要离线构建时，在有网络的机器上先执行 `bash tools/dev/vendor.sh` 把依赖取到 `vendor/` 并写 `.cargo/config.toml`，之后就能用 `cargo build --workspace --offline` 构建；`vendor/` 不进版本库，CI 每次都会跑一遍这条路径。
+
+`doctor` 检查 Windows 版本、WHP 接口与虚拟机监控程序、VBS、固件虚拟化、显示适配器、Vulkan 设备、物理内存与可用提交内存、进程权限。Vulkan 部分按 `deviceType` 区分硬件设备与软件实现（SwiftShader、lavapipe 之类），只有软件实现时给出警告；可用提交内存（`available_page_file`）低于 4 GiB 时同样告警，避免启动客机时才撞上 Win32 1455；监控程序厂商取自 CPUID，识别到 VMware、VirtualBox 这类非 Hyper-V 的实现时给出警告。默认退出码为 0；`--strict` 在任一检查失败时返回 1，供安装脚本与 CI 调用。
 
 样例输出（Intel 核显、WHP 已启用的机器）：
 
@@ -87,7 +89,7 @@ openwsa 0.1.0 doctor
 
 OS           Windows 11 Pro Dev（Build 29708.1003，x86_64）
 CPU          Intel(R) Core(TM) Ultra X7 358H / 16 逻辑核
-Memory       9.0 GiB 可用 / 31.5 GiB 总计
+Memory       9.0 GiB 可用 / 31.5 GiB 总计，提交可用 22.0 GiB
 Hypervisor   已启动（Microsoft Hv）
 WHP          可用
 VBS          已启用
@@ -100,8 +102,9 @@ Vulkan       加载器可用，2 个物理设备
 [ok]   Windows Build 29708 满足 WHP 要求（≥ 22000）
 [ok]   WHP 可用：可以创建虚拟机
 [info] 固件虚拟化标记不可读：WHP 已可用，CPU 虚拟化由 Hypervisor 接管
+[ok]   提交内存充足：可用 22.0 GiB，够启动客机
 [info] VBS 正在运行：WHP 运行在 Hyper-V 之上，与 WSL2、VBS 共存
-[ok]   Vulkan 可用：2 个物理设备，满足 gfxstream 宿主渲染条件
+[ok]   Vulkan 可用：2 个硬件设备，满足 gfxstream 宿主渲染条件
 
 结论：环境满足 M0 的启动条件。
 ```

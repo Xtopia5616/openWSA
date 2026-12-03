@@ -1,0 +1,150 @@
+From: OpenWSA <noreply@openwsa.invalid>
+Subject: [PATCH] Restricted signature spoofing for microG (ADR-0016)
+
+Adds the hidden android.permission.FAKE_PACKAGE_SIGNATURE permission and a hook in
+ComputerEngine.generatePackageInfo that reports the microG package's fake-signature
+meta-data, but only for the three pinned microG package names, when the package is a
+privileged system app signed by the microG release certificate.
+
+Written against android16-release and checked there with git apply --check;
+image/aosp17.sh runs the same check against the Android 17 tree in preflight.
+---
+diff --git a/core/res/AndroidManifest.xml b/core/res/AndroidManifest.xml
+index 636968d..81ea7e1 100644
+--- a/core/res/AndroidManifest.xml
++++ b/core/res/AndroidManifest.xml
+@@ -4682,4 +4682,14 @@
+         android:protectionLevel="signature|privileged|role" />
+ 
++    <!-- Lets a package report the signature declared in its own "fake-signature"
++         meta-data when other apps ask for its signatures. OpenWSA only honours it for
++         the pinned microG packages signed with the microG release certificate
++         (see OpenWsaSignatureSpoof); everything else ignores it.
++         <p>Not for use by third-party applications.
++         @hide
++    -->
++    <permission android:name="android.permission.FAKE_PACKAGE_SIGNATURE"
++        android:protectionLevel="signature|privileged" />
++
+     <!-- Allows telephony to suggest the time / time zone.
+          <p>Not for use by third-party applications.
+diff --git a/services/core/java/com/android/server/pm/ComputerEngine.java b/services/core/java/com/android/server/pm/ComputerEngine.java
+index 38ac047..790abff 100644
+--- a/services/core/java/com/android/server/pm/ComputerEngine.java
++++ b/services/core/java/com/android/server/pm/ComputerEngine.java
+@@ -1531,4 +1531,5 @@ public class ComputerEngine implements Computer {
+             packageInfo.packageName = packageInfo.applicationInfo.packageName =
+                     resolveExternalPackageName(p);
++            OpenWsaSignatureSpoof.apply(packageInfo, ps, p, flags);
+ 
+             if (Flags.provideInfoOfApkInApex()) {
+diff --git a/services/core/java/com/android/server/pm/OpenWsaSignatureSpoof.java b/services/core/java/com/android/server/pm/OpenWsaSignatureSpoof.java
+new file mode 100644
+index 0000000..26b8e6a
+--- /dev/null
++++ b/services/core/java/com/android/server/pm/OpenWsaSignatureSpoof.java
+@@ -0,0 +1,104 @@
++/*
++ * Copyright (C) 2026 The OpenWSA Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.server.pm;
++
++import android.content.pm.PackageInfo;
++import android.content.pm.PackageManager;
++import android.content.pm.Signature;
++import android.content.pm.SigningDetails;
++import android.os.Bundle;
++import android.util.Slog;
++
++import com.android.server.pm.pkg.AndroidPackage;
++import com.android.server.pm.pkg.PackageStateInternal;
++
++import java.security.MessageDigest;
++import java.util.Set;
++
++/**
++ * Restricted signature spoofing for microG (OpenWSA ADR-0016).
++ *
++ * <p>Apps that use the Google Play services client library check that the package named
++ * {@code com.google.android.gms} carries Google's signature. microG declares the signature it
++ * wants to report in a {@code fake-signature} meta-data entry. The usual patch honours that entry
++ * for any app that holds a runtime permission. This version honours it only when all of the
++ * following are true, so no other app can use it, and the permission is never user-grantable:
++ * <ul>
++ *   <li>the package name is one of the three microG package names below;</li>
++ *   <li>the package is a privileged app on a system partition;</li>
++ *   <li>the package is signed by exactly one signer, with the microG release certificate.</li>
++ * </ul>
++ * Only the deprecated {@link PackageInfo#signatures} array is replaced, and only when the caller
++ * asked for signatures. {@link PackageInfo#signingInfo} keeps the real certificate.
++ */
++final class OpenWsaSignatureSpoof {
++    private static final String TAG = "OpenWsaSignatureSpoof";
++    private static final String META_DATA_KEY = "fake-signature";
++
++    /** SHA-256 of the DER-encoded microG release signing certificate. */
++    private static final String MICROG_CERT_SHA256 =
++            "9bd06727e62796c0130eb6dab39b73157451582cbd138e86c468acc395d14165";
++
++    private static final Set<String> PACKAGES = Set.of(
++            "com.google.android.gms",
++            "com.android.vending",
++            "com.google.android.gsf");
++
++    private static final long SIGNATURE_FLAGS =
++            PackageManager.GET_SIGNATURES | PackageManager.GET_SIGNING_CERTIFICATES;
++
++    private OpenWsaSignatureSpoof() {}
++
++    static void apply(PackageInfo info, PackageStateInternal ps, AndroidPackage pkg, long flags) {
++        if (info == null || ps == null || pkg == null || (flags & SIGNATURE_FLAGS) == 0) {
++            return;
++        }
++        if (!PACKAGES.contains(pkg.getPackageName())) {
++            return;
++        }
++        try {
++            if (!ps.isSystem() || !ps.isPrivileged()) {
++                return;
++            }
++            final Bundle metaData = pkg.getMetaData();
++            final String fake = metaData == null ? null : metaData.getString(META_DATA_KEY);
++            if (fake == null || fake.isEmpty() || !isSignedByMicroG(ps.getSigningDetails())) {
++                return;
++            }
++            info.signatures = new Signature[] {new Signature(fake)};
++        } catch (Throwable t) {
++            // System code must never fail because of this; fall back to the real signatures.
++            Slog.w(TAG, "Not faking signature of " + pkg.getPackageName(), t);
++        }
++    }
++
++    private static boolean isSignedByMicroG(SigningDetails details) throws Exception {
++        if (details == null) {
++            return false;
++        }
++        final Signature[] signers = details.getSignatures();
++        if (signers == null || signers.length != 1) {
++            return false;
++        }
++        final byte[] digest = MessageDigest.getInstance("SHA-256").digest(signers[0].toByteArray());
++        final StringBuilder hex = new StringBuilder(digest.length * 2);
++        for (byte b : digest) {
++            hex.append(Character.forDigit((b >> 4) & 0xf, 16)).append(Character.forDigit(b & 0xf, 16));
++        }
++        return MICROG_CERT_SHA256.contentEquals(hex);
++    }
++}

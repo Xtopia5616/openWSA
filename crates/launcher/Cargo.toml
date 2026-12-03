@@ -12,3 +12,12 @@ name = "openwsa"
 path = "src/main.rs"
 
 [dependencies]
+# 注册表、托盘气泡通知与消息窗口。其余 Win32 调用仍是手写的少量 FFI，避免为几个函数引入整个绑定。
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

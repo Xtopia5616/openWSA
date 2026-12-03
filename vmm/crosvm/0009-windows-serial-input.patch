@@ -71,7 +71,7 @@ index c9ceff71c..a45c98f82 100644
      Ok(com)
  }
 diff --git a/devices/src/serial/sys/windows.rs b/devices/src/serial/sys/windows.rs
-index 7799f31fd..89c29c4d5 100644
+index 7799f31fd..4f1154d63 100644
 --- a/devices/src/serial/sys/windows.rs
 +++ b/devices/src/serial/sys/windows.rs
 @@ -2,8 +2,12 @@
@@ -104,7 +104,7 @@ index 7799f31fd..89c29c4d5 100644
  use winapi::um::ioapiset::CancelIoEx;
  
  use crate::bus::BusDevice;
-@@ -39,6 +46,181 @@ pub struct SystemSerialParams {
+@@ -39,6 +46,271 @@ pub struct SystemSerialParams {
      pub kill_evt: Option<Event>,
  }
  
@@ -193,13 +193,80 @@ index 7799f31fd..89c29c4d5 100644
 +
 +impl SerialInput for PipeSerialInput {}
 +
-+/// Reads the host side of a serial named pipe until the pipe closes.
++/// Waits for a client to connect to the server named pipe using an overlapped `ConnectNamedPipe`
++/// call and reusing `evt`. Returns `false` if the pipe was aborted or hit a fatal error.
++fn wait_for_pipe_client(handle: RawDescriptor, evt: &Event) -> bool {
++    loop {
++        // SAFETY: OVERLAPPED is a plain C struct; zero is the documented initial value.
++        let mut overlapped: winapi::um::minwinbase::OVERLAPPED = unsafe { std::mem::zeroed() };
++        overlapped.hEvent = evt.as_raw_descriptor();
++        // SAFETY: `handle` is an overlapped named pipe handle and `overlapped` stays valid
++        // until `GetOverlappedResult` completes below.
++        let connected = unsafe {
++            winapi::um::namedpipeapi::ConnectNamedPipe(handle, &mut overlapped)
++        };
++        if connected != 0 {
++            return true;
++        }
++        let err = unsafe { winapi::um::errhandlingapi::GetLastError() };
++        match err {
++            winapi::shared::winerror::ERROR_PIPE_CONNECTED => return true,
++            winapi::shared::winerror::ERROR_NO_DATA => {
++                // Previous client closed before ConnectNamedPipe ran; reset the server handle.
++                // SAFETY: `handle` is a server named pipe handle.
++                unsafe { winapi::um::namedpipeapi::DisconnectNamedPipe(handle) };
++            }
++            winapi::shared::winerror::ERROR_IO_PENDING => {
++                let mut unused = 0u32;
++                // SAFETY: `overlapped` is the pending ConnectNamedPipe structure above.
++                let ok = unsafe {
++                    winapi::um::ioapiset::GetOverlappedResult(
++                        handle,
++                        &mut overlapped,
++                        &mut unused,
++                        1,
++                    )
++                };
++                if ok != 0 {
++                    return true;
++                }
++                let wait_err = unsafe { winapi::um::errhandlingapi::GetLastError() };
++                if wait_err == winapi::shared::winerror::ERROR_NO_DATA {
++                    // SAFETY: `handle` is a server named pipe handle.
++                    unsafe { winapi::um::namedpipeapi::DisconnectNamedPipe(handle) };
++                    continue;
++                }
++                if wait_err != winapi::shared::winerror::ERROR_OPERATION_ABORTED {
++                    error!(
++                        "serial input: ConnectNamedPipe failed: {}",
++                        io::Error::from_raw_os_error(wait_err as i32)
++                    );
++                }
++                return false;
++            }
++            // Non-server pipe/file handle (e.g. unit test or client end): proceed to reading.
++            winapi::shared::winerror::ERROR_INVALID_FUNCTION => return true,
++            winapi::shared::winerror::ERROR_OPERATION_ABORTED => return false,
++            _ => {
++                error!(
++                    "serial input: ConnectNamedPipe failed: {}",
++                    io::Error::from_raw_os_error(err as i32)
++                );
++                return false;
++            }
++        }
++    }
++}
++
++/// Reads the host side of a serial named pipe across client connect/disconnect cycles until the
++/// pipe itself is aborted or hits a fatal error.
 +///
 +/// The read is issued directly with `ReadFile`/`GetOverlappedResult` instead of
 +/// `read_overlapped_blocking`: that helper reuses one manual-reset event and in practice later
-+/// reads hung after the first chunk. Here every read gets a fresh auto-reset event, a short read
-+/// is normal, and `GetOverlappedResult` waits for the operation because the event wait has
-+/// already happened.
++/// reads hung after the first chunk. Here one auto-reset event is created once outside the loop
++/// and reused across `ConnectNamedPipe` and `ReadFile`, a short read is normal, and
++/// `DisconnectNamedPipe` resets the server handle when a client disconnects so a new client can
++/// connect.
 +fn read_pipe_input(
 +    pipe: PipeConnection,
 +    buffer: Arc<Mutex<VecDeque<u8>>>,
@@ -207,76 +274,99 @@ index 7799f31fd..89c29c4d5 100644
 +    closed: Arc<AtomicBool>,
 +) {
 +    let handle = pipe.as_raw_descriptor();
++    let read_evt = match Event::new_auto_reset() {
++        Ok(event) => event,
++        Err(e) => {
++            error!("serial input: failed to create a read event: {}", e);
++            closed.store(true, Ordering::SeqCst);
++            let _ = in_avail_evt.signal();
++            return;
++        }
++    };
 +    let mut buf = vec![0u8; 1024];
-+    loop {
-+        let read_evt = match Event::new_auto_reset() {
-+            Ok(event) => event,
-+            Err(e) => {
-+                error!("serial input: failed to create a read event: {}", e);
-+                break;
++    'connect: loop {
++        if !wait_for_pipe_client(handle, &read_evt) {
++            break 'connect;
++        }
++        loop {
++            // SAFETY: OVERLAPPED is a plain C struct; zero is the documented initial value.
++            let mut overlapped: winapi::um::minwinbase::OVERLAPPED = unsafe { std::mem::zeroed() };
++            overlapped.hEvent = read_evt.as_raw_descriptor();
++            // SAFETY: the handle belongs to `pipe`, `buf` outlives the operation, and hEvent is a
++            // valid auto-reset event.
++            let started = unsafe {
++                winapi::um::fileapi::ReadFile(
++                    handle,
++                    buf.as_mut_ptr() as *mut _,
++                    buf.len() as u32,
++                    std::ptr::null_mut(),
++                    &mut overlapped,
++                )
++            };
++            if started == 0 {
++                let err = unsafe { winapi::um::errhandlingapi::GetLastError() };
++                if err == winapi::shared::winerror::ERROR_PIPE_LISTENING {
++                    continue 'connect;
++                }
++                if err == winapi::shared::winerror::ERROR_BROKEN_PIPE
++                    || err == winapi::shared::winerror::ERROR_NO_DATA
++                {
++                    // SAFETY: `handle` is a server named pipe handle whose client disconnected.
++                    unsafe { winapi::um::namedpipeapi::DisconnectNamedPipe(handle) };
++                    continue 'connect;
++                }
++                if err == winapi::shared::winerror::ERROR_OPERATION_ABORTED {
++                    break 'connect;
++                }
++                if err != winapi::shared::winerror::ERROR_IO_PENDING {
++                    error!(
++                        "serial input: ReadFile failed: {}",
++                        io::Error::from_raw_os_error(err as i32)
++                    );
++                    break 'connect;
++                }
 +            }
-+        };
-+        // SAFETY: OVERLAPPED is a plain C struct; zero is the documented initial value.
-+        let mut overlapped: winapi::um::minwinbase::OVERLAPPED = unsafe { std::mem::zeroed() };
-+        overlapped.hEvent = read_evt.as_raw_descriptor();
-+        // SAFETY: the handle belongs to `pipe`, `buf` outlives the operation, and hEvent is a
-+        // valid event.
-+        let started = unsafe {
-+            winapi::um::fileapi::ReadFile(
-+                handle,
-+                buf.as_mut_ptr() as *mut _,
-+                buf.len() as u32,
-+                std::ptr::null_mut(),
-+                &mut overlapped,
-+            )
-+        };
-+        if started == 0 {
-+            let err = unsafe { winapi::um::errhandlingapi::GetLastError() };
-+            // No client yet: the pipe is still listening. Retry instead of giving up, otherwise a
-+            // host tool that connects a moment later never gets its input read.
-+            if err == winapi::shared::winerror::ERROR_PIPE_LISTENING {
-+                thread::sleep(Duration::from_millis(20));
-+                continue;
-+            }
-+            if err == winapi::shared::winerror::ERROR_BROKEN_PIPE {
-+                break;
-+            }
-+            if err != winapi::shared::winerror::ERROR_IO_PENDING {
++            let mut transferred: u32 = 0;
++            // SAFETY: `overlapped` is the structure passed to ReadFile above.
++            let completed = unsafe {
++                winapi::um::ioapiset::GetOverlappedResult(
++                    handle,
++                    &mut overlapped,
++                    &mut transferred,
++                    1,
++                )
++            };
++            if completed == 0 {
++                let err = unsafe { winapi::um::errhandlingapi::GetLastError() };
++                if err == winapi::shared::winerror::ERROR_BROKEN_PIPE
++                    || err == winapi::shared::winerror::ERROR_NO_DATA
++                {
++                    // SAFETY: `handle` is a server named pipe handle whose client disconnected.
++                    unsafe { winapi::um::namedpipeapi::DisconnectNamedPipe(handle) };
++                    continue 'connect;
++                }
++                if err == winapi::shared::winerror::ERROR_OPERATION_ABORTED {
++                    break 'connect;
++                }
 +                error!(
-+                    "serial input: ReadFile failed: {}",
++                    "serial input: GetOverlappedResult failed: {}",
 +                    io::Error::from_raw_os_error(err as i32)
 +                );
-+                break;
++                break 'connect;
 +            }
-+        }
-+        let mut transferred: u32 = 0;
-+        // SAFETY: `overlapped` is the structure passed to ReadFile above.
-+        let completed = unsafe {
-+            winapi::um::ioapiset::GetOverlappedResult(handle, &mut overlapped, &mut transferred, 1)
-+        };
-+        if completed == 0 {
-+            let err = unsafe { winapi::um::errhandlingapi::GetLastError() };
-+            if err == winapi::shared::winerror::ERROR_BROKEN_PIPE
-+                || err == winapi::shared::winerror::ERROR_OPERATION_ABORTED
-+            {
-+                break;
++            if transferred == 0 {
++                // The client closed its end; reset the pipe for the next client.
++                // SAFETY: `handle` is a server named pipe handle.
++                unsafe { winapi::um::namedpipeapi::DisconnectNamedPipe(handle) };
++                continue 'connect;
 +            }
-+            error!(
-+                "serial input: GetOverlappedResult failed: {}",
-+                io::Error::from_raw_os_error(err as i32)
-+            );
-+            break;
-+        }
-+        if transferred == 0 {
-+            // The client closed its end.
-+            break;
-+        }
-+        // Signal while holding the lock so the input thread cannot see "event signaled, empty".
-+        let mut queued = buffer.lock();
-+        queued.extend(buf[..transferred as usize].iter().copied());
-+        if let Err(e) = in_avail_evt.signal() {
-+            error!("serial input: failed to signal the input event: {}", e);
-+            break;
++            // Signal while holding the lock so the input thread cannot see "event signaled, empty".
++            let mut queued = buffer.lock();
++            queued.extend(buf[..transferred as usize].iter().copied());
++            if let Err(e) = in_avail_evt.signal() {
++                error!("serial input: failed to signal the input event: {}", e);
++                break 'connect;
++            }
 +        }
 +    }
 +    closed.store(true, Ordering::SeqCst);
@@ -286,7 +376,7 @@ index 7799f31fd..89c29c4d5 100644
  impl Serial {
      // Spawn the worker thread if it hasn't been spawned yet.
      pub(in crate::serial) fn handle_sync_thread(&mut self) {
-@@ -119,6 +301,22 @@ impl SerialDevice for Serial {
+@@ -119,6 +391,22 @@ impl SerialDevice for Serial {
          _options: SerialOptions,
          _keep_rds: Vec<RawDescriptor>,
      ) -> Serial {
@@ -309,7 +399,7 @@ index 7799f31fd..89c29c4d5 100644
          let system_params = SystemSerialParams {
              in_stream: Some(Box::new(pipe_in)),
              sync: None,
-@@ -128,7 +326,7 @@ impl SerialDevice for Serial {
+@@ -128,7 +416,7 @@ impl SerialDevice for Serial {
          let out_timestamp = false;
          Serial::new_common(
              interrupt_evt,
@@ -318,7 +408,7 @@ index 7799f31fd..89c29c4d5 100644
              Some(Box::new(pipe_out)),
              out_timestamp,
              system_params,
-@@ -232,6 +430,8 @@ mod tests {
+@@ -232,6 +520,8 @@ mod tests {
      #[cfg(windows)]
      #[test]
      fn named_pipe() {
@@ -327,7 +417,7 @@ index 7799f31fd..89c29c4d5 100644
          use base::named_pipes;
          use base::named_pipes::BlockingMode;
          use base::named_pipes::FramingMode;
-@@ -241,10 +441,10 @@ mod tests {
+@@ -241,10 +531,10 @@ mod tests {
          let pipe_in = named_pipes::create_server_pipe(
              &path_str,
              &FramingMode::Byte,
@@ -340,7 +430,7 @@ index 7799f31fd..89c29c4d5 100644
          )
          .unwrap();
  
-@@ -280,21 +480,13 @@ mod tests {
+@@ -280,22 +570,44 @@ mod tests {
              assert_eq!(client_pipe.read(&mut read_buf).unwrap(), 2);
              assert_eq!(read_buf, [b'T', b'D']);
  
@@ -364,5 +454,36 @@ index 7799f31fd..89c29c4d5 100644
 +            let mut input = device.input.take().expect("serial input");
 +            assert_eq!(input.read(&mut read_buf).unwrap(), 2);
              assert_eq!(read_buf, [1, 2]);
++
++            // Dropping the first client must disconnect the server pipe so a second client can
++            // connect and continue sending and receiving bytes.
++            drop(client_pipe);
++            let mut client_pipe_2 = None;
++            for _ in 0..50 {
++                match named_pipes::create_client_pipe(
++                    &path_str,
++                    &FramingMode::Byte,
++                    &BlockingMode::Wait,
++                    false,
++                ) {
++                    Ok(pipe) => {
++                        client_pipe_2 = Some(pipe);
++                        break;
++                    }
++                    Err(_) => thread::sleep(Duration::from_millis(10)),
++                }
++            }
++            let client_pipe_2 = client_pipe_2.expect("second client should reconnect");
++            device.write(serial_bus_address(DATA), b"O");
++            device.write(serial_bus_address(DATA), b"K");
++            assert_eq!(client_pipe_2.read(&mut read_buf).unwrap(), 2);
++            assert_eq!(read_buf, [b'O', b'K']);
++
++            client_pipe_2
++                .write(&[3, 4])
++                .expect("Failed to write to second client pipe");
++            assert_eq!(input.read(&mut read_buf).unwrap(), 2);
++            assert_eq!(read_buf, [3, 4]);
          }
      }
+ }

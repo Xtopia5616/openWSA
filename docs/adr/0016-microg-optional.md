@@ -1,6 +1,6 @@
 # ADR-0016：microG 不默认集成
 
-- 状态：已接受
+- 状态：已替代，见 [ADR-0021](0021-microg-default-restricted-spoofing.md)
 - 日期：2026-12-01
 - 来源：技术路线第 3 节；ADR-0006、ADR-0008
 

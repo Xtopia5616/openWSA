@@ -1,0 +1,207 @@
+package org.openwsa.agent;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.ServiceInfo;
+import android.hardware.display.DisplayManager;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.IBinder;
+import android.util.Log;
+
+import org.json.JSONObject;
+
+/** Foreground service that drives every polling loop of the guest agent. */
+public class AgentService extends Service {
+    private static final String CHANNEL = "openwsa_agent";
+
+    private HandlerThread thread;
+    private Handler handler;
+    private CommandRouter router;
+    private ClipboardSync clipboard;
+    private AppCatalog catalog;
+    private Provisioner provisioner;
+    private boolean reportedApps;
+    private long lastStatusMs;
+    private long lastProxyMs;
+    private boolean running;
+
+    private final BroadcastReceiver packageReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context c, Intent i) {
+            // Re-report 1 s after the last package change.
+            handler.removeCallbacks(reportApps);
+            handler.postDelayed(reportApps, 1000);
+        }
+    };
+
+    private final Runnable reportApps = new Runnable() {
+        @Override
+        public void run() {
+            catalog.report();
+            reportedApps = true;
+        }
+    };
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        nm.createNotificationChannel(new NotificationChannel(CHANNEL, "OpenWSA Agent",
+                NotificationManager.IMPORTANCE_MIN));
+        Notification n = new Notification.Builder(this, CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
+                .setContentTitle("OpenWSA")
+                .setContentText("Host integration active")
+                .build();
+        startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+
+        thread = new HandlerThread("openwsa-agent");
+        thread.start();
+        handler = new Handler(thread.getLooper());
+        router = new CommandRouter(this);
+        clipboard = new ClipboardSync(this);
+        catalog = new AppCatalog(this);
+        provisioner = new Provisioner(this);
+
+        IntentFilter pf = new IntentFilter();
+        pf.addAction(Intent.ACTION_PACKAGE_ADDED);
+        pf.addAction(Intent.ACTION_PACKAGE_REMOVED);
+        pf.addAction(Intent.ACTION_PACKAGE_CHANGED);
+        pf.addAction(Intent.ACTION_PACKAGE_REPLACED);
+        pf.addDataScheme("package");
+        registerReceiver(packageReceiver, pf, Context.RECEIVER_EXPORTED);
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (!running) {
+            running = true;
+            handler.post(provisionOnce);
+            handler.post(cmdLoop);
+            handler.post(imeLoop);
+            handler.post(clipLoop);
+            handler.post(statusLoop);
+        }
+        return START_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        running = false;
+        unregisterReceiver(packageReceiver);
+        thread.quitSafely();
+        Agent.CONTROL.close();
+        Agent.DATA.close();
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    private final Runnable provisionOnce = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                provisioner.apply();
+            } catch (RuntimeException e) {
+                Log.w(Agent.TAG, "provision failed", e);
+            }
+        }
+    };
+
+    private final Runnable cmdLoop = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                router.pollOnce();
+            } catch (RuntimeException e) {
+                Log.w(Agent.TAG, "cmd loop", e);
+            }
+            if (running) {
+                handler.postDelayed(this, 250);
+            }
+        }
+    };
+
+    private final Runnable imeLoop = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                ImeService.pollOnce();
+            } catch (RuntimeException e) {
+                Log.w(Agent.TAG, "ime loop", e);
+            }
+            if (running) {
+                handler.postDelayed(this, 100);
+            }
+        }
+    };
+
+    private final Runnable clipLoop = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                clipboard.syncOnce();
+                long now = System.currentTimeMillis();
+                if (now - lastProxyMs >= 5000) {
+                    lastProxyMs = now;
+                    provisioner.syncProxy();
+                    provisioner.applyRegionOnce();
+                }
+            } catch (RuntimeException e) {
+                Log.w(Agent.TAG, "clip loop", e);
+            }
+            if (running) {
+                handler.postDelayed(this, 500);
+            }
+        }
+    };
+
+    private final Runnable statusLoop = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                if (Agent.CONTROL.isConnected() || Agent.CONTROL.call("PING") != null) {
+                    if (!reportedApps && "1".equals(Props.get("sys.boot_completed"))) {
+                        reportApps.run();
+                    }
+                    long now = System.currentTimeMillis();
+                    if (lastStatusMs == 0 || now - lastStatusMs >= 30000) {
+                        lastStatusMs = now;
+                        reportStatus();
+                    }
+                }
+            } catch (RuntimeException e) {
+                Log.w(Agent.TAG, "status loop", e);
+            }
+            if (running) {
+                handler.postDelayed(this, 1000);
+            }
+        }
+    };
+
+    private void reportStatus() {
+        try {
+            DisplayManager dm = getSystemService(DisplayManager.class);
+            JSONObject req = new JSONObject()
+                    .put("op", "STATUS_REPORT")
+                    .put("boot_completed", "1".equals(Props.get("sys.boot_completed")))
+                    .put("ime_ready", Agent.imeReady)
+                    .put("accessibility", Agent.accessibilityReady)
+                    .put("notification", Agent.notificationReady)
+                    .put("display_count", dm.getDisplays().length)
+                    .put("native_bridge", Props.get("ro.dalvik.vm.native.bridge", "0"));
+            Agent.CONTROL.call(req);
+        } catch (org.json.JSONException ignored) {
+        }
+    }
+}

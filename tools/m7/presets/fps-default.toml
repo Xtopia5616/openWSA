@@ -1,0 +1,38 @@
+[meta]
+name = "FPS Default (Fair Mode)"
+fair_mode = true
+width = 1280
+height = 720
+
+[[dpad]]
+up = "W"
+down = "S"
+left = "A"
+right = "D"
+cx = 220
+cy = 540
+radius = 120
+
+[[tap]]
+key = "Space"
+x = 1100
+y = 590
+label = "Jump"
+
+[[tap]]
+key = "R"
+x = 960
+y = 630
+label = "Reload"
+
+[[tap]]
+key = "C"
+x = 1160
+y = 640
+label = "Crouch"
+
+[[aim]]
+toggle_key = "Backquote"
+cx = 860
+cy = 360
+sensitivity = 1.0

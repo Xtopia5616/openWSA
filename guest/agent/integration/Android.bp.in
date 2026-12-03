@@ -1,0 +1,38 @@
+// Generated bundle: OpenWSA guest agent (platform-signed priv-app).
+//
+// `android_app_import` in AOSP 17 only carries apk/certificate/privileged (and a
+// few signing flags): it has no `privapp_allowlist` or `use_embedded_native_libs`
+// property, so the allowlist is installed as its own file and the APK keeps its
+// embedded x86_64 library (extractNativeLibs=true in the manifest).
+android_app_import {
+    name: "OpenWSAAgent",
+    apk: "openwsa-agent.apk",
+    certificate: "platform",
+    privileged: true,
+    required: [
+        "privapp_permissions_org.openwsa.agent",
+        "default_permissions_org.openwsa.agent",
+    ],
+}
+
+// Privileged-permission allowlist for the agent. It must live in the same
+// partition as the priv-app (system/etc/permissions); the default prebuilt_etc
+// partition is system, so no explicit partition flag is needed.
+prebuilt_etc {
+    name: "privapp_permissions_org.openwsa.agent",
+    src: "privapp-permissions-openwsa-agent.xml",
+    sub_dir: "permissions",
+    filename_from_src: true,
+}
+
+// Default runtime grants (CAMERA, location). DefaultPermissionGrantPolicy reads
+// etc/default-permissions from every partition including system_ext, and putting
+// it there keeps it out of the generic_system.mk artifact path requirement that
+// system/ files are subject to.
+prebuilt_etc {
+    name: "default_permissions_org.openwsa.agent",
+    src: "default-permissions-openwsa-agent.xml",
+    sub_dir: "default-permissions",
+    system_ext_specific: true,
+    filename_from_src: true,
+}

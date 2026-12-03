@@ -6,7 +6,10 @@ mod sysinfo;
 use std::process::ExitCode;
 
 use render::{Check, Level, Report};
-use sysinfo::{EnvInfo, GpuInfo, MIN_WINDOWS_BUILD, MemoryInfo, OsInfo, VulkanStatus, WhpStatus};
+use sysinfo::{
+    EnvInfo, GpuInfo, MIN_WINDOWS_BUILD, MemoryInfo, OsInfo, VulkanDeviceCounts, VulkanStatus,
+    WhpStatus,
+};
 
 pub fn run(strict: bool) -> ExitCode {
     let report = probe();
@@ -65,18 +68,36 @@ fn os_line(os: &OsInfo) -> String {
     }
 }
 
+/// 启动一台客机至少要在提交额度里预留的空间。低于这个值时 crosvm 分配客机内存
+/// 会拿到 Win32 1455（ERROR_COMMITMENT_LIMIT）。
+const MIN_COMMIT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
 fn memory_line(memory: &MemoryInfo) -> String {
     format!(
-        "{} 可用 / {} 总计",
+        "{} 可用 / {} 总计，提交可用 {}",
         render::format_bytes(memory.available_bytes),
-        render::format_bytes(memory.total_bytes)
+        render::format_bytes(memory.total_bytes),
+        render::format_bytes(memory.commit_available_bytes)
     )
 }
 
 fn hypervisor_line(env: &EnvInfo) -> String {
     match &env.hypervisor.vendor {
-        Some(vendor) => format!("已启动（{vendor}）"),
+        Some(vendor) if sysinfo::is_hyperv(vendor) => format!("已启动（{vendor}）"),
+        Some(vendor) => format!("检测到第三方监控程序（{vendor}）"),
         None => "未检测到".to_string(),
+    }
+}
+
+/// 非 Hyper-V 的监控程序与 WHP 互斥：VMware、VirtualBox、KVM 的厂商标识不同，
+/// 这种情况下即使 WHP 接口在，客机也起不来，要提示先卸载或关闭它们。
+fn hypervisor_check(vendor: Option<&str>) -> Option<Check> {
+    match vendor {
+        Some(vendor) if sysinfo::is_hyperv(vendor) => None,
+        Some(vendor) => Some(Check::warn(format!(
+            "检测到非 Hyper-V 的虚拟机监控程序（{vendor}）：WHP 需要 Hyper-V 式监控程序，请先关闭或卸载它",
+        ))),
+        None => None,
     }
 }
 
@@ -118,7 +139,13 @@ fn vulkan_line(vulkan: &VulkanStatus) -> String {
         VulkanStatus::NotInstalled => "未安装 vulkan-1.dll".to_string(),
         VulkanStatus::Incomplete => "加载器缺少必要导出".to_string(),
         VulkanStatus::NoDevices => "加载器可用，未枚举到物理设备".to_string(),
-        VulkanStatus::Devices(count) => format!("加载器可用，{count} 个物理设备"),
+        VulkanStatus::Devices(counts) if counts.software == 0 => {
+            format!("加载器可用，{} 个物理设备", counts.total)
+        }
+        VulkanStatus::Devices(counts) => format!(
+            "加载器可用，{} 个物理设备（其中 {} 个软件 ICD）",
+            counts.total, counts.software
+        ),
         VulkanStatus::Error(code) => format!("实例创建失败（VkResult {code}）"),
     }
 }
@@ -157,6 +184,10 @@ fn checks(env: &EnvInfo) -> Vec<Check> {
         ))),
     }
 
+    if let Some(check) = hypervisor_check(env.hypervisor.vendor.as_deref()) {
+        checks.push(check);
+    }
+
     if env.cpu.firmware_virtualization {
         checks.push(Check::ok("固件已开启 CPU 虚拟化（VT-x/AMD-V）"));
     } else if matches!(env.whp, WhpStatus::Available) {
@@ -169,6 +200,8 @@ fn checks(env: &EnvInfo) -> Vec<Check> {
         ));
     }
 
+    checks.push(commit_check(env.memory.commit_available_bytes));
+
     match env.vbs {
         Some(1) => checks.push(Check::info(
             "VBS 正在运行：WHP 运行在 Hyper-V 之上，与 WSL2、VBS 共存",
@@ -178,9 +211,7 @@ fn checks(env: &EnvInfo) -> Vec<Check> {
     }
 
     match &env.vulkan {
-        VulkanStatus::Devices(count) => checks.push(Check::ok(format!(
-            "Vulkan 可用：{count} 个物理设备，满足 gfxstream 宿主渲染条件"
-        ))),
+        VulkanStatus::Devices(counts) => checks.push(vulkan_device_check(*counts)),
         VulkanStatus::NoDevices => checks.push(Check::warn(
             "Vulkan 加载器可用，但未枚举到物理设备：检查显卡驱动",
         )),
@@ -206,6 +237,41 @@ fn checks(env: &EnvInfo) -> Vec<Check> {
     checks
 }
 
+fn commit_check(commit_available_bytes: u64) -> Check {
+    if commit_available_bytes >= MIN_COMMIT_BYTES {
+        Check::ok(format!(
+            "提交内存充足：可用 {}，够启动客机",
+            render::format_bytes(commit_available_bytes)
+        ))
+    } else {
+        Check::warn(format!(
+            "可用提交内存仅 {}：低于 {}，分配客机内存时可能报 Win32 1455，先关闭占内存的程序或调大页面文件",
+            render::format_bytes(commit_available_bytes),
+            render::format_bytes(MIN_COMMIT_BYTES)
+        ))
+    }
+}
+
+fn vulkan_device_check(counts: VulkanDeviceCounts) -> Check {
+    if counts.hardware() > 0 {
+        let software = counts.software;
+        let detail = if software == 0 {
+            String::new()
+        } else {
+            format!("，另有 {software} 个软件 ICD 不计入")
+        };
+        Check::ok(format!(
+            "Vulkan 可用：{} 个硬件设备{detail}，满足 gfxstream 宿主渲染条件",
+            counts.hardware()
+        ))
+    } else {
+        Check::warn(format!(
+            "只枚举到 {} 个软件 Vulkan 实现（如 SwiftShader、lavapipe）：gfxstream 需要厂商 Vulkan 驱动，请安装或更新显卡驱动",
+            counts.total
+        ))
+    }
+}
+
 fn summary(checks: &[Check]) -> String {
     let failures = checks
         .iter()
@@ -221,5 +287,104 @@ fn summary(checks: &[Check]) -> String {
         format!("结论：WHP 可用，另有 {warnings} 项建议在 M1 前处理。")
     } else {
         "结论：环境满足 M0 的启动条件。".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gib(count: u64) -> u64 {
+        count * 1024 * 1024 * 1024
+    }
+
+    #[test]
+    fn commit_memory_above_threshold_passes() {
+        let check = commit_check(gib(8));
+        assert_eq!(check.level, Level::Ok);
+        assert!(check.text.contains("提交内存充足"));
+    }
+
+    #[test]
+    fn commit_memory_below_threshold_warns_about_1455() {
+        let check = commit_check(gib(1));
+        assert_eq!(check.level, Level::Warn);
+        assert!(check.text.contains("1455"), "{}", check.text);
+        assert!(check.text.contains("4.0 GiB"), "{}", check.text);
+    }
+
+    #[test]
+    fn commit_memory_at_threshold_passes() {
+        assert_eq!(commit_check(MIN_COMMIT_BYTES).level, Level::Ok);
+    }
+
+    #[test]
+    fn memory_line_reports_physical_and_commit() {
+        let line = memory_line(&MemoryInfo {
+            total_bytes: gib(32),
+            available_bytes: gib(16),
+            commit_available_bytes: gib(40),
+        });
+        assert!(line.contains("16.0 GiB"), "{line}");
+        assert!(line.contains("32.0 GiB"), "{line}");
+        assert!(line.contains("提交可用 40.0 GiB"), "{line}");
+    }
+
+    fn counts(total: u32, software: u32) -> VulkanDeviceCounts {
+        VulkanDeviceCounts { total, software }
+    }
+
+    #[test]
+    fn vulkan_with_only_hardware_passes() {
+        let check = vulkan_device_check(counts(2, 0));
+        assert_eq!(check.level, Level::Ok);
+        assert!(check.text.contains("2 个硬件设备"), "{}", check.text);
+        assert!(!check.text.contains("软件 ICD"), "{}", check.text);
+    }
+
+    #[test]
+    fn vulkan_with_mixed_devices_passes_and_mentions_software() {
+        let check = vulkan_device_check(counts(3, 1));
+        assert_eq!(check.level, Level::Ok);
+        assert!(check.text.contains("2 个硬件设备"), "{}", check.text);
+        assert!(check.text.contains("1 个软件 ICD"), "{}", check.text);
+    }
+
+    #[test]
+    fn vulkan_with_only_software_warns() {
+        let check = vulkan_device_check(counts(1, 1));
+        assert_eq!(check.level, Level::Warn);
+        assert!(check.text.contains("软件 Vulkan 实现"), "{}", check.text);
+        assert!(check.text.contains("gfxstream"), "{}", check.text);
+    }
+
+    #[test]
+    fn vulkan_line_distinguishes_software_icd() {
+        assert_eq!(
+            vulkan_line(&VulkanStatus::Devices(counts(2, 0))),
+            "加载器可用，2 个物理设备"
+        );
+        assert_eq!(
+            vulkan_line(&VulkanStatus::Devices(counts(3, 1))),
+            "加载器可用，3 个物理设备（其中 1 个软件 ICD）"
+        );
+    }
+
+    #[test]
+    fn hypervisor_check_ignores_hyperv_and_absent_vendors() {
+        assert!(hypervisor_check(Some("Microsoft Hv")).is_none());
+        assert!(hypervisor_check(None).is_none());
+        assert_eq!(
+            hypervisor_check(Some("VMwareVMware")).map(|check| check.level),
+            Some(Level::Warn)
+        );
+    }
+
+    #[test]
+    fn third_party_hypervisor_check_mentions_vendor() {
+        let check = hypervisor_check(Some("VBoxVBoxVBox")).expect("应当给出提示");
+        assert_eq!(check.level, Level::Warn);
+        assert!(check.text.contains("VBoxVBoxVBox"), "{}", check.text);
+        assert!(check.text.contains("Hyper-V"), "{}", check.text);
     }
 }

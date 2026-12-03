@@ -1,0 +1,257 @@
+package org.openwsa.agent;
+
+import android.app.ActivityOptions;
+import android.content.ComponentName;
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Environment;
+import android.provider.MediaStore;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.lang.reflect.Method;
+
+/** Executes host commands delivered through CMD_POLL and reports results. */
+final class CommandRouter {
+    private final Context ctx;
+    private final ApkInstaller installer;
+    private final LocationBridge location;
+    private final CameraBridge camera;
+
+    CommandRouter(Context ctx) {
+        this.ctx = ctx;
+        this.installer = new ApkInstaller(ctx);
+        this.location = new LocationBridge(ctx);
+        this.camera = new CameraBridge(ctx);
+    }
+
+    void pollOnce() {
+        JSONObject r;
+        try {
+            r = Agent.CONTROL.call(new JSONObject().put("op", "CMD_POLL").put("max", 8));
+        } catch (JSONException e) {
+            return;
+        }
+        if (r == null || !r.optBoolean("ok", false)) {
+            return;
+        }
+        JSONArray cmds = r.optJSONArray("commands");
+        if (cmds == null) {
+            return;
+        }
+        for (int i = 0; i < cmds.length(); i++) {
+            JSONObject c = cmds.optJSONObject(i);
+            if (c != null) {
+                execute(c);
+            }
+        }
+    }
+
+    private void execute(JSONObject cmd) {
+        long id = cmd.optLong("id");
+        String op = cmd.optString("op");
+        String error = null;
+        try {
+            switch (op) {
+                case "APP_LAUNCH":
+                    error = launch(cmd.optString("package"), cmd.optString("activity"),
+                            cmd.optInt("display_id", 0));
+                    break;
+                case "APP_STOP":
+                    error = stop(cmd.optString("package"));
+                    break;
+                case "APK_INSTALL":
+                    error = installer.install(cmd.optString("name"), cmd.optLong("size"));
+                    break;
+                case "FILE_RECEIVE":
+                    error = receiveDroppedFile(cmd.optLong("drop_id"), cmd.optString("name"),
+                            cmd.optLong("size"));
+                    break;
+                case "CAMERA_FRAME":
+                    error = camera.receiveFrame(cmd.optLong("drop_id"), cmd.optString("name"),
+                            cmd.optLong("size"), cmd.optInt("width", 1280),
+                            cmd.optInt("height", 720));
+                    break;
+                case "CAMERA_STREAM_START":
+                    error = CameraStream.INSTANCE.start(
+                            cmd.optInt("width", 1280), cmd.optInt("height", 720),
+                            cmd.optString("format", "yuyv"), cmd.optInt("fps", 30),
+                            cmd.optString("source", "host"));
+                    break;
+                case "CAMERA_STREAM_STOP":
+                    CameraStream.INSTANCE.stop();
+                    break;
+                case "LOCATION_SET":
+                    error = location.update(
+                            cmd.optDouble("lat"),
+                            cmd.optDouble("lon"),
+                            cmd.optDouble("alt", 0.0),
+                            (float) cmd.optDouble("accuracy", 5.0),
+                            (float) cmd.optDouble("speed", 0.0),
+                            (float) cmd.optDouble("bearing", 0.0));
+                    break;
+                case "LOCATION_CLEAR":
+                    error = location.clear();
+                    break;
+                case "DISPLAY0_FOCUS":
+                    error = focusDisplay0();
+                    break;
+                default:
+                    error = "unknown_op:" + op;
+            }
+        } catch (RuntimeException e) {
+            Log.w(Agent.TAG, "command " + op + " failed", e);
+            error = String.valueOf(e);
+        }
+        try {
+            JSONObject res = new JSONObject().put("op", "CMD_RESULT").put("id", id)
+                    .put("ok", error == null);
+            if (error != null) {
+                res.put("error", error);
+            }
+            Agent.CONTROL.call(res);
+        } catch (JSONException ignored) {
+        }
+    }
+
+    private String launch(String pkg, String activity, int displayId) {
+        if (pkg.isEmpty()) {
+            return "missing_package";
+        }
+        Intent intent;
+        if (!activity.isEmpty()) {
+            intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                    .setComponent(new ComponentName(pkg, activity));
+        } else {
+            intent = ctx.getPackageManager().getLaunchIntentForPackage(pkg);
+            if (intent == null) {
+                return "no_launch_intent";
+            }
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK
+                | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+        ActivityOptions opts = ActivityOptions.makeBasic();
+        opts.setLaunchDisplayId(displayId);
+        // Freeform windowing mode (5) via hidden API; ignored where unsupported.
+        try {
+            Method m = ActivityOptions.class.getMethod("setLaunchWindowingMode", int.class);
+            m.invoke(opts, 5);
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+        }
+        ctx.startActivity(intent, opts.toBundle());
+        return null;
+    }
+
+    private String stop(String pkg) {
+        if (pkg.isEmpty()) {
+            return "missing_package";
+        }
+        try {
+            Object am = ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            Method m = am.getClass().getMethod("forceStopPackage", String.class);
+            m.invoke(am, pkg);
+            return null;
+        } catch (ReflectiveOperationException e) {
+            return "force_stop_failed:" + e.getCause();
+        }
+    }
+
+    private String focusDisplay0() {
+        Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        ActivityOptions opts = ActivityOptions.makeBasic();
+        opts.setLaunchDisplayId(0);
+        ctx.startActivity(home, opts.toBundle());
+        return null;
+    }
+
+    private String receiveDroppedFile(long dropId, String rawName, long size) {
+        if (dropId <= 0) {
+            return "missing_drop_id";
+        }
+        String name = sanitizeFileName(rawName, "drop.bin");
+        ContentResolver resolver = ctx.getContentResolver();
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.Downloads.DISPLAY_NAME, name);
+        values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+        values.put(MediaStore.Downloads.IS_PENDING, 1);
+        Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+        if (uri == null) {
+            return "mediastore_insert_failed";
+        }
+        boolean success = false;
+        try (OutputStream out = resolver.openOutputStream(uri)) {
+            if (out == null) {
+                return "mediastore_open_failed";
+            }
+            String err = streamDropToOutput(dropId, size, out);
+            if (err != null) {
+                return err;
+            }
+            out.flush();
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.Downloads.IS_PENDING, 0);
+            resolver.update(uri, done, null, null);
+            success = true;
+            Agent.log("info", "received dropped file: " + name + " (" + size + " bytes)");
+            return null;
+        } catch (IOException | RuntimeException e) {
+            return "drop_write:" + e;
+        } finally {
+            if (!success) {
+                try {
+                    resolver.delete(uri, null, null);
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+    }
+
+    static String streamDropToOutput(long dropId, long size, OutputStream out) {
+        try {
+            long off = 0;
+            while (off < size) {
+                int want = (int) Math.min(DataClient.CHUNK, size - off);
+                DataClient.Reply r = Agent.DATA.dropRead(dropId, off, want);
+                if (!r.ok() || r.payload == null || r.payload.length == 0) {
+                    return "drop_read:" + r.error();
+                }
+                out.write(r.payload);
+                off += r.payload.length;
+            }
+            return null;
+        } catch (IOException | RuntimeException e) {
+            return "drop_stream:" + e;
+        }
+    }
+
+    static String sanitizeFileName(String raw, String fallback) {
+        if (raw == null || raw.isEmpty()) {
+            return fallback;
+        }
+        int slash = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf('\\'));
+        String base = slash >= 0 ? raw.substring(slash + 1) : raw;
+        if (base.isEmpty() || ".".equals(base) || "..".equals(base)) {
+            return fallback;
+        }
+        return base.replace('\0', '_');
+    }
+
+    static boolean packageInstalled(Context ctx, String pkg) {
+        try {
+            ctx.getPackageManager().getPackageInfo(pkg, 0);
+            return true;
+        } catch (PackageManager.NameNotFoundException e) {
+            return false;
+        }
+    }
+}

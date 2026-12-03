@@ -36,9 +36,35 @@ include device/google/cuttlefish/vsoc_x86_64_only/BoardConfig.mk
 # dummy-cpufreq.ko in the first stage (ADR-0011).
 BOARD_VENDOR_RAMDISK_KERNEL_MODULES := $(filter-out %/dummy-cpufreq.ko,$(wildcard $(BOARD_VENDOR_RAMDISK_KERNEL_MODULES)))
 
+# dummy-cpufreq is a test driver whose table has two fake frequencies; once it
+# loads it registers an active policy and Android derives bogus capacity from it,
+# which ADR-0011 rules out. Do not ship it on any partition.
+BOARD_VENDOR_KERNEL_MODULES := $(filter-out %/dummy-cpufreq.ko,$(BOARD_VENDOR_KERNEL_MODULES))
+
 # Disable guest cpufreq MSR writes and deep ACPI C-states; idle stays on HLT.
 # Must stay in sync with image/prepare-whp.py (ADR-0011).
 BOARD_KERNEL_CMDLINE += intel_pstate=disable cpuidle.off=1 cpufreq.default_governor=performance
+
+# Host camera bridge: the vendor_dlkm v4l2loopback module is loaded by dlkm_loader
+# with these options (libmodprobe reads `module.param=value` from the kernel
+# command line). exclusive_caps=1 makes the node advertise capture only once a
+# producer holds it open, which is what the external camera provider (the
+# com.google.emulated.camera.provider.hal.v4l2 APEX) needs to enumerate it as a
+# camera; video_nr=10 avoids /dev/video0, which external_camera_config.xml
+# conventionally ignores as an internal device. Keep in sync with
+# image/prepare-whp.py.
+BOARD_KERNEL_CMDLINE += v4l2loopback.exclusive_caps=1 v4l2loopback.video_nr=10 v4l2loopback.card_label=OpenWSA_Camera
+
+# ARM64 native bridge (ADR-0004). Declaring the bridge architecture here is what
+# makes Soong build the arm64 guest world under /system/lib64/arm64 and append
+# arm64-v8a to ro.product.cpu.abilist; without it the Digitalis prebuilt bundle
+# installs files the linker never consults and ARM64-only APKs fail with
+# INSTALL_FAILED_NO_MATCHING_ABIS. The translator itself is staged as prebuilts
+# by `image/aosp17.sh stage --digitalis`.
+TARGET_NATIVE_BRIDGE_ARCH := arm64
+TARGET_NATIVE_BRIDGE_ARCH_VARIANT := armv8-a
+TARGET_NATIVE_BRIDGE_CPU_VARIANT := generic
+TARGET_NATIVE_BRIDGE_ABI := arm64-v8a
 
 ifeq ($(wildcard $(OPENWSA_KERNEL_DIR)/kernel-6.12),)
 $(error Missing $(OPENWSA_KERNEL_DIR)/kernel-6.12. Run `bash image/aosp17.sh stage` first.)
@@ -48,4 +74,10 @@ $(error Missing GKI modules in $(OPENWSA_KERNEL_DIR). Run `bash image/aosp17.sh 
 endif
 ifeq ($(wildcard $(KERNEL_MODULES_PATH)/*.ko),)
 $(error Missing virtual device modules in $(KERNEL_MODULES_PATH). Run `bash image/aosp17.sh stage` first.)
+endif
+
+# Guest agent SELinux domain (staged with `aosp17.sh stage --agent`).
+OPENWSA_AGENT_SEPOLICY := device/openwsa/openwsa_x86_64/agent/sepolicy
+ifneq ($(wildcard $(OPENWSA_AGENT_SEPOLICY)/openwsa_agent.te),)
+SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS += $(OPENWSA_AGENT_SEPOLICY)
 endif

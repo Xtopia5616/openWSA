@@ -1,0 +1,24 @@
+diff --git a/public/attributes b/public/attributes
+--- a/public/attributes
++++ b/public/attributes
+@@ -504,3 +504,9 @@
+ # HALs that use wrapfds should use this attribute
+ attribute wrapfd_hal_domain;
+ expandattribute wrapfd_hal_domain false;
++
++# OpenWSA: the platform-signed guest agent writes frames into the v4l2loopback
++# camera node (/dev/video10). It is carved out of the video_device neverallow in
++# private/app.te the same way AOSP carves out the DeviceAsWebcam service. The
++# attribute is set on the agent domain by device/openwsa/.../agent/sepolicy.
++attribute openwsa_camera_writer_domain;
+diff --git a/private/app.te b/private/app.te
+--- a/private/app.te
++++ b/private/app.te
+@@ -836,6 +836,7 @@
+ neverallow {
+     appdomain
+     -device_as_webcam
++    -openwsa_camera_writer_domain
+ } video_device:chr_file { read write };
+ 
+ # Prevent calling inotify on APKs. This can be used as a side channel

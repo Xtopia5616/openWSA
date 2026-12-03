@@ -1,0 +1,25 @@
+{
+  "release": "v0.3.18.252432",
+  "source": "https://github.com/microg/GmsCore/releases/tag/v0.3.18.252432",
+  "signing_cert_sha256": "9bd06727e62796c0130eb6dab39b73157451582cbd138e86c468acc395d14165",
+  "assets": [
+    {
+      "install_as": "GmsCore.apk",
+      "asset": "com.google.android.gms-252432036.apk",
+      "package": "com.google.android.gms",
+      "version_code": 252432036,
+      "size": 108520063,
+      "sha256": "1094fa60ace2367ac52bd08d1bd4f33fa8144ba930e355121b28234b8ebbf382",
+      "url": "https://github.com/microg/GmsCore/releases/download/v0.3.18.252432/com.google.android.gms-252432036.apk"
+    },
+    {
+      "install_as": "FakeStore.apk",
+      "asset": "com.android.vending-84022636.apk",
+      "package": "com.android.vending",
+      "version_code": 84022636,
+      "size": 4212484,
+      "sha256": "3f1bde2f72bca746fbb53b61a32c2a85fcb026f886ee96d6fe9a05de9a6c6d5b",
+      "url": "https://github.com/microg/GmsCore/releases/download/v0.3.18.252432/com.android.vending-84022636.apk"
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  System configuration for microG: keep its push connection alive through Doze and data saver,
+  do not throttle its location requests, and exempt it from the hidden-API restrictions its
+  Google-compatible client code relies on.
+-->
+<config>
+    <allow-in-power-save package="com.google.android.gms" />
+    <allow-in-data-usage-save package="com.google.android.gms" />
+    <allow-unthrottled-location package="com.google.android.gms" />
+    <hidden-api-whitelisted-app package="com.google.android.gms" />
+    <hidden-api-whitelisted-app package="com.android.vending" />
+</config>

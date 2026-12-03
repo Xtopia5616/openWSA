@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Runtime permissions granted to the OpenWSA guest agent at first boot, so the
+  host camera and location bridges do not need an interactive prompt. CAMERA also
+  puts the agent process in the `camera` group, which owns /dev/video* (ueventd:
+  0660 system camera) and is how it reaches the v4l2loopback node.
+-->
+<exceptions>
+    <exception package="org.openwsa.agent">
+        <permission name="android.permission.CAMERA" fixed="false" />
+        <permission name="android.permission.ACCESS_FINE_LOCATION" fixed="false" />
+        <permission name="android.permission.ACCESS_COARSE_LOCATION" fixed="false" />
+    </exception>
+</exceptions>
