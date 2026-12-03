@@ -452,9 +452,15 @@ class CameraStreamPolicyTests(unittest.TestCase):
         self.assertEqual(len(video), 1, rules)
         self.assertEqual(video[0][1], "0666")
 
-    def test_product_ships_the_ueventd_rule_on_the_vendor_partition(self) -> None:
+    def test_product_ships_the_ueventd_rule_on_the_odm_partition(self) -> None:
+        # /vendor/etc/ueventd.rc already belongs to the Cuttlefish vendor image, so the
+        # override rule installs to /odm, which ueventd imports after /vendor.
         mk = (IMAGE_DIR / "device/openwsa_x86_64/openwsa_x86_64.mk").read_text(encoding="utf-8")
         self.assertIn(
+            "device/openwsa/openwsa_x86_64/ueventd.rc:$(TARGET_COPY_OUT_ODM)/etc/ueventd.rc",
+            mk,
+        )
+        self.assertNotIn(
             "device/openwsa/openwsa_x86_64/ueventd.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc",
             mk,
         )

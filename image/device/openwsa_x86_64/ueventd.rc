@@ -15,7 +15,11 @@
 # opening the mode here does not give other app domains write access to camera
 # nodes. The camera provider keeps its own access through the `camera` group.
 #
-# /system/etc/ueventd.rc ends with `import /vendor/etc/ueventd.rc`, and
+# /system/etc/ueventd.rc imports /vendor/etc/ueventd.rc and then /odm/etc/ueventd.rc, and
 # DeviceHandler::GetDevicePermissions() scans the rule list in reverse order, so this
-# last-parsed rule overrides AOSP's `/dev/video*  0660  system  camera`.
+# last-parsed rule overrides the vendor image's `/dev/video*  0660  system  camera`.
+#
+# The file therefore installs to /odm/etc/ueventd.rc, not /vendor: Cuttlefish's vendor
+# image ships its own /vendor/etc/ueventd.rc (device/google/cuttlefish/shared/config),
+# and two rules generating that one path fail the Soong build graph.
 /dev/video10    0666    system    camera
