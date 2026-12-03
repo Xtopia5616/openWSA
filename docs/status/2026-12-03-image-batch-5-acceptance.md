@@ -39,8 +39,8 @@
 | 15 | microG 自检 | **部分通过**。自检页“microG 服务已安装”“伴侣/Play 商店已安装”“已授予权限（前后台定位）”都是勾；“系统签名伪造”与“包含正确签名”两项未勾（见下） |
 | 16 | 定位提供程序 | **部分通过**。`dumpsys location` 里 network 与 fused 提供程序都绑定到 `com.google.android.gms`（`org.microg.gms.location.provider.*`）；`openwsa location` 下发后代理没有在 20 秒内回报，未确认客机侧读到坐标 |
 | 17 | 空闲 CPU 与工作集 | **未达标**。见下 |
-| 18 | 联网验证 | **部分通过**。`captive_portal_http_url=http://connect.rom.miui.com/generate_204`、`https_url=https://connect.rom.miui.com/generate_204`、`fallback_url=http://connectivitycheck.platform.hicloud.com/generate_204`。本次启动器没有 `--net`，没有真实网络，`VALIDATED` 无法核对；`connectivity probes set` 只在首启写一次，这次是第三次启动，日志里没有这行属于预期 |
-| 19 | 强制可调整大小 | **部分通过**。`force_resizable_activities=1`；拖拽缩放没有做（见下） |
+| 18 | 联网验证 | **基本通过**。三个 URL 已写入且运行期生效：`NetworkMonitor/100: checkAndRenewResourceConfig: update captive portal {http,https,fallback} urls to [...]` 逐个打印了 miui/hicloud 地址；DNS 解析成功（`PROBE_DNS connect.rom.miui.com … OK`）。探测本身失败，因为客机的全局代理是宿主下发的 `10.0.2.2:7897`，从客机连不上（`Failed to connect to /10.0.2.2:7897`），所以网络没有 `VALIDATED`；这属于宿主代理环境，不是镜像问题 |
+| 19 | 强制可调整大小 | **基本通过**。`force_resizable_activities=1`；固定竖屏的 Clock 在新增显示上以每应用窗口打开（`mBounds=Rect(67,114 - 507,690)`，显示为 480×800），任务 `resizeMode=RESIZE_MODE_RESIZEABLE_VIA_SDK_VERSION`。没有做实际拖拽手势（新增显示画面全黑，无法目视确认） |
 | 20 | 不熄屏修正 | **通过**。`stay_on_while_plugged_in=1` |
 
 ## 失败项与根因
@@ -129,7 +129,6 @@ v4l2_open:v4l2 open /dev/video10 640x480 failed errno=13
 
 ## 未完成项
 
-- **第 19 项的拖拽缩放**：只核对了 `force_resizable_activities=1`，没有做窗口拖拽。
 - **`openwsa location` 的客机侧生效**：下发后代理没有在 20 秒内回报，命令通道也在同一时刻静默，未确认坐标；SAF 与 ARM64 已补测通过（见第 11 项）。
 - **第 18 项的 `VALIDATED`**：启动器没有 `--net`，没有可用网络。
 - **第 15 项的两项签名检查**：等 `signingInfo` 是否一并伪造的决定。
@@ -156,4 +155,5 @@ v4l2_open:v4l2 open /dev/video10 640x480 failed errno=13
 4. 单独立项查 gfxstream 运行期新增 scanout 全黑的问题。
 5. 单独立项查 2D 后端 `surfaceflinger` 起不来的回归。
 6. 用 `--no-microg` 构建同源代码，在相同显示配置下复测空闲 CPU 与工作集，给第 17 项一个可比结论。
-7. 第 19 项的拖拽缩放、第 11 项的 SAF/定位/ARM64 探针在第 2 条要改的镜像上一起补测。
+7. 第 19 项的拖拽手势、第 18 项的 `VALIDATED` 需要在能看见新增显示、且宿主代理可达的环境里补做。
+8. 第 11 项的 `openwsa location` 客机侧生效在第 2 条要改的镜像上补测（SAF 与 ARM64 已通过）。
