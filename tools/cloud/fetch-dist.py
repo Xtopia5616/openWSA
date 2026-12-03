@@ -28,15 +28,15 @@ import hashlib
 import importlib.util
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime
 
 HERE = pathlib.Path(__file__).resolve().parent
 DEFAULT_KEY = os.path.expanduser("~/.ssh/id_ed25519_zhixin")
-COMPLETE_MARKERS = ("build complete",)
-FAILURE_MARKERS = ("===== ABORTED", "ninja failed with:", "failed to build some targets")
 
 
 def load_ecs():
@@ -70,14 +70,30 @@ def tail_log(host: str, key: str, log: str, size: int = 6000) -> str:
 
 def log_state(text: str) -> str:
     """Classify the tail of a build log: complete, failed, or still running."""
-    # Only the tail matters; markers are printed once, at the end.
-    for marker in FAILURE_MARKERS:
-        if marker in text:
-            return "failed"
-    for marker in COMPLETE_MARKERS:
-        if marker in text:
+    # `m` prints "#### build completed successfully" for every sub-target (m nothing,
+    # m se_freeze_test, ...), which is why a bare substring match for "build complete"
+    # declared the build finished during preflight and pulled a stale dist. Only the
+    # script's own "=====" banner lines count.
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("=====") and "build complete" in stripped:
             return "complete"
+        if stripped.startswith("=====") and "ABORTED" in stripped:
+            return "failed"
+        if "ninja failed with:" in stripped or "failed to build some targets" in stripped:
+            return "failed"
     return "running"
+
+
+def last_start_epoch(text: str) -> float:
+    """Epoch of the last '===== ... build start <iso>' line, or 0 when absent."""
+    for line in reversed(text.splitlines()):
+        if "build start" not in line or not line.strip().startswith("====="):
+            continue
+        match = re.search(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d)", line)
+        if match:
+            return datetime.fromisoformat(match.group(1)).timestamp()
+    return 0.0
 
 
 def current_run(text: str) -> str:
@@ -120,19 +136,35 @@ def find_reusable(name: str, digest: str, roots: list[pathlib.Path]) -> pathlib.
     return None
 
 
-def newest_dist(host: str, key: str, source_dir: str) -> str:
+def newest_dist(host: str, key: str, source_dir: str, since: float) -> str:
+    """Newest m2-dist.* with SHA256SUMS that was written after `since`."""
     command = (
-        f"find {source_dir}/out -maxdepth 1 -type d -name 'm2-dist.*' -printf '%T@ %p\\n' "
-        "2>/dev/null | sort -rn | while read -r _ p; do [ -f \"$p/SHA256SUMS\" ] && { echo \"$p\"; break; }; done"
+        f"find {source_dir}/out -maxdepth 1 -type d -name 'm2-dist.*' "
+        "-printf '%T@ %p\\n' 2>/dev/null | sort -rn"
     )
     result = ssh(host, key, command)
-    return result.stdout.strip().splitlines()[-1] if result.stdout.strip() else ""
+    for line in result.stdout.splitlines():
+        parts = line.split(maxsplit=1)
+        if len(parts) != 2:
+            continue
+        try:
+            mtime = float(parts[0])
+        except ValueError:
+            continue
+        if mtime < since:
+            break  # the list is newest first
+        path = parts[1].strip()
+        probe = ssh(host, key, f"test -f {path}/SHA256SUMS && echo yes")
+        if probe.stdout.strip() == "yes":
+            return path
+    return ""
 
 
-def wait_for_build(host: str, key: str, log: str, timeout: float, interval: float) -> str:
+def wait_for_build(host: str, key: str, log: str, timeout: float, interval: float) -> tuple[str, str]:
     deadline = time.time() + timeout
     state = "running"
     last_print = 0.0
+    segment = ""
     while time.time() < deadline:
         # A wide window is needed to find this run's "build start" line; the log grows to
         # several MB and the batch script appends to it.
@@ -140,14 +172,14 @@ def wait_for_build(host: str, key: str, log: str, timeout: float, interval: floa
         segment = current_run(text)
         state = log_state(segment)
         if state != "running":
-            return state
+            return state, segment
         now = time.time()
         if now - last_print >= 60:
             last_line = next((line for line in reversed(segment.splitlines()) if line.strip()), "")
             print(f"  [{time.strftime('%H:%M:%S')}] {last_line[-160:]}", flush=True)
             last_print = now
         time.sleep(interval)
-    return "timeout"
+    return "timeout", segment
 
 
 def resolve_host(ecs, instance: str, region: str) -> str:
@@ -244,15 +276,19 @@ def main() -> int:
 
     print(f"host: {host}")
     print(f"log:  {args.log}")
-    state = wait_for_build(host, key, args.log, args.timeout * 60, args.interval)
+    state, segment = wait_for_build(host, key, args.log, args.timeout * 60, args.interval)
     print(f"build state: {state}")
     if state != "complete":
         print(tail_log(host, key, args.log, 4000))
         return 2
 
-    dist = newest_dist(host, key, args.source_dir)
+    # A complete banner alone is not enough: a stale dist would pass verification and
+    # hide a build that never produced its own. Require the dist to be newer than this
+    # run's start line.
+    since = last_start_epoch(segment)
+    dist = newest_dist(host, key, args.source_dir, max(since - 5, 0))
     if not dist:
-        raise SystemExit("no completed m2-dist.* directory with SHA256SUMS found")
+        raise SystemExit("build reported complete but no m2-dist.* newer than the run start has SHA256SUMS")
     print(f"dist: {dist}")
 
     roots = []

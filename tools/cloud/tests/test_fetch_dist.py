@@ -26,6 +26,12 @@ class LogStateTests(unittest.TestCase):
         text = "[ 42% 10/24] //frameworks/base:services\nninja: build stopped: subcommand failed? no\n"
         self.assertEqual(fetch_dist.log_state(text), "running")
 
+    def test_recursive_make_success_is_not_a_build_completion(self) -> None:
+        # `m` prints this for every sub-target (m nothing, m se_freeze_test, ...); taking
+        # it as completion made the fetch tool pull the previous, stale dist.
+        text = "#### build completed successfully (9 seconds) ####\nTry enabling incremental analysis\n"
+        self.assertEqual(fetch_dist.log_state(text), "running")
+
     def test_batch_complete_marker_wins(self) -> None:
         text = "===== batch-8 build complete 2026-12-04T02:40:00+08:00 =====\n"
         self.assertEqual(fetch_dist.log_state(text), "complete")
@@ -42,6 +48,16 @@ class LogStateTests(unittest.TestCase):
         # Compiler diagnostics can contain "FAILED:" without the build having stopped.
         text = "FAILED: out/foo\nwarning: treated as error\n[ 90% 90/100] ...\n"
         self.assertEqual(fetch_dist.log_state(text), "running")
+
+
+class StartTimeTests(unittest.TestCase):
+    def test_parses_the_batch_start_line(self) -> None:
+        text = "===== batch-8 build start 2026-12-04T02:43:39+08:00 =====\n"
+        # 2026-12-04T02:43:39+08:00 == 2026-12-03T18:43:39Z
+        self.assertEqual(fetch_dist.last_start_epoch(text), 1796323419.0)
+
+    def test_missing_start_line_is_zero(self) -> None:
+        self.assertEqual(fetch_dist.last_start_epoch("no marker here\n"), 0.0)
 
 
 class CurrentRunTests(unittest.TestCase):
