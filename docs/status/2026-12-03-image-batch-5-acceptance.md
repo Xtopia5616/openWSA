@@ -37,7 +37,7 @@
 | 13 | microG 安装 | **通过**。`codePath=/system_ext/priv-app/GmsCore`、`versionName=0.3.18.252432`、`primaryCpuAbi=x86_64`、`privateFlags` 含 `PRIVILEGED`/`SYSTEM_EXT`；`INSTALL_LOCATION_PROVIDER` 与 `FAKE_PACKAGE_SIGNATURE` 均 `granted=true`；FakeStore 在 `/system_ext/priv-app/FakeStore` |
 | 14 | 签名伪造只对 microG 生效 | **通过**。`tools/dev/sig-probe` 实测：`com.google.android.gms` 与 `com.android.vending` 的 `signatures` 都是 `f0fd6c5b…`（=包内 `fake-signature`），`signingInfo` 仍是 microG 证书 `9bd06727…`；探针自己声明了同样的元数据与权限，但 `sig == signer`（真实调试证书），没有被伪造 |
 | 15 | microG 自检 | **部分通过**。自检页“microG 服务已安装”“伴侣/Play 商店已安装”“已授予权限（前后台定位）”都是勾；“系统签名伪造”与“包含正确签名”两项未勾（见下） |
-| 16 | 定位提供程序 | **部分通过**。`dumpsys location` 里 network 与 fused 提供程序都绑定到 `com.google.android.gms`（`org.microg.gms.location.provider.*`）；`openwsa location` 下发后代理没有在 20 秒内回报，未确认客机侧读到坐标 |
+| 16 | 定位提供程序 | **通过**。`dumpsys location` 里 network 与 fused 提供程序都绑定到 `com.google.android.gms`（`org.microg.gms.location.provider.*`）；`openwsa location 31.2304,121.4737` 之后 `dumpsys location` 出现 `last location=Location[gps 31.230400,121.473700 hAcc=5.0 … mock]`，宿主下发的模拟定位已落到客机 |
 | 17 | 空闲 CPU 与工作集 | **未达标**。见下 |
 | 18 | 联网验证 | **基本通过**。三个 URL 已写入且运行期生效：`NetworkMonitor/100: checkAndRenewResourceConfig: update captive portal {http,https,fallback} urls to [...]` 逐个打印了 miui/hicloud 地址；DNS 解析成功（`PROBE_DNS connect.rom.miui.com … OK`）。探测本身失败，因为客机的全局代理是宿主下发的 `10.0.2.2:7897`，从客机连不上（`Failed to connect to /10.0.2.2:7897`），所以网络没有 `VALIDATED`；这属于宿主代理环境，不是镜像问题 |
 | 19 | 强制可调整大小 | **基本通过**。`force_resizable_activities=1`；固定竖屏的 Clock 在新增显示上以每应用窗口打开（`mBounds=Rect(67,114 - 507,690)`，显示为 480×800），任务 `resizeMode=RESIZE_MODE_RESIZEABLE_VIA_SDK_VERSION`。没有做实际拖拽手势（新增显示画面全黑，无法目视确认） |
@@ -156,4 +156,4 @@ v4l2_open:v4l2 open /dev/video10 640x480 failed errno=13
 5. 单独立项查 2D 后端 `surfaceflinger` 起不来的回归。
 6. 用 `--no-microg` 构建同源代码，在相同显示配置下复测空闲 CPU 与工作集，给第 17 项一个可比结论。
 7. 第 19 项的拖拽手势、第 18 项的 `VALIDATED` 需要在能看见新增显示、且宿主代理可达的环境里补做。
-8. 第 11 项的 `openwsa location` 客机侧生效在第 2 条要改的镜像上补测（SAF 与 ARM64 已通过）。
+8. 第 11 项的 SAF、`openwsa location`、ARM64 探针已补测通过；剩余只有第 19 项的拖拽手势与第 18 项的 `VALIDATED` 需要环境支持。
