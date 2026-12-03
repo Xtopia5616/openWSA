@@ -64,6 +64,28 @@ Groups: 1079 3003 9997 20039 50039
 
 方案 2 与第四批记录的判断一致，传感器/HAL 一侧也有现成位置；方案 3 最省事，代价是 DAC 边界变宽。选定方案前不要只改 SELinux 就重编镜像，否则第 10 项仍会以 `errno=13` 失败。
 
+## 选定方案 3，并随下一次构建生效
+
+下一批镜像先走方案 3，把写入门留给 SELinux：
+
+- `image/device/openwsa_x86_64/ueventd.rc`：`/dev/video10 0666 system camera`。覆盖顺序是查过的：`/system/etc/ueventd.rc` 末尾 `import /vendor/etc/ueventd.rc`，而 `DeviceHandler::GetDevicePermissions()`（`system/core/init/devices.cpp`）**倒序**扫描规则、取第一条匹配的，所以最后解析的 vendor 规则覆盖 AOSP 的 `/dev/video* 0660 system camera`。
+- `openwsa_x86_64.mk` 把它 `PRODUCT_COPY_FILES` 到 `$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc`。
+
+为什么先选它：只改一处镜像数据、不碰框架、不引入新 IPC，回退就是删两行；写 `video_device` 仍然只对 `openwsa_agent` 一个域开放（neverallow 豁免），0666 只是解开 DAC 那一层。代价是任何进程都能 `open()` 这个节点，能写到什么程度仍由 SELinux 决定。
+
+留待方案 2 的场合：要做到“代理根本没有节点写权限”，需要那个属于 `camera` 组的厂商辅助进程持写端、代理只把帧交给它；这是新增组件与协议，按独立改动做，不在这一批。
+
+构建时的第一个风险是目的地冲突：Cuttlefish 的 vendor 若已经带 `ueventd.rc`，`PRODUCT_COPY_FILES` 会在 Soong 里报重复目标，`preflight --soong` 几分钟内就能看到；真冲突时改成合并进现有文件而不是覆盖。
+
+开机验收比第四批第 10 项多两步：
+
+```bash
+ls -l /dev/video10        # 期望 crw-rw-rw- 1 system camera
+# 再发 CAMERA_STREAM，logcat -s OpenWSA 应有 camera stream started
+```
+
+`ls` 仍是 `crw-rw----` 说明 vendor 规则没生效（目的地冲突或解析顺序），此时先看 `/vendor/etc/ueventd.rc` 是否被装进镜像，再查 `dmesg`/`logcat` 里 `ueventd` 的告警。
+
 ## 构建与验收
 
 下一次云端构建前先跑失败快的策略编译：

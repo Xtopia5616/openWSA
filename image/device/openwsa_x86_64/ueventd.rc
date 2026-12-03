@@ -1,0 +1,21 @@
+# OpenWSA: DAC permissions for the host camera bridge node.
+#
+# The platform-signed guest agent (org.openwsa.agent) writes frames into the
+# v4l2loopback node /dev/video10, and the external V4L2 camera provider reads them
+# back. AOSP's /system/etc/ueventd.rc creates video nodes as 0660 system:camera,
+# which used to be reachable for the agent through the `camera` group that the
+# CAMERA permission added to an app process. Android 9 removed AID_CAMERA from the
+# permission-to-AID map, so no app process gets group 1006 any more, and even with
+# CAMERA granted the agent's open() failed with EACCES (errno=13):
+# docs/status/2026-12-03-image-batch-5-acceptance.md, item 10.
+#
+# Writing to video_device is still gated by SELinux rather than DAC: the neverallow
+# in system/sepolicy/private/app.te exempts only openwsa_camera_writer_domain, which
+# is set on openwsa_agent alone (image/patches/system/sepolicy/0001-*.patch), so
+# opening the mode here does not give other app domains write access to camera
+# nodes. The camera provider keeps its own access through the `camera` group.
+#
+# /system/etc/ueventd.rc ends with `import /vendor/etc/ueventd.rc`, and
+# DeviceHandler::GetDevicePermissions() scans the rule list in reverse order, so this
+# last-parsed rule overrides AOSP's `/dev/video*  0660  system  camera`.
+/dev/video10    0666    system    camera

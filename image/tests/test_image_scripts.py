@@ -429,6 +429,23 @@ class CameraStreamPolicyTests(unittest.TestCase):
         self.assertIn("typeattribute openwsa_agent openwsa_camera_writer_domain;", te)
         self.assertIn("allow openwsa_agent video_device:chr_file rw_file_perms;", te)
 
+    def test_node_mode_lets_the_agent_open_it_without_the_camera_group(self) -> None:
+        # SELinux is not enough: the agent has no camera group, so /dev/video10 must
+        # be openable by uid in DAC too (acceptance item 10, errno=13).
+        rc = (IMAGE_DIR / "device/openwsa_x86_64/ueventd.rc").read_text(encoding="utf-8")
+        rules = [line.split() for line in rc.splitlines()
+                 if line.strip() and not line.lstrip().startswith("#")]
+        video = [rule for rule in rules if rule[0] == "/dev/video10"]
+        self.assertEqual(len(video), 1, rules)
+        self.assertEqual(video[0][1], "0666")
+
+    def test_product_ships_the_ueventd_rule_on_the_vendor_partition(self) -> None:
+        mk = (IMAGE_DIR / "device/openwsa_x86_64/openwsa_x86_64.mk").read_text(encoding="utf-8")
+        self.assertIn(
+            "device/openwsa/openwsa_x86_64/ueventd.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc",
+            mk,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -107,7 +107,7 @@ v4l2_open:v4l2 open /dev/video10 640x480 failed errno=13
 ## 后续动作
 
 1. 代理 `Provisioner.applyRegionOnce` 打出 `getCause()`，本地重编代理、平台密钥重签后覆盖安装，定位并修掉语言设置失败。
-2. 摄像头视频流改为厂商辅助进程写入 `/dev/video10`（或把节点权限改成代理可写），随下一次镜像改动生效。
+2. 摄像头视频流：已选定按节点权限方案处理（`ueventd.rc` 把 `/dev/video10` 放开到 0666，SELinux neverallow 豁免仍是写入门），随下一次镜像改动生效，见[摄像头视频流的 SELinux 方案](2026-12-03-camera-stream-selinux.md)；厂商辅助进程持写端留在后续加固。
 3. 单独立项查 gfxstream 运行期新增 scanout 全黑的问题。
 4. 用 `--no-microg` 构建同源代码，在相同显示配置下复测空闲 CPU 与工作集，给第 17 项一个可比结论。
 5. 宿主窗口抓取在长时间运行后会超时（与客机无关的宿主侧问题），做 UI 验收时改用更稳的方式，或把抓图放到一次性进程里重试。

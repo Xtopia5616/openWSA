@@ -70,6 +70,13 @@ PRODUCT_COPY_FILES += \
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.camera.external.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.external.xml
 
+# The agent writes frames into /dev/video10 but is not in the `camera` group (Android
+# 9 dropped AID_CAMERA from the permission-to-AID map), so the node's DAC mode has to
+# allow it. SELinux still restricts video_device writes to openwsa_agent through the
+# neverallow carve-out in image/patches/system/sepolicy.
+PRODUCT_COPY_FILES += \
+    device/openwsa/openwsa_x86_64/ueventd.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc
+
 # Language packs. The host's language is applied at first boot (LOCALE_INFO), which only
 # changes the UI if the framework carries that locale's resources. Product variables from the
 # inherited makefiles are merged with this node's own values afterwards, so this only adds
