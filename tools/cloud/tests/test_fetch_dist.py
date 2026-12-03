@@ -44,6 +44,20 @@ class LogStateTests(unittest.TestCase):
         self.assertEqual(fetch_dist.log_state(text), "running")
 
 
+class CurrentRunTests(unittest.TestCase):
+    def test_a_previous_run_completion_does_not_end_the_wait(self) -> None:
+        text = (
+            "===== batch-7 build complete 2026-12-03T21:15:05+08:00 =====\n"
+            "===== batch-8 build start 2026-12-04T02:02:26+08:00 =====\n"
+            "[ 10% 1/10] //frameworks/base:services\n"
+        )
+        self.assertEqual(fetch_dist.log_state(fetch_dist.current_run(text)), "running")
+
+    def test_text_without_a_start_marker_is_kept(self) -> None:
+        text = "[ 99% 9/10] link\n"
+        self.assertEqual(fetch_dist.current_run(text), text)
+
+
 class ParseSumsTests(unittest.TestCase):
     def test_parses_two_column_lines(self) -> None:
         text = (

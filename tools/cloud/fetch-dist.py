@@ -80,6 +80,13 @@ def log_state(text: str) -> str:
     return "running"
 
 
+def current_run(text: str) -> str:
+    """Drop everything before the last 'build start' so a previous run's end marker
+    (the log is appended to) cannot be mistaken for this run's."""
+    marker = text.rfind("build start")
+    return text[marker:] if marker >= 0 else text
+
+
 def parse_sums(text: str) -> dict[str, str]:
     """SHA256SUMS -> {file name: digest}. Names are kept relative to the dist dir."""
     sums = {}
@@ -127,13 +134,16 @@ def wait_for_build(host: str, key: str, log: str, timeout: float, interval: floa
     state = "running"
     last_print = 0.0
     while time.time() < deadline:
-        text = tail_log(host, key, log)
-        state = log_state(text)
+        # A wide window is needed to find this run's "build start" line; the log grows to
+        # several MB and the batch script appends to it.
+        text = tail_log(host, key, log, 200_000)
+        segment = current_run(text)
+        state = log_state(segment)
         if state != "running":
             return state
         now = time.time()
         if now - last_print >= 60:
-            last_line = next((line for line in reversed(text.splitlines()) if line.strip()), "")
+            last_line = next((line for line in reversed(segment.splitlines()) if line.strip()), "")
             print(f"  [{time.strftime('%H:%M:%S')}] {last_line[-160:]}", flush=True)
             last_print = now
         time.sleep(interval)
@@ -157,7 +167,10 @@ def resolve_host(ecs, instance: str, region: str) -> str:
 def fetch(host: str, key: str, dist: str, dest: pathlib.Path, reuse_roots: list[pathlib.Path]) -> tuple[bool, list[str]]:
     dest.mkdir(parents=True, exist_ok=True)
     sums_path = dest / "SHA256SUMS"
-    scp(host, key, f"{dist}/SHA256SUMS", sums_path)
+    try:
+        scp(host, key, f"{dist}/SHA256SUMS", sums_path)
+    except subprocess.CalledProcessError as error:
+        return False, [f"SHA256SUMS: scp failed ({error.returncode})"]
     sums = parse_sums(sums_path.read_text(encoding="utf-8"))
     if not sums:
         return False, ["SHA256SUMS is empty or unparsable"]
@@ -181,7 +194,11 @@ def fetch(host: str, key: str, dist: str, dest: pathlib.Path, reuse_roots: list[
             skipped.append(f"{name} (reused)")
             continue
         print(f"  fetch {name}", flush=True)
-        scp(host, key, f"{dist}/{name}", target)
+        try:
+            scp(host, key, f"{dist}/{name}", target)
+        except subprocess.CalledProcessError as error:
+            problems.append(f"{name}: scp failed ({error.returncode})")
+            continue
         got = sha256_file(target)
         if got != digest:
             problems.append(f"{name}: expected {digest}, got {got}")
