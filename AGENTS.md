@@ -7,7 +7,7 @@ OpenWSA 的 AOSP 构建跑在阿里云 ECS 上，`InternetChargeType=PayByTraffi
 1. **带宽峰值不用反复调，设好就别动。** 既然是按流量计费，峰值高低不影响空闲时的费用，只影响传输耗时。保持当前档位（现为 30 Mbps）跑完同步、构建、回传与验收；不要再为省钱在 1 Mbps 和 50 Mbps 之间来回切，那既拖慢传输，也容易在切换中出错。
 2. **带宽只由用户调整。** 带宽档位由用户在控制台决定，代理不要主动改写 `InternetMaxBandwidthOut`。需要更高带宽时先说明理由，由用户去改。仅在用户明确要求时才用 `tools/cloud/ecs-bandwidth.py` 操作。
 3. **不要选固定带宽。** 固定带宽每小计费，编译数小时无流量也照收；这个实例已确认是按流量计费，保持不动。
-4. **算力才是大头。** 构建完成后尽早 `ecs-bandwidth.py stop` 停实例；停机前先确认产物已下载并校验。实例停机后公网 IP 会变，脚本按实例 ID 操作，不依赖 IP。
+4. **算力才是大头，停机必须用节能停机。** 构建完成后尽早 `ecs-bandwidth.py stop`；该命令显式传 `StoppedMode=StopCharging`（节能停机），不要用默认或 `KeepCharging`。停完用 `show` 确认 `Status=Stopped` 且 `StoppedMode=StopCharging`，看到 `KeepCharging` 要重新停。停机前先确认产物已下载并校验。实例停机后公网 IP 会变，脚本按实例 ID 操作，不依赖 IP。
 5. 带宽与开关机工具是 `tools/cloud/ecs-bandwidth.py`；凭据来自环境变量（`ALIYUN_ACCESS_KEY_ID` / `ALIYUN_ACCESS_KEY_SECRET`）、`~/.aliyun/ak.json`，或实例 RAM 角色。本机已配置 `~/.aliyun/ak.json`（仅当前用户可读）。注意账户余额不足时调带宽会返回 `InvalidAccountStatus.NotEnoughBalance`，此时保持现状并告知用户。
 
 ## 构建机环境要求

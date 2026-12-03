@@ -145,7 +145,8 @@ def set_bandwidth(instance: str, region: str, mbps: int) -> None:
 
 
 def stop_instance(instance: str, region: str, force: bool) -> None:
-    params = {"InstanceId": instance}
+    # 必须是节能停机：KeepCharging 停机后仍按算力计费，构建结束忘了确认会持续烧钱。
+    params = {"InstanceId": instance, "StoppedMode": "StopCharging"}
     if force:
         params["ForceStop"] = "true"
     print(json.dumps(call("StopInstance", params, region), indent=2, ensure_ascii=False))

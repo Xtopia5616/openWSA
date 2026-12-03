@@ -42,7 +42,7 @@ python3 tools/cloud/ecs-bandwidth.py show --instance i-xxx --region ap-northeast
 
 - 实例是 `PayByTraffic`，**峰值带宽本身不计费**，只按实际流量和算力收费。带宽档位设好就不要再反复切，保持当前档位跑完同步、构建、回传与验收。
 - **带宽由用户在控制台调整**，代理不要主动改写 `InternetMaxBandwidthOut`；仅当用户明确要求时才用本脚本操作。
-- 算力是主要支出，构建与回传结束后尽早 `stop` 停实例，停机前确认产物已下载并校验。
+- 算力是主要支出，构建与回传结束后尽早 `stop` 停实例，且必须是**节能停机**：脚本显式传 `StoppedMode=StopCharging`，停完用 `show` 确认 `StoppedMode=StopCharging`（看到 `KeepCharging` 要重新停）。停机前确认产物已下载并校验。
 - 账户余额不足时调带宽会返回 `InvalidAccountStatus.NotEnoughBalance`，此时保持现状并告知用户。
 
 实例停机后公网 IP 会变，脚本按实例 ID 操作，不依赖 IP。
