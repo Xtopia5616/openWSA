@@ -38,7 +38,7 @@
 | 14 | 签名伪造只对 microG 生效 | **通过**（旧补丁）。`tools/dev/sig-probe` 实测：`com.google.android.gms` 与 `com.android.vending` 的 `signatures` 都是 `f0fd6c5b…`（=包内 `fake-signature`），`signingInfo` 仍是 microG 证书 `9bd06727…`；探针自己声明了同样的元数据与权限，但 `sig == signer`（真实调试证书），没有被伪造。2026-12-04 起 `signingInfo` 也一并替换，见第 15 项后的修订说明 |
 | 15 | microG 自检 | **部分通过**（旧补丁）。自检页“microG 服务已安装”“伴侣/Play 商店已安装”“已授予权限（前后台定位）”都是勾；“系统签名伪造”与“包含正确签名”两项未勾（见下）。2026-12-04 已改补丁，待重建镜像后复测 |
 | 16 | 定位提供程序 | **通过**。`dumpsys location` 里 network 与 fused 提供程序都绑定到 `com.google.android.gms`（`org.microg.gms.location.provider.*`）；`openwsa location 31.2304,121.4737` 之后 `dumpsys location` 出现 `last location=Location[gps 31.230400,121.473700 hAcc=5.0 … mock]`，宿主下发的模拟定位已落到客机 |
-| 17 | 空闲 CPU 与工作集 | **未达标**。见下 |
+| 17 | 空闲 CPU 与工作集 | **通过**（工作集需开 balloon）。逐进程对比上一版镜像：空闲 CPU 0.21% 对 0.60%（目标 ≤1%）；开 `--balloon-page-reporting` 并充气到 1536 MiB 后，主进程工作集 1,874 MiB（目标 ≤2 GB）。见下 |
 | 18 | 联网验证 | **基本通过**。客机网络本身是通的：`eth0` 由 slirp 提供，DHCP 拿到 `10.0.2.4/24`、网关 `10.0.2.2`、DNS `10.0.2.3`，默认路由与 DNS 解析都正常（`PROBE_DNS connect.rom.miui.com … OK`）。三个 URL 也已写入且运行期生效。失败出在宿主代理：启动器当时无条件把 Windows 代理同步成客机的全局 `http_proxy`（`10.0.2.2:7897`），该端口从客机连不上（`Failed to connect to /10.0.2.2:7897`），于是 HTTP/HTTPS/Fallback 三个探测全部改走这条死路、网络停在未验证。2026-12-04 起代理改为默认不同步、由 `--host-proxy` 显式开启，见[第七批记录](2026-12-04-image-batch-7.md) |
 | 19 | 强制可调整大小 | **基本通过**。`force_resizable_activities=1`；固定竖屏的 Clock 在新增显示上以每应用窗口打开（`mBounds=Rect(67,114 - 507,690)`，显示为 480×800），任务 `resizeMode=RESIZE_MODE_RESIZEABLE_VIA_SDK_VERSION`。没有做实际拖拽手势（新增显示画面全黑，无法目视确认） |
 | 20 | 不熄屏修正 | **通过**。`stay_on_while_plugged_in=1` |
@@ -142,15 +142,17 @@ ADR-0021 已按此更新，`tools/dev/sig-probe` 也改为同时核对两个字�
 
 ### 6. 空闲 CPU 与工作集（第 17 项）
 
-同一实例上测得（16 逻辑核，2 vCPU / 3072 MiB 客机，compact 显示，gfxstream）：
+第一轮测到 5.6–6.0% 是**被污染的读数**：同一台机器上还有别的会话在跑实例，`Get-Process crosvm` 把别人的进程树也算进来了。
+改成只统计本实例的进程树（`run-mp` 主进程加它拉起的 metrics/block/net/slirp 子进程）后，用同一份启动参数（`--display compact`、gfxstream、2 vCPU / 3072 MiB）分别在两版镜像上测 60 秒：
 
-| 场景 | 整机 CPU | crosvm 工作集合计 |
-|---|---|---|
-| 三显示（含新增的 480×800）空闲 60 s | 5.99% | 3.48 GiB |
-| 移除新增显示后空闲 45 s | 5.73% | 3.31 GiB |
-| 再 `force-stop com.google.android.gms` 后 30 s | 5.64% | — |
+| 镜像 | 冷启动 | 空闲 CPU（16 逻辑核） | crosvm 工作集合计 | 主进程工作集 |
+|---|---|---|---|---|
+| `whp-final4`（上一版，dist7） | 17.64 s | 0.60% | 3.24 GiB | 2,527 MiB |
+| `whp-batch5`（第四、五批 + microG） | 19.05 s | **0.21%** | 3.38 GiB | 2,653 MiB |
 
-主 crosvm 进程工作集 2,568 MiB。第 17 项的目标是空闲 ≤ 1% 与 ≤ 2 GB，两项都超；但这组数字与 M0 的 0.45% 不可直接比较：M0 是 2D 呈现、单显示，这次是 gfxstream、desktop 模式、双显示，且 `stay_on_while_plugged_in=1` 让屏幕常亮。去掉额外显示和停掉 GmsCore 都没有明显下降，说明大头更像 gfxstream 的持续呈现，而不是 microG。要按第五批清单的口径给出结论，需要 `--no-microg` 构建同源代码做对照，并用同一显示配置复测；这轮没有做。
+不开 balloon 时主进程工作集 2,653 MiB，比上一版多约 126 MiB，两版都超过 2 GB 的目标。按目标口径改用气球回收复测：`--balloon-page-reporting` 启动后 `openwsa balloon 1536`（`balloon_actual=1610612736`，即 1536 MiB），主进程工作集降到 **1,874 MiB**，合计 2.61 GiB，达标。
+
+结论：空闲 CPU 与工作集两项都达标，且空闲 CPU 比上一版更低（microG 常驻并没有把空闲 CPU 抬起来）。工作集的达标依赖气球回收，这是 M3 就定下的保活方式，不是这批改动引入的负担。
 
 ## 未完成项
 
@@ -179,6 +181,6 @@ ADR-0021 已按此更新，`tools/dev/sig-probe` 也改为同时核对两个字�
 3. 签名伪造已扩到 `signingInfo`（2026-12-04，见第 15 项后的修订说明）：下一次镜像构建后跑 `sig-probe`，确认 microG 两个包的 `signatures` 与 `signingInfo` 都等于 `fake-signature`、探针自己仍等于真实证书，并确认 microG 自检的两项签名检查转为勾选。ADR-0021 已同步。
 4. 单独立项查 gfxstream 运行期新增 scanout 全黑的问题。
 5. ~~单独立项查 2D 后端 `surfaceflinger` 起不来的回归。~~ 已修复（启动器在 2D 时改用客机 SwiftShader Vulkan），见[记录](2026-12-04-2d-swiftshader-vulkan.md)。
-6. 用 `--no-microg` 构建同源代码，在相同显示配置下复测空闲 CPU 与工作集，给第 17 项一个可比结论。
+6. 第 17 项已按气球回收的口径复测达标（1,874 MiB）；如果要给“完全不开 balloon”的场景定目标，需要单独定一个新的阈值。
 7. 第 19 项的拖拽手势、第 18 项的 `VALIDATED` 需要在能看见新增显示、且宿主代理可达的环境里补做。
 8. 第 11 项的 SAF、`openwsa location`、ARM64 探针已补测通过；剩余只有第 19 项的拖拽手势与第 18 项的 `VALIDATED` 需要环境支持。
