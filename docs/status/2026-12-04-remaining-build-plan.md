@@ -38,13 +38,18 @@
 
 结果见[第九批验收](2026-12-04-image-batch-9-acceptance.md)：蓝牙那一项达标（`bluetooth_on=0`、`State: OFF`、711 s 内无崩溃、tombstones 为空）；摄像头 DAC 达标（`0666`、规则落在 `/vendor/etc/ueventd.rc`），但写入在 Enforcing 下被 MLS 的 `chr_file` 写约束挡住——代理带 app 类别 `s0:c39,c256,c512,c768`，节点是 `s0`，`eq l1 l2` 不成立，allow 规则在也不生效。这条已按方案 1 改完（在代理的类型声明上加 `mlstrustedsubject`，与 AOSP 的 `device_as_webcam` 同一先例，并补回被该属性减掉的 `app_data_file` 创建权限；预检与测试同步），随下一轮构建验证，判据是 `setenforce 1` 下写节点成功且无对应 AVC。NFC 与未计费 Wi-Fi 上报仍未做。
 
-## 会话 3：多窗口与摄像头加固（约 2 小时实例）
+## 会话 3：摄像头复验 + NFC 清理 + 多窗口最小闭环（约 2 小时实例）
 
-这两项都要新权限或新组件，失败会直接表现为开机异常，因此单独一轮：
+2026-12-04 定下的范围（`1+多窗口`）：
 
-- 多窗口客机侧：`WindowHost`、`ADD_TRUSTED_DISPLAY` / `INJECT_EVENTS`、白名单与 sepolicy、`WINDOW_*` 与 `FRAME_POLL` 协议。
-- 摄像头方案 2：`camera` 组辅助进程与新 IPC。
-- 同一实例换 `user` lunch 编发布版，追加约 1 小时。
+- **摄像头复验**：第九批已把 DAC 与 `mlstrustedsubject` 都改了，这一轮只验证——`setenforce 1` 下 `CAMERA_STREAM … --es source test` 返回 `ok`，`dmesg` 无 `avc: denied … video10`。方案 2（`camera` 组辅助进程）不进这一轮。
+- **NFC 清理**：在树上把 `com.android.nfcservices` APEX、`NfcNci`、`nfc_extras`、`cuttlefish_overlay_nfc` 从模块列表里去掉；构建后断言产物里没有这些名字。
+- **多窗口最小闭环**（[ADR-0022](../adr/0022-per-app-window-frame-transport.md)，只做一个额外窗口）：客机 `WindowHost` 用 `ADD_TRUSTED_DISPLAY` 建可信虚拟显示、`ImageReader` 取帧走数据通道、`INJECT_EVENTS` 注入输入；宿主加 `--window-mode multi` 与 `openwsa launch … --window`，每个应用一个宿主窗口，帧直接 blit；`WINDOW_CREATE` / `WINDOW_CLOSE` / `WINDOW_INPUT` 与 `FRAME_POLL` 按[客机代理协议](../design/guest-agent.md)实现；建显失败、连续 5 s 无帧或代理断开时回退 `Display 0`。
+- **不进**：多应用/多窗口扩展、DPI 联动、`user` 变体、摄像头方案 2、GCE 蓝牙上报（接受 `VIRTUAL_DEVICE_BOOT_FAILED`，只影响 Cuttlefish 托管语义）。
+
+顺序：先在树上改 NFC 与多窗口（`--force-stage` 的预检几分钟就能暴露策略与权限问题），再一次全量构建；失败就地续跑，不为单个行为重开一轮。
+
+开机判据：摄像头（Enforcing）通过；`pm list packages`、`/system/apex`、`cmd overlay list` 里无 NFC；`openwsa run --window-mode multi` + `openwsa launch <包名> --window` 出现一个显示应用画面的宿主窗口，输入能到客机，关窗后虚拟显示释放，权限被拒时回退 `Display 0`。
 
 ## 会话 4：视频硬解（2 小时，可能补一次）
 
@@ -56,7 +61,7 @@ Codec2 → vsock/shmem → 宿主 MFT 是新组件，宿主后端要从零写，
 |---|---|---|
 | 第八批（已完成） | microG `signingInfo`、摄像头、语言、蓝牙 | 1.8（含三次失败） |
 | 2 | 摄像头与蓝牙返工 + NFC + Wi-Fi 上报 + 客机侧调优 | 2 |
-| 3 | 多窗口 + 摄像头方案 2（+ `user` 版） | 3 |
+| 3 | 摄像头复验 + NFC 清理 + 多窗口最小闭环 | 2–3 |
 | 4 | 视频硬解（含一次修正） | 2–4 |
 
 ## 编译期检查清单
