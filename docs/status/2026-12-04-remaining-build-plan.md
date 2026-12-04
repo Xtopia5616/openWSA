@@ -15,23 +15,26 @@
 
 由此得到两条硬规则：每次失败都等于再付一份固定成本；每多合一轮就省一份。所以合批的收益和风险都乘在同一个数上，判断标准是“这次失败的概率是否低于 50%”。
 
-## 正在进行的一轮
+## 已完成的一轮（第八批）
 
-内容：microG `signingInfo`、摄像头 DAC 与 neverallow、代理语言修复、蓝牙剔除。收尾动作：
+内容：microG `signingInfo`、摄像头 DAC 与 neverallow、代理语言修复、蓝牙剔除。03:17 构建完成、产物校验后节能停机，本地 WHP 验收见[第八批验收](2026-12-04-image-batch-8-acceptance.md)。收尾动作按计划执行：
 
-1. 产物落盘并 `sha256sum -c` 通过后立即 `ecs-bandwidth.py stop`，确认 `Stopped` + `StopCharging`。
+1. 产物落盘并 `sha256sum -c` 通过后 `ecs-bandwidth.py stop`，确认 `Stopped` + `StopCharging`。
 2. 验收在本地 WHP 上做，不占实例。
-3. 编译级失败（补丁、neverallow、`m services`、产品包）当场改完续跑，增量几分钟到半小时。
-4. 行为级失败（能编、开机不对）先停机，并入会话 2。
+3. 编译级失败（`m nothing` 的重复目标、覆盖资源路径、`se_freeze_test`）当场改完续跑。
+4. 行为级失败（摄像头 DAC、蓝牙）按约定停机，并入下面的会话 2。
 
-## 会话 2：低风险合批（约 1.5 小时实例）
+## 会话 2：第八批两项返工 + 低风险合批（约 2 小时实例）
 
 不引入新权限与新服务，一次开机可以各查各的：
 
-- 上一轮的行为级返工（若有）。
+- **摄像头 DAC（第八批返工）**：第八批把规则挂到 `/odm`，镜像里没有那个文件，`/dev/video10` 仍是 `0660`、`CAMERA_STREAM` 仍 `errno=13`。代码已改为产品自己拥有 `/vendor/etc/ueventd.rc`：`stage` 把 AOSP 的 `device/google/cuttlefish/shared/config/ueventd.rc` 与本仓库规则拼成一个文件，`PRODUCT_PACKAGES` 过滤掉 `device_google_cuttlefish_shared_config_ueventd_rc`，预检与构建末各有一条断言。本轮构建后开机判据：`/dev/video10` 为 `crw-rw-rw- system camera`，`am broadcast -a org.openwsa.agent.CAMERA_STREAM -n org.openwsa.agent/.CameraTestReceiver --es op start --es source test` 返回 `ok`，且 `/vendor/etc/ueventd.rc` 里 Cuttlefish 的 `/dev/hvc*`、`/dev/dri` 规则仍在（`ls -l /dev/hvc2` 仍是 `0660 system logd`）。
+- **蓝牙崩溃循环（第八批返工）**：应用由 `com.android.bt` APEX 的 `app/Bluetooth.apk` 提供，过滤 `PRODUCT_PACKAGES` 无效，`droid.bluetooth` 仍每 25 s `sig=6` 一次。已在现有镜像上查到两条线索：`Settings.Global.bluetooth_on` 是 `1`；`com.android.google.gce.gceservice` 的 `GceBluetoothChecker` 每约 5 s 查一次适配器名（`GceBluetoothChecker: Bluetooth disabled with name: OpenWSA x86_64`），`am_proc_start … com.android.bluetooth,bound-service,…AdapterService` 就是它触发的，崩溃后 `am_schedule_service_restart` 再拉起来。下一轮先验证“首次开机就关掉默认 `bluetooth_on` + 停掉 gce 的蓝牙查询”能否断链（本轮是开机 90 s 后才改，且 `pm disable` 之后控制通道断了，结论不成立）；若不能，就把“给 HAL 一条 HCI 传输”或“接受该循环”写成决定，不再挂着。判据：开机 5 分钟内 `logcat` 无 `droid.bluetooth`、无 `Can't start HAL`、无对应 `SIGABRT`，`/data/tombstones` 不新增。
 - NFC 平台栈清理：`com.android.nfcservices` APEX、`nfc_extras`、`cuttlefish_overlay_nfc` RRO，改 AOSP 模块列表。
 - 未计费 Wi-Fi 上报（设计定稿则并入；它本来就要改配置/框架）。
 - 客机侧调优项——只装验收数据证明在客机侧的部分；宿主侧杠杆（帧率、气球、显示配置）在现有镜像上复测，不占构建。
+
+两项返工都有明确的“之前错在哪、这次看什么”，判据互不重叠，可以合在同一轮里；任一失败也不影响另一项的结论。
 
 ## 会话 3：多窗口与摄像头加固（约 2 小时实例）
 
@@ -49,8 +52,8 @@ Codec2 → vsock/shmem → 宿主 MFT 是新组件，宿主后端要从零写，
 
 | 会话 | 内容 | 实例小时 |
 |---|---|---|
-| 当前 | microG、摄像头、语言、蓝牙 | 进行中 |
-| 2 | 返工 + NFC + Wi-Fi 上报 + 客机侧调优 | 1.5 |
+| 第八批（已完成） | microG `signingInfo`、摄像头、语言、蓝牙 | 1.8（含三次失败） |
+| 2 | 摄像头与蓝牙返工 + NFC + Wi-Fi 上报 + 客机侧调优 | 2 |
 | 3 | 多窗口 + 摄像头方案 2（+ `user` 版） | 3 |
 | 4 | 视频硬解（含一次修正） | 2–4 |
 
@@ -65,11 +68,12 @@ Codec2 → vsock/shmem → 宿主 MFT 是新组件，宿主后端要从零写，
 | 覆盖资源名或类型写错 | 开机后“设置没生效”，无报错 | 预检对照 `frameworks/base` 与 `SettingsProvider` 源码里的 `<bool>/<integer>` 定义，直接失败 |
 | 代理的 `signature\|privileged` 权限漏进白名单 | 开机 `system_server` 在 `systemReady` 崩溃 | 预检用代理预编译包里的 `AndroidManifest.xml` 对照框架 `protectionLevel` 与白名单，缺失或多余都失败 |
 | 代理预编译包过期（源码改了没重打） | 开机后功能照旧失败 | 预编译包现在随带 `AndroidManifest.xml`；缺包或与白名单不一致都会在预检报错 |
-| 蓝牙应用残留 | 开机后每 25 秒一次 `SIGABRT` | `PRODUCT_PACKAGES` 检查 |
+| 蓝牙应用残留 | 开机后每 25 秒一次 `SIGABRT` | **静态检查拦不住**：应用随 `com.android.bt` APEX 交付，`PRODUCT_PACKAGES` 里没有对应模块；改为在现有镜像上定位开机使能点，见会话 2 |
 | `card_label` 回潮 | 静默无效 | 命令行检查 |
-| `ueventd.rc` 目的地冲突 | Soong 阶段 | Soong 阶段（本来就早） |
+| `ueventd.rc` 目的地冲突 | Soong 阶段 | 预检（模块已过滤、目的地是 vendor、暂存文件带规则） |
+| `ueventd.rc` 规则没进镜像 | 开机后 `/dev/video10` 仍是 `0660`（第八批） | 构建末断言安装出来的 `vendor/etc/ueventd.rc` 带 `/dev/video10 0666` |
 
-仍然只能在开机后发现的：microG 自检页两项、`/dev/video10` 的实际模式与写入、音频输出与录音、联机 `VALIDATED`、空闲与冷启动数字、蓝牙不再出现。这些是验收清单，不是可静态化的项。
+仍然只能在开机后发现的：microG 自检页两项、`/dev/video10` 的实际模式与写入、音频输出与录音、联机 `VALIDATED`、空闲与冷启动数字、蓝牙不再出现。这些是验收清单，不是可静态化的项；摄像头与蓝牙这两项已按会话 2 的判据排进下一轮。
 
 ## 止损规则
 

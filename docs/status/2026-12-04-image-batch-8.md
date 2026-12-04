@@ -50,6 +50,6 @@
 
 ## 未完成
 
-- **WHP 验收**：已完成，见[第八批验收](2026-12-04-image-batch-8-acceptance.md)。通过：启动、默认语区中文、`http_proxy=:0`、`eth0 … VALIDATED`、音频输出设备、microG 的 `signingInfo` 假装（`legacy=signing=fake`）。未通过：摄像头 DAC（odm 规则没进镜像）与蓝牙（应用在 `com.android.bt` APEX 里，`PRODUCT_PACKAGES` 过滤不掉，崩溃循环仍在）。冷启动 31.0 s，空闲 CPU 2.19%（宿主侧本实例进程树）。
+- **WHP 验收**：已完成，见[第八批验收](2026-12-04-image-batch-8-acceptance.md)。通过：启动、默认语区中文、`http_proxy=:0`、`eth0 … VALIDATED`、音频输出设备、microG 的 `signingInfo` 假装（`legacy=signing=fake`）。未通过：摄像头 DAC（odm 规则没进镜像）与蓝牙（应用在 `com.android.bt` APEX 里，`PRODUCT_PACKAGES` 过滤不掉，崩溃循环仍在）。冷启动 31.0 s，空闲 CPU 2.19%（宿主侧本实例进程树）。两项未通过已并入[会话 2](2026-12-04-remaining-build-plan.md)，摄像头那条的代码改动已提交，等下一轮构建证实。
 - **`user` 变体的磁盘**：`out/soong/.intermediates` 111 GB，其中 `android_x86_64*` 变体目录约 49 GB；切 `user` 预计再加 45–55 GB，当前空闲 99 GB，编前应先删旧 dist 并把 ccache 上限压到 12 GB 左右，或者扩盘。
-- **`--no-microg` 对照**：第 17 项空闲归因需要，未在本轮实例里编。
+- **`--no-microg` 对照**：第 17 项空闲归因需要，未在本轮实例里编；并入会话 2。
