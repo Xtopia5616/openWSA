@@ -852,15 +852,16 @@ if [[ $product == "$openwsa_product" ]]; then
     product_packages=$(get_build_var PRODUCT_PACKAGES)
     grep -Eq '(^|[[:space:]])com\.android\.hardware\.sensors($|[[:space:]])' <<< "$product_packages" ||
         die 'PRODUCT_PACKAGES is missing com.android.hardware.sensors (ADR-0018).'
-    # The NFC stack is removed by image/patches/build/make and
-    # image/patches/device/google/cuttlefish: the APEX flows in through
-    # base_system.mk's RELEASE_PACKAGE_NFC_STACK branch, the app and the
-    # nfc_extras library through generic_system.mk, and the two runtime overlays
-    # through Cuttlefish's shared/device.mk. A desktop product has no NFC radio,
-    # and on this image the services only log "no NFC HAL" at boot. Listed here
-    # rather than left to the post-build find: the makefile patch can go quiet
-    # (an AOSP rename) and the product would silently ship the stack again.
-    for forbidden_pkg in android.hardware.sensors@2.1-impl.cuttlefish com.google.cf.rild com.google.cf.nfc NfcNci Dialer CarrierConfig EmergencyInfo com.android.hardware.uwb com.android.hardware.threadnetwork Bluetooth com.android.nfcservices com.android.nfc_extras cuttlefish_overlay_nfc cuttlefish_overlay_nfc_gsi; do
+    # The NFC app, APEX and the two runtime overlays are removed by
+    # image/patches/build/make and image/patches/device/google/cuttlefish. The
+    # framework-nfc boot jar MUST stay: zygote preloads android.nfc.NfcManager
+    # through SystemServiceRegistry, and the first batch-10 boot looped with
+    # NoClassDefFoundError after the jar was dropped. Checked here so an AOSP
+    # rename or an over-eager patch fails in preflight, not at boot.
+    product_boot_jars=$(get_build_var PRODUCT_BOOT_JARS)
+    grep -Eq '(^|[[:space:]])framework-nfc($|[[:space:]])' <<< "$product_boot_jars" ||
+        die 'PRODUCT_BOOT_JARS must include framework-nfc: zygote preloads android.nfc.NfcManager (batch 10 first boot).'
+    for forbidden_pkg in android.hardware.sensors@2.1-impl.cuttlefish com.google.cf.rild com.google.cf.nfc NfcNci Dialer CarrierConfig EmergencyInfo com.android.hardware.uwb com.android.hardware.threadnetwork Bluetooth com.android.nfcservices cuttlefish_overlay_nfc cuttlefish_overlay_nfc_gsi; do
         if grep -Eq "(^|[[:space:]])${forbidden_pkg//./\\.}(\$|[[:space:]])" <<< "$product_packages"; then
             die "PRODUCT_PACKAGES must not include $forbidden_pkg (ADR-0018)."
         fi

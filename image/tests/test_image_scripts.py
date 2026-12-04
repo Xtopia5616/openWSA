@@ -591,34 +591,38 @@ class DesktopAppPruningTests(unittest.TestCase):
 class NfcRemovalTests(unittest.TestCase):
     """ADR-0018: a desktop product ships no NFC stack (batch 10)."""
 
-    def test_makefile_patches_drop_every_nfc_module(self) -> None:
-        # build/make carries the APEX boot jar, the app/APEX selection and the
-        # nfc_extras library; the two Cuttlefish RROs arrive through shared/device.mk.
+    def test_makefile_patches_drop_the_app_and_apex_but_keep_the_boot_jar(self) -> None:
+        # build/make carries the app/APEX selection and the NFC boot jar; the two
+        # Cuttlefish RROs arrive through shared/device.mk. The first batch-10 boot
+        # looped because framework-nfc had been dropped from the boot classpath:
+        # zygote preloads android.nfc.NfcManager through SystemServiceRegistry.
         build_make = (
             IMAGE_DIR / "patches/build/make/0001-openwsa-drop-nfc-stack.patch"
         ).read_text(encoding="utf-8")
         self.assertIn("a/target/product/base_system.mk", build_make)
         self.assertIn("-        NfcNci", build_make)
         self.assertIn("-        com.android.nfcservices", build_make)
-        self.assertIn("-    com.android.nfc_extras \\", build_make)
+        self.assertIn("+    framework-nfc", build_make)
         self.assertIn("nfc_apex_bootclasspath_fragment", build_make)
+        self.assertNotIn("-    com.android.nfc_extras", build_make)
         cuttlefish = (
             IMAGE_DIR / "patches/device/google/cuttlefish/0002-openwsa-drop-nfc-stack.patch"
         ).read_text(encoding="utf-8")
         self.assertIn("-    cuttlefish_overlay_nfc \\", cuttlefish)
         self.assertIn("-    cuttlefish_overlay_nfc_gsi \\", cuttlefish)
 
-    def test_preflight_forbids_every_nfc_module(self) -> None:
+    def test_preflight_forbids_the_nfc_app_and_apex_but_requires_the_boot_jar(self) -> None:
         script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
         forbidden = [line for line in script.splitlines() if "for forbidden_pkg in" in line]
         self.assertTrue(forbidden)
         for name in (
             "com.android.nfcservices",
-            "com.android.nfc_extras",
             "cuttlefish_overlay_nfc",
             "cuttlefish_overlay_nfc_gsi",
         ):
             self.assertIn(name, forbidden[0])
+        self.assertNotIn("com.android.nfc_extras", forbidden[0])
+        self.assertIn("PRODUCT_BOOT_JARS must include framework-nfc", script)
 
 
 class PreflightStaticChecksTests(unittest.TestCase):
