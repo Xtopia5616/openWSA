@@ -20,6 +20,8 @@ use crate::vm::SettingsConfig;
 use crate::vm::SnapshotConfig;
 use crate::vm::StopConfig;
 use crate::vm::TrayConfig;
+use crate::vm::VideoAction;
+use crate::vm::VideoConfig;
 use crate::vm::WindowMode;
 
 pub enum Command {
@@ -31,6 +33,7 @@ pub enum Command {
     Snapshot(SnapshotConfig),
     Location(LocationConfig),
     Camera(CameraConfig),
+    Video(VideoConfig),
     KeymapValidate(KeymapValidateConfig),
     Tray(TrayConfig),
     Settings(SettingsConfig),
@@ -463,6 +466,59 @@ fn parse_camera(mut args: impl Iterator<Item = String>) -> Result<Command, Parse
     }))
 }
 
+fn parse_video(mut args: impl Iterator<Item = String>) -> Result<Command, ParseError> {
+    let sub = args.next().ok_or_else(|| ParseError::InvalidValue {
+        flag: "video".into(),
+        reason: "需要子动作 list | probe <文件>".into(),
+    })?;
+    if matches!(sub.as_str(), "-h" | "--help") {
+        return Err(ParseError::Help);
+    }
+    let mut codec = crate::vm::video::VideoCodec::Avc;
+    let mut input: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Err(ParseError::Help),
+            "--codec" => {
+                let value = next_value(&mut args, "--codec")?;
+                codec = crate::vm::video::VideoCodec::parse(&value).ok_or_else(|| {
+                    ParseError::InvalidValue {
+                        flag: "--codec".into(),
+                        reason: format!("支持 avc | hevc，收到 '{value}'"),
+                    }
+                })?;
+            }
+            "--out" => out_dir = Some(PathBuf::from(next_value(&mut args, "--out")?)),
+            other if !other.starts_with('-') && input.is_none() => {
+                input = Some(PathBuf::from(other));
+            }
+            other => return Err(ParseError::Unknown(other.to_string())),
+        }
+    }
+    let action = match sub.as_str() {
+        "list" => VideoAction::List { codec },
+        "probe" => {
+            let input = input.ok_or_else(|| ParseError::InvalidValue {
+                flag: "video probe".into(),
+                reason: "需要 Annex-B 码流文件路径".into(),
+            })?;
+            VideoAction::Probe {
+                codec,
+                input,
+                out_dir,
+            }
+        }
+        other => {
+            return Err(ParseError::InvalidValue {
+                flag: "video".into(),
+                reason: format!("支持 list | probe，收到 '{other}'"),
+            });
+        }
+    };
+    Ok(Command::Video(VideoConfig { action }))
+}
+
 fn parse_keymap(mut args: impl Iterator<Item = String>) -> Result<Command, ParseError> {
     let sub = args.next().ok_or_else(|| ParseError::InvalidValue {
         flag: "keymap".into(),
@@ -546,6 +602,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, ParseErr
         "snapshot" => parse_snapshot(args),
         "location" => parse_location(args),
         "camera" => parse_camera(args),
+        "video" => parse_video(args),
         "keymap" => parse_keymap(args),
         "tray" => parse_tray(args),
         "settings" => parse_settings(args),
@@ -580,6 +637,7 @@ openwsa — OpenWSA 启动器
   openwsa snapshot take <目录>    保存运行时虚拟机快照（M5，--compress 可选）
   openwsa location [lat,lon|host|clear]  下发 Windows 定位或坐标给客机（M6）
   openwsa camera <list|push [图]> 枚举 Windows 摄像头或推送测试帧（M6）
+  openwsa video <list|probe <文件>>  枚举宿主 H.264/HEVC 解码 MFT 或解码一段 Annex-B 码流（M6）
   openwsa keymap validate <toml>  校验 gameDroid 键位映射与公平模式（M7）
   openwsa tray [--log-dir <目录>] 启动宿主常驻托盘与快捷菜单（M4）
   openwsa settings [--print]      打开或打印宿主设置面板（M4）

@@ -26,6 +26,7 @@ fn main() -> ExitCode {
         Ok(cli::Command::Snapshot(cfg)) => vm::snapshot(cfg),
         Ok(cli::Command::Location(cfg)) => vm::location(cfg),
         Ok(cli::Command::Camera(cfg)) => vm::camera(cfg),
+        Ok(cli::Command::Video(cfg)) => vm::video(cfg),
         Ok(cli::Command::KeymapValidate(cfg)) => vm::keymap_validate(cfg),
         Ok(cli::Command::Tray(cfg)) => vm::run_tray(cfg),
         Ok(cli::Command::Settings(cfg)) => vm::run_settings(cfg),

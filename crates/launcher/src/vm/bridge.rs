@@ -1910,6 +1910,7 @@ pub struct HostBridge {
     ime_pipe: String,
     control_pipe: String,
     data_pipe: String,
+    video_pipe: String,
     command_pipe: String,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
@@ -1928,6 +1929,10 @@ impl HostBridge {
     ) -> Self {
         let control_pipe = format!(r"\\.\pipe\{host_guid}\vsock-{VSOCK_CONTROL_PORT}");
         let data_pipe = format!(r"\\.\pipe\{host_guid}\vsock-{VSOCK_DATA_PORT}");
+        let video_pipe = format!(
+            r"\\.\pipe\{host_guid}\vsock-{}",
+            super::video::VSOCK_VIDEO_PORT
+        );
         let state = Arc::new(Mutex::new(BridgeState::default()));
         if let Some(windows) = &env.windows {
             windows.attach_state(Arc::clone(&state));
@@ -2067,7 +2072,41 @@ impl HostBridge {
             }
         }
 
-        // 4. 宿主命令管道（`openwsa launch` / `openwsa install` 等短命令入口）
+        // 4. Vsock 视频通道服务端（客机 Codec2 组件 ↔ 宿主 Media Foundation 解码器）
+        {
+            let pipe_name = video_pipe.clone();
+            let stop_flag = Arc::clone(&stop);
+            let env = Arc::clone(&env);
+            if let Ok(h) = thread::Builder::new()
+                .name("openwsa-vsock-video".into())
+                .spawn(move || {
+                    use std::os::windows::io::AsRawHandle;
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        let Ok(mut pipe) = create_pipe_server(&pipe_name, true) else {
+                            thread::sleep(Duration::from_millis(50));
+                            continue;
+                        };
+                        if accept_pipe_client(pipe.as_raw_handle()).is_err()
+                            || stop_flag.load(Ordering::Relaxed)
+                        {
+                            // SAFETY: 断开失败或退出中的实例。
+                            unsafe {
+                                DisconnectNamedPipe(pipe.as_raw_handle() as isize);
+                            }
+                            continue;
+                        }
+                        let env_conn = Arc::clone(&env);
+                        thread::spawn(move || {
+                            let _ = super::video::handle_video_connection(&mut pipe, &env_conn);
+                        });
+                    }
+                })
+            {
+                threads.push(h);
+            }
+        }
+
+        // 5. 宿主命令管道（`openwsa launch` / `openwsa install` 等短命令入口）
         threads.push(super::commands::spawn_command_server(
             command_pipe.clone(),
             Arc::clone(&state),
@@ -2079,6 +2118,7 @@ impl HostBridge {
             ime_pipe,
             control_pipe,
             data_pipe,
+            video_pipe,
             command_pipe,
             stop,
             threads,
@@ -2094,6 +2134,7 @@ impl HostBridge {
         wake_pipe_accept(&self.ime_pipe);
         wake_pipe_accept(&self.control_pipe);
         wake_pipe_accept(&self.data_pipe);
+        wake_pipe_accept(&self.video_pipe);
         wake_pipe_accept(&self.command_pipe);
         for handle in self.threads {
             let _ = handle.join();

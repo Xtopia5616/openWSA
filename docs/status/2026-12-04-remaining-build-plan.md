@@ -57,7 +57,12 @@
 
 ## 会话 4：视频硬解（2 小时，可能补一次）
 
-Codec2 → vsock/shmem → 宿主 MFT 是新组件，宿主后端要从零写，一轮收不干净属常态。单独排，不与会话 3 合并。
+Codec2 → vsock 5002 → 宿主解码是新组件。2026-12-04 已把宿主侧落树并做了实测（见[宿主解码桥实测](2026-12-04-video-decode-host-bridge.md)），但实测把原来的前提打掉了一半：
+
+- **宿主的 Media Foundation 在本机只有软解**：`MFTEnumEx` 的硬件枚举为空，微软的 MFT 也不带 `MF_SA_D3D11_AWARE`；硬件解码本身可用（同一台机器上 `ffmpeg -hwaccel qsv` 与 `d3d11va` 都能解 1080p）。
+- **微软的软件 H.264 MFT 在 EOS 之前不出帧**：30 帧连续送进去，`ProcessOutput` 一直 `NEED_MORE_INPUT`，`COMMAND_DRAIN` 之后才一次性吐出。
+
+所以这一轮开机前要先定宿主后端（补装 Intel media 组件后复测硬件 MFT / 实现 QSV 或 D3D11VA / 引入 ffmpeg），判据是同一段 1080p 码流连续送 300 帧能持续取到帧，而不是等 drain。后端定了再做客机组件与镜像集成，清单见 `.work/session-4.md`。宿主协议与 `openwsa video probe` 已可在本机验证，不需要实例。
 
 ## 合计
 

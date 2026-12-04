@@ -113,6 +113,26 @@
 - **输入可用性**：`WINDOW_CREATE` 的 `CMD_RESULT` 带 `input_ok`。为 `false` 时窗口仍有画面但事件注入不可用（`INJECT_EVENTS` 未授予或隐藏 API 反射失败），宿主在 `windows.log` 记一行，避免只能翻客机 `logcat` 才知道“点不动”的原因。
 - **关闭与回退**：用户关闭宿主窗口时，宿主先发 `APP_STOP` 再发 `WINDOW_CLOSE`，避免虚拟显示先移除、任务被系统挪回 `Display 0` 闪一下；建显命令 20 s 没有回结果、或 `APP_LAUNCH` 成功后 30 s 内一直没有首帧时，宿主关闭该窗口并把应用重新起回 `Display 0`（现有 `DISPLAY0_ALERT` 机制不变）。`WINDOW_RESIZE` / `WINDOW_CLOSE` 的失败结果也带 `window_id`，但只在建显尚未成功时才触发回退。
 
+### 3.2 视频解码通道（[ADR-0023](../adr/0023-guest-codec2-vsock-host-decode.md)）
+
+客机自建的 Codec2 组件（`c2.openwsa.avc.decoder`）在初始化时连宿主 vsock **5002**（命名管道 `\\.\pipe\<host-guid>\vsock-5002`），一个组件实例一条连接。通道是"客机请求、宿主应答"，帧由客机用 `VIDEO_POLL` 主动取，宿主不能反向推送。实现位于宿主 `crates/launcher/src/vm/video.rs`，客机组件见 `.work/session-4.md`。
+
+| `op` | 字段 | 应答 |
+|---|---|---|
+| `VIDEO_CONFIGURE` | `codec`（`avc`\|`hevc`）,`width`,`height`（可选，提示用） | `{"ok":true,"codec":"avc","hardware":bool,"mft":"…"}`；宿主建不出解码器时 `{"ok":false,"error":"…"}`，组件应返回 `C2_NOT_FOUND` 让应用落到系统软解 |
+| `VIDEO_SUBMIT` | `size`,`pts_us`,`key`（0/1） + `size` 字节 Annex-B 载荷 | `{"ok":true}` 表示已接收；`{"ok":false,"error":"busy"}` 表示宿主输入队列满，组件等一下再送同一帧，不能跳帧 |
+| `VIDEO_POLL` | `wait_ms`（上限 200） | 有帧：`{"ok":true,"bytes":N,"pts_us":…,"width":…,"height":…,"stride":…,"format":"nv12"}` + `N` 字节载荷；无帧：`{"ok":true,"bytes":0}`。`N = stride × ceil(height/2) × 2`，亮度平面在前、半平面 UV 在后 |
+| `VIDEO_FLUSH` | — | `{"ok":true}`；丢弃未解出的码流与已解码帧（Codec2 `flush`） |
+| `VIDEO_DRAIN` | — | `{"ok":true}`；送 EOS，让解码器吐出缓存帧（Codec2 `drain`）；之后仍用 `VIDEO_POLL` 取 |
+| `VIDEO_CLOSE` | — | `{"ok":true}`，宿主释放解码器并断开 |
+| `VIDEO_STATS` | — | `{"ok":true,"codec":…,"hardware":bool,"mft":…,"width":…,"height":…,"dropped":N}`，调试用 |
+
+- **帧率与背压**：客机最多两个输入在飞；宿主输出帧队列上限 12，超出丢最旧并在 `dropped` 里计数。`VIDEO_POLL` 取不到就返回空，**不重发旧帧**；时序以 `pts_us` 为准，丢帧不阻塞后续帧。
+- **像素与裁剪**：宿主只回 NV12。解码器给出的高度可能按 16 对齐（1080p 为 1088），组件按 Codec2 的 `C2StreamPictureSizeInfo` 把多余的行裁掉，再按 `stride` 逐行拷进 `C2GraphicBlock`。
+- **CSD**：SPS/PPS 随首个访问单元或 `VIDEO_CONFIGURE` 的 `csd_base64`（可选）带到宿主；两者都没有时宿主在第一个 `VIDEO_SUBMIT` 的访问单元里自己找。
+- **错误与回退**：连接失败、`VIDEO_CONFIGURE` 失败或连续 5 秒取不到帧时，组件把这一路标记为不可用并返回 `C2_NOT_FOUND`；宿主侧只影响这条连接，不重启 VM。宿主日志写 `<run_dir>/video.log`（`configure codec=avc hardware=… mft=…`）。
+- **当前限制**：参考机上 Media Foundation 只有软解，且微软的软件 H.264 MFT 在 EOS 之前不出帧（见[实测](../status/2026-12-04-video-decode-host-bridge.md)）。在这条限制解除（硬件 MFT 或 QSV/D3D11VA 后端）之前，通道适合功能验证与 `openwsa video probe`，不适合流式播放。
+
 ## 4. 客机组件
 
 | 组件 | 文件 | 职责 |
