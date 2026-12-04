@@ -1,0 +1,28 @@
+// OpenWSA 客机 Codec2 组件 c2.openwsa.avc.decoder。
+//
+// 与 frameworks/av/media/codec2/components/* 里的软解组件使用同一套 defaults：
+// 组件骨架来自 libcodec2_soft_common，模块本身是 media.swcodec APEX 的运行时
+// 依赖（由 image/patches/frameworks/av 把它加进 libcodec2-runtime-libs）。
+//
+// 组件实现只依赖 Codec2 的公开头文件与 bionic，不链接 ffmpeg：解码发生在宿主机
+// （ADR-0023），客机这一侧只做协议与 NV12 拷贝。
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library {
+    name: "libcodec2_soft_openwsa_avcdec",
+
+    defaults: [
+        "libcodec2_soft-defaults",
+        "libcodec2_soft_sanitize_signed-defaults",
+        "libcodec2_soft_sanitize_cfi-defaults",
+        "no_bti",
+    ],
+
+    srcs: [
+        "OpenWsaAvcDecoder.cpp",
+        "OpenWsaVideoChannel.cpp",
+    ],
+}

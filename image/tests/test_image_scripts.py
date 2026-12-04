@@ -711,5 +711,72 @@ class PreflightStaticChecksTests(unittest.TestCase):
         self.assertIn("the overlay would be a no-op", script)
 
 
+class Codec2IntegrationTests(unittest.TestCase):
+    """客机视频解码组件必须随设备树进 AOSP，并被装进 media.swcodec APEX。
+
+    ADR-0023 把解码放在宿主，客机侧只有组件与协议；组件能编过不等于镜像里能
+    找到它：模块要进 APEX、APEX 的 media_codecs.xml 要有声明、media_swcodec 要
+    能开 vsock。这几处都是 AOSP 补丁，任何一处失效都表现为开机后“没有这个
+    codec”，所以脚本里有对应的预检与构建末断言。
+    """
+
+    def test_stage_copies_the_component_into_the_device_tree(self) -> None:
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        self.assertIn('"$script_dir/../guest/codec2"', script)
+        self.assertIn('"$tmp_stage/codec2"', script)
+        bp = (IMAGE_DIR.parent / "guest/codec2/Android.bp").read_text(encoding="utf-8")
+        self.assertIn('name: "libcodec2_soft_openwsa_avcdec"', bp)
+        self.assertIn('"libcodec2_soft-defaults"', bp)
+
+    def test_component_implements_the_documented_protocol(self) -> None:
+        guest = IMAGE_DIR.parent / "guest/codec2"
+        channel = (guest / "OpenWsaVideoChannel.cpp").read_text(encoding="utf-8")
+        self.assertIn("kVideoPort = 5002", channel)
+        for op in (
+            "VIDEO_CONFIGURE",
+            "VIDEO_SUBMIT",
+            "VIDEO_POLL",
+            "VIDEO_FLUSH",
+            "VIDEO_DRAIN",
+            "VIDEO_CLOSE",
+        ):
+            self.assertIn(op, channel)
+        decoder = (guest / "OpenWsaAvcDecoder.cpp").read_text(encoding="utf-8")
+        self.assertIn('COMPONENT_NAME[] = "c2.openwsa.avc.decoder"', decoder)
+        # CSD 是独立工作项，必须缓存后附到第一帧；单独 submit 会把宿主的时间戳
+        # 队列顶偏（video_ffmpeg.rs 每收一次 submit 就排一个 pts）。
+        self.assertIn("FLAG_CODEC_CONFIG", decoder)
+
+    def test_preflight_checks_every_registration_point(self) -> None:
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        for needle in (
+            "frameworks/av/media/codec2/vndk/C2Store.cpp",
+            "codecserviceregistrant/Android.bp",
+            "media_codecs_sw.xml",
+            "system/sepolicy/private/mediaswcodec.te",
+            "mediaswcodec-x86_64.policy",
+        ):
+            self.assertIn(needle, script)
+        self.assertIn("m libcodec2_soft_openwsa_avcdec", script)
+
+    def test_patches_touch_the_files_the_preflight_checks(self) -> None:
+        for rel, needles in (
+            ("frameworks/av/0001-openwsa-avc-vsock-decoder.patch",
+             ("libcodec2_soft_openwsa_avcdec.so", "libcodec2_soft_openwsa_avcdec",
+              "c2.openwsa.avc.decoder", "socket: 1", "connect: 1", "poll: 1")),
+            ("system/sepolicy/0002-openwsa-mediaswcodec-vsock.patch",
+             ("unconstrained_vsock_violators", "vsock_socket")),
+        ):
+            patch = (IMAGE_DIR / "patches" / rel).read_text(encoding="utf-8")
+            for needle in needles:
+                self.assertIn(needle, patch, f"{rel} is missing {needle}")
+
+    def test_build_unpacks_the_swcodec_apex(self) -> None:
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        self.assertIn("com.android.media.swcodec.apex", script)
+        self.assertIn("lib64/libcodec2_soft_openwsa_avcdec", script)
+        self.assertIn("etc/media_codecs.xml", script)
+
+
 if __name__ == "__main__":
     unittest.main()

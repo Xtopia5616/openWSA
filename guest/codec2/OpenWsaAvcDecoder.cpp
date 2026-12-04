@@ -1,0 +1,779 @@
+/*
+ * Copyright 2026 The OpenWSA Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// c2.openwsa.avc.decoder 的组件实现。结构照搬 AOSP 的 C2SoftAvcDec（同一个
+// SimpleC2Component 骨架），只把“解码”换成“把访问单元发给宿主、把 NV12 帧收回来”。
+//
+// 输出缓冲用 YV12 取块（与 C2SoftAvcDec 一致），因为宿主只回 NV12：亮度逐行拷，
+// 色度把交织的 UV 拆到 U/V 两个平面。声明给框架的仍是灵活的 YCBCR_420_888。
+
+#define LOG_TAG "OpenWsaAvcDec"
+
+#include <log/log.h>
+
+#include <system/graphics.h>
+
+#include <C2Config.h>
+#include <C2Debug.h>
+#include <C2PlatformSupport.h>
+#include <SimpleC2Interface.h>
+#include <media/stagefright/foundation/MediaDefs.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstring>
+#include <unistd.h>
+#include <vector>
+
+#include "OpenWsaAvcDecoder.h"
+#include "OpenWsaVideoChannel.h"
+
+namespace android {
+
+namespace {
+constexpr char COMPONENT_NAME[] = "c2.openwsa.avc.decoder";
+constexpr size_t kMinInputBufferSize = 2 * 1024 * 1024;
+constexpr uint32_t kDefaultOutputDelay = 0;
+constexpr uint32_t kMaxOutputDelay = 34;
+constexpr uint32_t kMaxDimension = 4096;
+// 等宿主出一帧的上限。ffmpeg 后端在送进第一帧后通常几毫秒内出帧；留到 1 秒
+// 是为了覆盖宿主进程刚启动时的初始化。超过就先把工作项挂着，等下一次输入或
+// drain 再收，而不是把组件线程一直占住。
+constexpr int kFrameWaitMs = 1000;
+// 第一帧要等 ffmpeg 进程从启动到解出画面（约 0.3–0.5 s），预算放宽到 3 s。
+constexpr int kFirstFrameWaitMs = 3000;
+constexpr int kPollSliceMs = 20;
+
+inline uint32_t align128(uint32_t value) {
+    return (value + 127u) & ~127u;
+}
+}  // namespace
+
+class OpenWsaAvcDec::IntfImpl : public SimpleInterface<void>::BaseParams {
+public:
+    explicit IntfImpl(const std::shared_ptr<C2ReflectorHelper>& helper)
+        : SimpleInterface<void>::BaseParams(helper, COMPONENT_NAME, C2Component::KIND_DECODER,
+                                            C2Component::DOMAIN_VIDEO,
+                                            MEDIA_MIMETYPE_VIDEO_AVC) {
+        noPrivateBuffers();
+        noInputReferences();
+        noOutputReferences();
+        noInputLatency();
+        noTimeStretch();
+
+        // 宿主按显示顺序回帧，组件也按提交顺序交付，因此输出延迟是 0。
+        addParameter(DefineParam(mOutputDelay, C2_PARAMKEY_OUTPUT_DELAY)
+                         .withDefault(new C2PortActualDelayTuning::output(kDefaultOutputDelay))
+                         .withFields(
+                                 {C2F(mOutputDelay, value).inRange(0, kMaxOutputDelay)})
+                         .withSetter(Setter<decltype(*mOutputDelay)>::StrictValueWithNoDeps)
+                         .build());
+
+        addParameter(DefineParam(mAttrib, C2_PARAMKEY_COMPONENT_ATTRIBUTES)
+                         .withConstValue(new C2ComponentAttributesSetting(
+                                 C2Component::ATTRIB_IS_TEMPORAL))
+                         .build());
+
+        addParameter(DefineParam(mSize, C2_PARAMKEY_PICTURE_SIZE)
+                         .withDefault(new C2StreamPictureSizeInfo::output(0u, 320, 240))
+                         .withFields({
+                                 C2F(mSize, width).inRange(2, kMaxDimension, 2),
+                                 C2F(mSize, height).inRange(2, kMaxDimension, 2),
+                         })
+                         .withSetter(SizeSetter)
+                         .build());
+
+        addParameter(DefineParam(mMaxSize, C2_PARAMKEY_MAX_PICTURE_SIZE)
+                         .withDefault(new C2StreamMaxPictureSizeTuning::output(0u, 320, 240))
+                         .withFields({
+                                 C2F(mMaxSize, width).inRange(2, kMaxDimension, 2),
+                                 C2F(mMaxSize, height).inRange(2, kMaxDimension, 2),
+                         })
+                         .withSetter(MaxPictureSizeSetter, mSize)
+                         .build());
+
+        addParameter(DefineParam(mProfileLevel, C2_PARAMKEY_PROFILE_LEVEL)
+                         .withDefault(new C2StreamProfileLevelInfo::input(
+                                 0u, C2Config::PROFILE_AVC_CONSTRAINED_BASELINE,
+                                 C2Config::LEVEL_AVC_5_2))
+                         .withFields(
+                                 {C2F(mProfileLevel, profile)
+                                          .oneOf({C2Config::PROFILE_AVC_CONSTRAINED_BASELINE,
+                                                  C2Config::PROFILE_AVC_BASELINE,
+                                                  C2Config::PROFILE_AVC_MAIN,
+                                                  C2Config::PROFILE_AVC_CONSTRAINED_HIGH,
+                                                  C2Config::PROFILE_AVC_PROGRESSIVE_HIGH,
+                                                  C2Config::PROFILE_AVC_HIGH}),
+                                  C2F(mProfileLevel, level)
+                                          .oneOf({C2Config::LEVEL_AVC_1, C2Config::LEVEL_AVC_1B,
+                                                  C2Config::LEVEL_AVC_1_1, C2Config::LEVEL_AVC_1_2,
+                                                  C2Config::LEVEL_AVC_1_3, C2Config::LEVEL_AVC_2,
+                                                  C2Config::LEVEL_AVC_2_1, C2Config::LEVEL_AVC_2_2,
+                                                  C2Config::LEVEL_AVC_3, C2Config::LEVEL_AVC_3_1,
+                                                  C2Config::LEVEL_AVC_3_2, C2Config::LEVEL_AVC_4,
+                                                  C2Config::LEVEL_AVC_4_1, C2Config::LEVEL_AVC_4_2,
+                                                  C2Config::LEVEL_AVC_5, C2Config::LEVEL_AVC_5_1,
+                                                  C2Config::LEVEL_AVC_5_2})})
+                         .withSetter(ProfileLevelSetter, mSize)
+                         .build());
+
+        addParameter(DefineParam(mMaxInputSize, C2_PARAMKEY_INPUT_MAX_BUFFER_SIZE)
+                         .withDefault(new C2StreamMaxBufferSizeInfo::input(0u, kMinInputBufferSize))
+                         .withFields({C2F(mMaxInputSize, value).any()})
+                         .calculatedAs(MaxInputSizeSetter, mMaxSize)
+                         .build());
+
+        C2ChromaOffsetStruct locations[1] = {C2ChromaOffsetStruct::ITU_YUV_420_0()};
+        std::shared_ptr<C2StreamColorInfo::output> colorInfo =
+                C2StreamColorInfo::output::AllocShared(1u, 0u, 8u /* bitDepth */,
+                                                       C2Color::YUV_420);
+        memcpy(colorInfo->m.locations, locations, sizeof(locations));
+        colorInfo = C2StreamColorInfo::output::AllocShared(
+                {C2ChromaOffsetStruct::ITU_YUV_420_0()}, 0u, 8u /* bitDepth */,
+                C2Color::YUV_420);
+        helper->addStructDescriptors<C2ChromaOffsetStruct>();
+        addParameter(DefineParam(mColorInfo, C2_PARAMKEY_CODED_COLOR_INFO)
+                         .withConstValue(colorInfo)
+                         .build());
+
+        addParameter(DefineParam(mDefaultColorAspects, C2_PARAMKEY_DEFAULT_COLOR_ASPECTS)
+                         .withDefault(new C2StreamColorAspectsTuning::output(
+                                 0u, C2Color::RANGE_UNSPECIFIED,
+                                 C2Color::PRIMARIES_UNSPECIFIED, C2Color::TRANSFER_UNSPECIFIED,
+                                 C2Color::MATRIX_UNSPECIFIED))
+                         .withFields(
+                                 {C2F(mDefaultColorAspects, range)
+                                          .inRange(C2Color::RANGE_UNSPECIFIED,
+                                                   C2Color::RANGE_OTHER),
+                                  C2F(mDefaultColorAspects, primaries)
+                                          .inRange(C2Color::PRIMARIES_UNSPECIFIED,
+                                                   C2Color::PRIMARIES_OTHER),
+                                  C2F(mDefaultColorAspects, transfer)
+                                          .inRange(C2Color::TRANSFER_UNSPECIFIED,
+                                                   C2Color::TRANSFER_OTHER),
+                                  C2F(mDefaultColorAspects, matrix)
+                                          .inRange(C2Color::MATRIX_UNSPECIFIED,
+                                                   C2Color::MATRIX_OTHER)})
+                         .withSetter(DefaultColorAspectsSetter)
+                         .build());
+
+        addParameter(DefineParam(mCodedColorAspects, C2_PARAMKEY_VUI_COLOR_ASPECTS)
+                         .withDefault(new C2StreamColorAspectsInfo::input(
+                                 0u, C2Color::RANGE_LIMITED, C2Color::PRIMARIES_UNSPECIFIED,
+                                 C2Color::TRANSFER_UNSPECIFIED, C2Color::MATRIX_UNSPECIFIED))
+                         .withFields(
+                                 {C2F(mCodedColorAspects, range)
+                                          .inRange(C2Color::RANGE_UNSPECIFIED,
+                                                   C2Color::RANGE_OTHER),
+                                  C2F(mCodedColorAspects, primaries)
+                                          .inRange(C2Color::PRIMARIES_UNSPECIFIED,
+                                                   C2Color::PRIMARIES_OTHER),
+                                  C2F(mCodedColorAspects, transfer)
+                                          .inRange(C2Color::TRANSFER_UNSPECIFIED,
+                                                   C2Color::TRANSFER_OTHER),
+                                  C2F(mCodedColorAspects, matrix)
+                                          .inRange(C2Color::MATRIX_UNSPECIFIED,
+                                                   C2Color::MATRIX_OTHER)})
+                         .withSetter(CodedColorAspectsSetter)
+                         .build());
+
+        addParameter(DefineParam(mColorAspects, C2_PARAMKEY_COLOR_ASPECTS)
+                         .withDefault(new C2StreamColorAspectsInfo::output(
+                                 0u, C2Color::RANGE_UNSPECIFIED,
+                                 C2Color::PRIMARIES_UNSPECIFIED, C2Color::TRANSFER_UNSPECIFIED,
+                                 C2Color::MATRIX_UNSPECIFIED))
+                         .withFields(
+                                 {C2F(mColorAspects, range)
+                                          .inRange(C2Color::RANGE_UNSPECIFIED,
+                                                   C2Color::RANGE_OTHER),
+                                  C2F(mColorAspects, primaries)
+                                          .inRange(C2Color::PRIMARIES_UNSPECIFIED,
+                                                   C2Color::PRIMARIES_OTHER),
+                                  C2F(mColorAspects, transfer)
+                                          .inRange(C2Color::TRANSFER_UNSPECIFIED,
+                                                   C2Color::TRANSFER_OTHER),
+                                  C2F(mColorAspects, matrix)
+                                          .inRange(C2Color::MATRIX_UNSPECIFIED,
+                                                   C2Color::MATRIX_OTHER)})
+                         .withSetter(ColorAspectsSetter, mDefaultColorAspects,
+                                     mCodedColorAspects)
+                         .build());
+
+        addParameter(DefineParam(mPixelFormat, C2_PARAMKEY_PIXEL_FORMAT)
+                         .withConstValue(new C2StreamPixelFormatInfo::output(
+                                 0u, HAL_PIXEL_FORMAT_YCBCR_420_888))
+                         .build());
+    }
+
+    static C2R SizeSetter(bool mayBlock, const C2P<C2StreamPictureSizeInfo::output>& oldMe,
+                          C2P<C2StreamPictureSizeInfo::output>& me) {
+        (void)mayBlock;
+        C2R res = C2R::Ok();
+        if (!me.F(me.v.width).supportsAtAll(me.v.width)) {
+            res = res.plus(C2SettingResultBuilder::BadValue(me.F(me.v.width)));
+            me.set().width = oldMe.v.width;
+        }
+        if (!me.F(me.v.height).supportsAtAll(me.v.height)) {
+            res = res.plus(C2SettingResultBuilder::BadValue(me.F(me.v.height)));
+            me.set().height = oldMe.v.height;
+        }
+        return res;
+    }
+
+    static C2R MaxPictureSizeSetter(bool mayBlock, C2P<C2StreamMaxPictureSizeTuning::output>& me,
+                                    const C2P<C2StreamPictureSizeInfo::output>& size) {
+        (void)mayBlock;
+        me.set().width = std::min(std::max(me.v.width, size.v.width), kMaxDimension);
+        me.set().height = std::min(std::max(me.v.height, size.v.height), kMaxDimension);
+        return C2R::Ok();
+    }
+
+    static C2R MaxInputSizeSetter(
+            bool mayBlock, C2P<C2StreamMaxBufferSizeInfo::input>& me,
+            const C2P<C2StreamMaxPictureSizeTuning::output>& maxSize) {
+        (void)mayBlock;
+        // 按 2:1 压缩比估算一个访问单元的上限；宿主侧另有 32 MiB 的硬上限。
+        me.set().value =
+                std::max(((maxSize.v.width + 15) / 16) * ((maxSize.v.height + 15) / 16) * 192,
+                         static_cast<uint32_t>(kMinInputBufferSize));
+        return C2R::Ok();
+    }
+
+    static C2R ProfileLevelSetter(bool mayBlock, C2P<C2StreamProfileLevelInfo::input>& me,
+                                  const C2P<C2StreamPictureSizeInfo::output>& size) {
+        (void)mayBlock;
+        (void)size;
+        (void)me;  // 宿主的 ffmpeg 自己判断 profile，这里只做声明。
+        return C2R::Ok();
+    }
+
+    static C2R DefaultColorAspectsSetter(bool mayBlock,
+                                         C2P<C2StreamColorAspectsTuning::output>& me) {
+        (void)mayBlock;
+        if (me.v.range > C2Color::RANGE_OTHER) {
+            me.set().range = C2Color::RANGE_OTHER;
+        }
+        if (me.v.primaries > C2Color::PRIMARIES_OTHER) {
+            me.set().primaries = C2Color::PRIMARIES_OTHER;
+        }
+        if (me.v.transfer > C2Color::TRANSFER_OTHER) {
+            me.set().transfer = C2Color::TRANSFER_OTHER;
+        }
+        if (me.v.matrix > C2Color::MATRIX_OTHER) {
+            me.set().matrix = C2Color::MATRIX_OTHER;
+        }
+        return C2R::Ok();
+    }
+
+    static C2R CodedColorAspectsSetter(bool mayBlock,
+                                       C2P<C2StreamColorAspectsInfo::input>& me) {
+        (void)mayBlock;
+        if (me.v.range > C2Color::RANGE_OTHER) {
+            me.set().range = C2Color::RANGE_OTHER;
+        }
+        if (me.v.primaries > C2Color::PRIMARIES_OTHER) {
+            me.set().primaries = C2Color::PRIMARIES_OTHER;
+        }
+        if (me.v.transfer > C2Color::TRANSFER_OTHER) {
+            me.set().transfer = C2Color::TRANSFER_OTHER;
+        }
+        if (me.v.matrix > C2Color::MATRIX_OTHER) {
+            me.set().matrix = C2Color::MATRIX_OTHER;
+        }
+        return C2R::Ok();
+    }
+
+    static C2R ColorAspectsSetter(bool mayBlock, C2P<C2StreamColorAspectsInfo::output>& me,
+                                  const C2P<C2StreamColorAspectsTuning::output>& def,
+                                  const C2P<C2StreamColorAspectsInfo::input>& coded) {
+        (void)mayBlock;
+        me.set().range = coded.v.range == C2Color::RANGE_UNSPECIFIED ? def.v.range : coded.v.range;
+        me.set().primaries = coded.v.primaries == C2Color::PRIMARIES_UNSPECIFIED
+                                     ? def.v.primaries
+                                     : coded.v.primaries;
+        me.set().transfer = coded.v.transfer == C2Color::TRANSFER_UNSPECIFIED
+                                    ? def.v.transfer
+                                    : coded.v.transfer;
+        me.set().matrix =
+                coded.v.matrix == C2Color::MATRIX_UNSPECIFIED ? def.v.matrix : coded.v.matrix;
+        return C2R::Ok();
+    }
+
+    std::shared_ptr<C2StreamPictureSizeInfo::output> getSize_l() { return mSize; }
+    std::shared_ptr<C2StreamColorAspectsInfo::output> getColorAspects_l() {
+        return mColorAspects;
+    }
+
+private:
+    std::shared_ptr<C2PortActualDelayTuning::output> mOutputDelay;
+    std::shared_ptr<C2StreamProfileLevelInfo::input> mProfileLevel;
+    std::shared_ptr<C2StreamPictureSizeInfo::output> mSize;
+    std::shared_ptr<C2StreamMaxPictureSizeTuning::output> mMaxSize;
+    std::shared_ptr<C2StreamMaxBufferSizeInfo::input> mMaxInputSize;
+    std::shared_ptr<C2StreamColorInfo::output> mColorInfo;
+    std::shared_ptr<C2StreamColorAspectsInfo::input> mCodedColorAspects;
+    std::shared_ptr<C2StreamColorAspectsTuning::output> mDefaultColorAspects;
+    std::shared_ptr<C2StreamColorAspectsInfo::output> mColorAspects;
+    std::shared_ptr<C2StreamPixelFormatInfo::output> mPixelFormat;
+};
+
+OpenWsaAvcDec::OpenWsaAvcDec(const char* name, c2_node_id_t id,
+                             const std::shared_ptr<IntfImpl>& intfImpl)
+    : SimpleC2Component(std::make_shared<SimpleInterface<IntfImpl>>(name, id, intfImpl)),
+      mIntf(intfImpl),
+      mChannel(new OpenWsaVideoChannel()) {}
+
+OpenWsaAvcDec::OpenWsaAvcDec(const char* name, c2_node_id_t id,
+                             const std::shared_ptr<C2ReflectorHelper>& helper)
+    : OpenWsaAvcDec(name, id, std::make_shared<IntfImpl>(helper)) {}
+
+OpenWsaAvcDec::~OpenWsaAvcDec() {
+    onRelease();
+}
+
+c2_status_t OpenWsaAvcDec::onInit() {
+    mPending.clear();
+    mCsd.clear();
+    mSignalledError = false;
+    mSignalledOutputEos = false;
+    if (!mChannel->connect()) {
+        ALOGE("no host video bridge on vsock 5002; reporting C2_NOT_FOUND so the app can fall back");
+        return C2_NOT_FOUND;
+    }
+    uint32_t width = 0;
+    uint32_t height = 0;
+    {
+        IntfImpl::Lock lock = mIntf->lock();
+        const std::shared_ptr<C2StreamPictureSizeInfo::output> size = mIntf->getSize_l();
+        width = size->width;
+        height = size->height;
+    }
+    std::string backend;
+    std::string error;
+    if (!mChannel->configure("avc", width, height, &mHardware, &backend, &error)) {
+        ALOGE("host decoder configuration failed: %s", error.c_str());
+        mChannel->close();
+        return C2_NOT_FOUND;
+    }
+    mBackend = backend;
+    ALOGI("host decoder ready (hardware=%s backend=%s)", mHardware ? "true" : "false",
+          mBackend.c_str());
+    return C2_OK;
+}
+
+c2_status_t OpenWsaAvcDec::onStop() {
+    mChannel->close();
+    mPending.clear();
+    mCsd.clear();
+    return C2_OK;
+}
+
+void OpenWsaAvcDec::onReset() {
+    (void)onStop();
+}
+
+void OpenWsaAvcDec::onRelease() {
+    mChannel->close();
+    mPending.clear();
+    mCsd.clear();
+}
+
+c2_status_t OpenWsaAvcDec::onFlush_sm() {
+    std::string error;
+    if (mChannel->connected() && !mChannel->flush(&error)) {
+        ALOGW("VIDEO_FLUSH failed: %s", error.c_str());
+    }
+    mPending.clear();
+    mCsd.clear();
+    mSignalledOutputEos = false;
+    return C2_OK;
+}
+
+void OpenWsaAvcDec::failChannel(const std::string& error) {
+    ALOGE("host video channel failed: %s", error.c_str());
+    mSignalledError = true;
+    mChannel->close();
+    // 已经排队但没等到帧的工作项不能永远挂着，否则 MediaCodec 的 dequeue 会卡死。
+    while (!mPending.empty()) {
+        const uint64_t index = mPending.front().frameIndex;
+        mPending.pop_front();
+        finish(index, [](const std::unique_ptr<C2Work>& work) {
+            work->worklets.front()->output.buffers.clear();
+            work->worklets.front()->output.ordinal = work->input.ordinal;
+            work->workletsProcessed = 1u;
+            work->result = C2_CORRUPTED;
+        });
+    }
+}
+
+void OpenWsaAvcDec::completeEmpty(const std::unique_ptr<C2Work>& work, uint32_t flags) {
+    if (!work) {
+        return;
+    }
+    auto& output = work->worklets.front()->output;
+    output.flags = static_cast<C2FrameData::flags_t>(flags);
+    output.buffers.clear();
+    output.ordinal = work->input.ordinal;
+    work->workletsProcessed = 1u;
+    work->result = C2_OK;
+}
+
+std::shared_ptr<C2GraphicBlock> OpenWsaAvcDec::fillOutputBlock(
+        const std::shared_ptr<C2BlockPool>& pool, const OpenWsaFrame& frame) {
+    const uint32_t width = frame.width;
+    const uint32_t height = frame.height;
+    const uint32_t stride = frame.stride;
+    const size_t lumaSize = static_cast<size_t>(stride) * height;
+    if (frame.data.size() < lumaSize + static_cast<size_t>(stride) * ((height + 1) / 2)) {
+        ALOGE("host frame too small: %zu bytes for %ux%u stride %u", frame.data.size(), width,
+              height, stride);
+        return nullptr;
+    }
+
+    std::shared_ptr<C2GraphicBlock> block;
+    C2MemoryUsage usage = {C2MemoryUsage::CPU_READ, C2MemoryUsage::CPU_WRITE};
+    const c2_status_t err = pool->fetchGraphicBlock(align128(width), height,
+                                                    HAL_PIXEL_FORMAT_YV12, usage, &block);
+    if (err != C2_OK || !block) {
+        ALOGE("fetchGraphicBlock(%ux%u) failed: %d", align128(width), height,
+              static_cast<int>(err));
+        return nullptr;
+    }
+
+    C2GraphicView view = block->map().get();
+    if (view.error() != C2_OK) {
+        ALOGE("graphic block map failed: %d", static_cast<int>(view.error()));
+        return nullptr;
+    }
+    const C2PlanarLayout& layout = view.layout();
+    if (layout.type != C2PlanarLayout::TYPE_YUV) {
+        ALOGE("unexpected graphic block layout type %u", static_cast<unsigned>(layout.type));
+        return nullptr;
+    }
+    const uint32_t chromaHeight = (height + 1) / 2;
+    const uint32_t chromaWidth = (width + 1) / 2;
+    const C2PlaneInfo& yPlane = layout.planes[C2PlanarLayout::PLANE_Y];
+    const C2PlaneInfo& uPlane = layout.planes[C2PlanarLayout::PLANE_U];
+    const C2PlaneInfo& vPlane = layout.planes[C2PlanarLayout::PLANE_V];
+    uint8_t* const yDst = view.data()[C2PlanarLayout::PLANE_Y];
+    uint8_t* const uDst = view.data()[C2PlanarLayout::PLANE_U];
+    uint8_t* const vDst = view.data()[C2PlanarLayout::PLANE_V];
+    const uint8_t* const srcY = frame.data.data();
+    const uint8_t* const srcUv = frame.data.data() + lumaSize;
+
+    // 亮度：宿主与块的行宽可能不同，逐行按宽度拷，超出宽度的对齐列不碰。
+    if (yPlane.colInc == 1 && yPlane.rowInc > 0) {
+        for (uint32_t row = 0; row < height; ++row) {
+            memcpy(yDst + static_cast<ptrdiff_t>(row) * yPlane.rowInc,
+                   srcY + static_cast<size_t>(row) * stride, width);
+        }
+    } else {
+        for (uint32_t row = 0; row < height; ++row) {
+            for (uint32_t col = 0; col < width; ++col) {
+                yDst[static_cast<ptrdiff_t>(row) * yPlane.rowInc +
+                     static_cast<ptrdiff_t>(col) * yPlane.colInc] =
+                        srcY[static_cast<size_t>(row) * stride + col];
+            }
+        }
+    }
+
+    // 色度：NV12 的 UV 交织，拆成两个平面；colInc 为 1（YV12）或 2（NV12 式块）都成立。
+    for (uint32_t row = 0; row < chromaHeight; ++row) {
+        const uint8_t* const src = srcUv + static_cast<size_t>(row) * stride;
+        for (uint32_t col = 0; col < chromaWidth; ++col) {
+            const uint8_t u = src[2 * col];
+            const uint8_t v = src[2 * col + 1];
+            uDst[static_cast<ptrdiff_t>(row) * uPlane.rowInc +
+                 static_cast<ptrdiff_t>(col) * uPlane.colInc] = u;
+            vDst[static_cast<ptrdiff_t>(row) * vPlane.rowInc +
+                 static_cast<ptrdiff_t>(col) * vPlane.colInc] = v;
+        }
+    }
+    return block;
+}
+
+bool OpenWsaAvcDec::deliverFrame(const OpenWsaFrame& frame,
+                                 const std::shared_ptr<C2BlockPool>& pool,
+                                 const std::unique_ptr<C2Work>& current) {
+    if (mPending.empty()) {
+        // 宿主在最后一个输入之后又吐了一帧（例如 drain 之后的补帧），没有工作项可挂：
+        // 丢掉比伪造一个时间戳更安全，下一帧仍有自己的时间戳。
+        ALOGW("decoded frame without a pending work item; dropped");
+        return false;
+    }
+    const Pending pending = mPending.front();
+    const uint32_t width = frame.width;
+    const uint32_t height = frame.height;
+
+    bool sizeChanged = false;
+    {
+        IntfImpl::Lock lock = mIntf->lock();
+        const std::shared_ptr<C2StreamPictureSizeInfo::output> size = mIntf->getSize_l();
+        sizeChanged = size->width != width || size->height != height;
+    }
+    if (sizeChanged) {
+        C2StreamPictureSizeInfo::output size(0u, width, height);
+        std::vector<std::unique_ptr<C2SettingResult>> failures;
+        const c2_status_t err = mIntf->config({&size}, C2_MAY_BLOCK, &failures);
+        if (err == C2_OK) {
+            ALOGI("picture size %ux%u", width, height);
+        } else {
+            ALOGW("cannot set picture size %ux%u: %d", width, height, static_cast<int>(err));
+            sizeChanged = false;
+        }
+    }
+
+    std::shared_ptr<C2GraphicBlock> block = fillOutputBlock(pool, frame);
+    std::shared_ptr<C2Buffer> buffer;
+    if (block) {
+        buffer = createGraphicBuffer(block, C2Rect(width, height));
+        IntfImpl::Lock lock = mIntf->lock();
+        buffer->setInfo(mIntf->getColorAspects_l());
+    } else {
+        ALOGW("dropping frame at pts %lld: no output block", static_cast<long long>(frame.ptsUs));
+    }
+
+    const uint64_t frameIndex = pending.frameIndex;
+    const bool updateSize = sizeChanged;
+    auto fillWork = [buffer, width, height, updateSize](const std::unique_ptr<C2Work>& work) {
+        auto& output = work->worklets.front()->output;
+        output.flags = static_cast<C2FrameData::flags_t>(0);
+        output.buffers.clear();
+        if (updateSize) {
+            C2StreamPictureSizeInfo::output size(0u, width, height);
+            output.configUpdate.push_back(C2Param::Copy(size));
+        }
+        if (buffer) {
+            output.buffers.push_back(buffer);
+        }
+        output.ordinal = work->input.ordinal;
+        work->workletsProcessed = 1u;
+        work->result = C2_OK;
+    };
+
+    mPending.pop_front();
+    ++mFramesDelivered;
+    if (current && current->input.ordinal.frameIndex.peeku() == frameIndex) {
+        fillWork(current);
+    } else {
+        finish(frameIndex, fillWork);
+    }
+    return buffer != nullptr;
+}
+
+void OpenWsaAvcDec::drainHost(const std::shared_ptr<C2BlockPool>& pool,
+                              const std::unique_ptr<C2Work>& current) {
+    std::string error;
+    if (mChannel->connected() && !mChannel->drain(&error)) {
+        ALOGW("VIDEO_DRAIN failed: %s", error.c_str());
+    }
+    // 宿主最多缓存 12 帧；drain 之后连续几次空轮询就认为已取完。
+    int idle = 0;
+    for (int attempt = 0; attempt < 200 && idle < 4; ++attempt) {
+        OpenWsaFrame frame;
+        const int result = mChannel->connected() ? mChannel->poll(50, &frame, &error) : -1;
+        if (result < 0) {
+            if (!error.empty()) {
+                ALOGW("poll after drain failed: %s", error.c_str());
+            }
+            break;
+        }
+        if (result == 0) {
+            ++idle;
+            continue;
+        }
+        idle = 0;
+        deliverFrame(frame, pool, current);
+    }
+    // 没有等到帧的输入（宿主丢帧或通道在 drain 中失败）以空输出收尾，避免工作项悬挂。
+    while (!mPending.empty()) {
+        const uint64_t index = mPending.front().frameIndex;
+        mPending.pop_front();
+        finish(index, [](const std::unique_ptr<C2Work>& work) {
+            auto& output = work->worklets.front()->output;
+            output.flags = static_cast<C2FrameData::flags_t>(0);
+            output.buffers.clear();
+            output.ordinal = work->input.ordinal;
+            work->workletsProcessed = 1u;
+            work->result = C2_OK;
+        });
+    }
+    mSignalledOutputEos = true;
+    ALOGI("drained: %llu frames delivered", static_cast<unsigned long long>(mFramesDelivered));
+}
+
+void OpenWsaAvcDec::process(const std::unique_ptr<C2Work>& work,
+                            const std::shared_ptr<C2BlockPool>& pool) {
+    work->result = C2_OK;
+    work->workletsProcessed = 0u;
+    work->worklets.front()->output.flags = work->input.flags;
+
+    if (mSignalledError || mSignalledOutputEos) {
+        work->result = C2_BAD_VALUE;
+        work->workletsProcessed = 1u;
+        return;
+    }
+
+    if ((work->input.flags & C2FrameData::FLAG_END_OF_STREAM) != 0) {
+        drainHost(pool, work);
+        completeEmpty(work, C2FrameData::FLAG_END_OF_STREAM);
+        return;
+    }
+
+    if (work->input.buffers.empty()) {
+        ALOGW("input work item without a buffer");
+        work->workletsProcessed = 1u;
+        return;
+    }
+
+    C2ReadView rView = work->input.buffers[0]->data().linearBlocks().front().map().get();
+    if (rView.error() != C2_OK) {
+        ALOGE("input buffer map failed: %d", static_cast<int>(rView.error()));
+        mSignalledError = true;
+        work->result = C2_CORRUPTED;
+        work->workletsProcessed = 1u;
+        return;
+    }
+    const size_t inSize = rView.capacity();
+    if (inSize == 0) {
+        work->workletsProcessed = 1u;
+        return;
+    }
+
+    // CSD 单独成帧：攒起来附到下一个访问单元前面，而不是单独 submit。
+    if ((work->input.flags & C2FrameData::FLAG_CODEC_CONFIG) != 0) {
+        mCsd.insert(mCsd.end(), rView.data(), rView.data() + inSize);
+        ALOGI("codec config: %zu bytes cached", mCsd.size());
+        work->workletsProcessed = 1u;
+        work->input.buffers.clear();
+        return;
+    }
+
+    const uint64_t frameIndex = work->input.ordinal.frameIndex.peeku();
+    const int64_t ptsUs = static_cast<int64_t>(work->input.ordinal.timestamp.peekll());
+
+    std::vector<uint8_t> payload;
+    const uint8_t* inputData = rView.data();
+    size_t inputSize = inSize;
+    if (!mCsd.empty()) {
+        payload.reserve(mCsd.size() + inSize);
+        payload.insert(payload.end(), mCsd.begin(), mCsd.end());
+        payload.insert(payload.end(), rView.data(), rView.data() + inSize);
+        inputData = payload.data();
+        inputSize = payload.size();
+    }
+
+    bool retryable = false;
+    std::string error;
+    bool submitted = false;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        if (mChannel->submit(inputData, inputSize, ptsUs, true, &retryable, &error)) {
+            submitted = true;
+            break;
+        }
+        if (!retryable) {
+            break;
+        }
+        usleep(2000);
+    }
+    if (!submitted) {
+        failChannel(error);
+        work->result = C2_CORRUPTED;
+        work->workletsProcessed = 1u;
+        work->input.buffers.clear();
+        return;
+    }
+    mCsd.clear();
+    mPending.push_back({frameIndex, ptsUs});
+
+    // 每送一帧就尝试收回一帧：Codec2 的输出与输入一一对应，应用常常是
+    // “送一帧、取一帧”，把工作项长时间挂着会让它等不到输出。第一帧还要
+    // 覆盖宿主 ffmpeg 进程的启动时间，因此预算更宽。
+    const int waitBudgetMs = mFramesDelivered == 0 ? kFirstFrameWaitMs : kFrameWaitMs;
+    for (int waited = 0; waited < waitBudgetMs; waited += kPollSliceMs) {
+        OpenWsaFrame frame;
+        const int result = mChannel->poll(kPollSliceMs, &frame, &error);
+        if (result < 0) {
+            failChannel(error);
+            work->result = C2_CORRUPTED;
+            work->workletsProcessed = 1u;
+            work->input.buffers.clear();
+            return;
+        }
+        if (result > 0) {
+            deliverFrame(frame, pool, work);
+            break;
+        }
+    }
+    work->input.buffers.clear();
+}
+
+c2_status_t OpenWsaAvcDec::drain(uint32_t drainMode, const std::shared_ptr<C2BlockPool>& pool) {
+    if (drainMode == NO_DRAIN) {
+        return C2_OK;
+    }
+    if (drainMode == DRAIN_CHAIN) {
+        return C2_OMITTED;
+    }
+    drainHost(pool, nullptr);
+    return C2_OK;
+}
+
+class OpenWsaAvcDecFactory : public C2ComponentFactory {
+public:
+    OpenWsaAvcDecFactory()
+        : mHelper(std::static_pointer_cast<C2ReflectorHelper>(
+                  GetCodec2PlatformComponentStore()->getParamReflector())) {}
+
+    c2_status_t createComponent(c2_node_id_t id, std::shared_ptr<C2Component>* const component,
+                                std::function<void(C2Component*)> deleter) override {
+        *component = std::shared_ptr<C2Component>(
+                new OpenWsaAvcDec(COMPONENT_NAME, id, std::make_shared<OpenWsaAvcDec::IntfImpl>(
+                                                           mHelper)),
+                deleter);
+        return C2_OK;
+    }
+
+    c2_status_t createInterface(c2_node_id_t id,
+                                std::shared_ptr<C2ComponentInterface>* const interface,
+                                std::function<void(C2ComponentInterface*)> deleter) override {
+        *interface = std::shared_ptr<C2ComponentInterface>(
+                new SimpleInterface<OpenWsaAvcDec::IntfImpl>(
+                        COMPONENT_NAME, id,
+                        std::make_shared<OpenWsaAvcDec::IntfImpl>(mHelper)),
+                deleter);
+        return C2_OK;
+    }
+
+    ~OpenWsaAvcDecFactory() override = default;
+
+private:
+    std::shared_ptr<C2ReflectorHelper> mHelper;
+};
+
+}  // namespace android
+
+__attribute__((cfi_canonical_jump_table)) extern "C" ::C2ComponentFactory*
+CreateCodec2Factory() {
+    ALOGV("in %s", __func__);
+    return new ::android::OpenWsaAvcDecFactory();
+}
+
+__attribute__((cfi_canonical_jump_table)) extern "C" void DestroyCodec2Factory(
+        ::C2ComponentFactory* factory) {
+    ALOGV("in %s", __func__);
+    delete factory;
+}

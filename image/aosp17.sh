@@ -361,6 +361,13 @@ stage_kernel() {
     mkdir -p -- "$tmp_stage/kernel/vendor_dlkm"
     cp -a -- "$script_dir/device/openwsa_x86_64/." "$tmp_stage/"
 
+    # 客机视频解码组件（ADR-0023）。它不进设备树的脚本/属性，而是一个普通的
+    # Soong 模块：模块名由 image/patches/frameworks/av 的补丁加进 media.swcodec
+    # APEX 的运行时依赖，所以源码必须和产品一起落进 AOSP 树。
+    [[ -f $script_dir/../guest/codec2/Android.bp ]] ||
+        die "guest/codec2/Android.bp is missing; the Codec2 component would not be built."
+    cp -a -- "$script_dir/../guest/codec2" "$tmp_stage/codec2"
+
     # The camera DAC rule is not copied into the image: it is appended to Cuttlefish's
     # shared/config/ueventd.rc by image/patches/device/google/cuttlefish, so the one file
     # the vendor image already installs carries it. A second PRODUCT_COPY_FILES rule for
@@ -900,6 +907,36 @@ if [[ $product == "$openwsa_product" ]]; then
         grep -Eq '^user=_app.*name=org\.openwsa\.agent.*levelFrom=none' "$agent_seapp" ||
             die 'Staged seapp_contexts must run the agent at levelFrom=none; otherwise MLS denies the /dev/video10 write (batch 9 acceptance).'
     fi
+    # Video decode bridge (ADR-0023). The component is a normal Soong module, but
+    # everything that makes it reachable is an AOSP patch: the platform store's
+    # library list, the media.swcodec APEX runtime dependency, the APEX's
+    # media_codecs.xml, the mediaswcodec vsock policy and its seccomp filter. A
+    # patch that stops applying, or a module that stops being packaged, would
+    # otherwise only show up as "codec not found" after boot, so check each piece
+    # here. The APEX contents are checked again after the build.
+    codec2_stage=$source_dir/$openwsa_device_dir/codec2
+    [[ -f $codec2_stage/Android.bp ]] ||
+        die "The Codec2 component is not staged: $codec2_stage (run 'bash image/aosp17.sh stage' again)."
+    grep -Fq 'libcodec2_soft_openwsa_avcdec' \
+        "$source_dir/frameworks/av/media/codec2/vndk/C2Store.cpp" ||
+        die 'C2Store.cpp does not register libcodec2_soft_openwsa_avcdec.so (image/patches/frameworks/av).'
+    grep -Fq '"libcodec2_soft_openwsa_avcdec"' \
+        "$source_dir/frameworks/av/media/module/codecserviceregistrant/Android.bp" ||
+        die 'libcodec2-runtime-libs does not list libcodec2_soft_openwsa_avcdec; the library would not be inside the media.swcodec APEX.'
+    grep -Fq 'c2.openwsa.avc.decoder' \
+        "$source_dir/frameworks/av/media/libstagefright/data/media_codecs_sw.xml" ||
+        die 'media_codecs_sw.xml has no c2.openwsa.avc.decoder entry (image/patches/frameworks/av).'
+    grep -Fq 'typeattribute mediaswcodec unconstrained_vsock_violators;' \
+        "$source_dir/system/sepolicy/private/mediaswcodec.te" ||
+        die 'mediaswcodec.te lacks the vsock exemption for the video bridge (image/patches/system/sepolicy).'
+    grep -Fq 'allow mediaswcodec self:vsock_socket' \
+        "$source_dir/system/sepolicy/private/mediaswcodec.te" ||
+        die 'mediaswcodec.te lacks the vsock client allow rule (image/patches/system/sepolicy).'
+    for syscall in socket connect poll; do
+        grep -Fq "$syscall: 1" \
+            "$source_dir/frameworks/av/services/mediacodec/seccomp_policy/mediaswcodec-x86_64.policy" ||
+            die "mediaswcodec-x86_64.policy does not allow $syscall; the decoder cannot reach vsock 5002."
+    done
     # Language packs for the first-boot host language (LOCALE_INFO). The default stays en_US.
     product_locales=$(get_build_var PRODUCT_LOCALES)
     [[ ${product_locales%% *} == en_US ]] ||
@@ -1073,6 +1110,9 @@ if [[ $action == preflight ]]; then
         m system_ext_sepolicy.cil
         m se_freeze_test
         m services
+        # The Codec2 component is the newest module in this batch; compiling it here
+        # catches header/API drift in the media.swcodec APEX before the full build.
+        m libcodec2_soft_openwsa_avcdec
     fi
     if [[ ${#patched_projects[@]} -gt 0 ]]; then
         trap - EXIT INT TERM
@@ -1137,6 +1177,16 @@ if [[ $product == "$openwsa_product" ]]; then
         die "vendor/etc/ueventd.rc in the product out lacks the /dev/video10 0666 camera rule: $ueventd_installed"
     release=$(cat -- "$source_dir/$openwsa_device_dir/kernel/kernel-release")
     verify_product_kernel "$OUT_DIR/target/product/$product" "$source_dir/$openwsa_device_dir/kernel" "$release"
+    # The decoder only works if the library really is inside the media.swcodec APEX
+    # and the APEX's own media_codecs.xml declares it: a runtime_libs entry that
+    # packaged nothing, or an XML entry that landed in the wrong file, both build
+    # cleanly. Check the built APEX instead of the inputs (ADR-0023).
+    swcodec_apex=$OUT_DIR/target/product/$product/system/apex/com.android.media.swcodec.apex
+    [[ -f $swcodec_apex ]] || die "media.swcodec APEX not found: $swcodec_apex"
+    unzip -l -- "$swcodec_apex" | grep -q 'lib64/libcodec2_soft_openwsa_avcdec\.so' ||
+        die 'media.swcodec APEX does not contain lib64/libcodec2_soft_openwsa_avcdec.so'
+    unzip -p -- "$swcodec_apex" etc/media_codecs.xml | grep -Fq 'c2.openwsa.avc.decoder' ||
+        die 'media.swcodec APEX media_codecs.xml does not declare c2.openwsa.avc.decoder'
 fi
 
 (
