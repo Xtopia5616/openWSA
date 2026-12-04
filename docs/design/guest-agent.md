@@ -119,19 +119,19 @@
 
 | `op` | 字段 | 应答 |
 |---|---|---|
-| `VIDEO_CONFIGURE` | `codec`（`avc`\|`hevc`）,`width`,`height`（可选，提示用） | `{"ok":true,"codec":"avc","hardware":bool,"mft":"…"}`；宿主建不出解码器时 `{"ok":false,"error":"…"}`，组件应返回 `C2_NOT_FOUND` 让应用落到系统软解 |
+| `VIDEO_CONFIGURE` | `codec`（`avc`\|`hevc`）,`width`,`height`（可选，提示用）,`backend`（`auto`\|`mf`\|`ffmpeg`，可选）,`hwaccel`（`auto`\|`qsv`\|`d3d11va`\|`none`，可选） | `{"ok":true,"codec":"avc","hardware":bool,"backend":"ffmpeg(d3d11va)"}`；宿主建不出解码器时 `{"ok":false,"error":"…"}`，组件应返回 `C2_NOT_FOUND` 让应用落到系统软解 |
 | `VIDEO_SUBMIT` | `size`,`pts_us`,`key`（0/1） + `size` 字节 Annex-B 载荷 | `{"ok":true}` 表示已接收；`{"ok":false,"error":"busy"}` 表示宿主输入队列满，组件等一下再送同一帧，不能跳帧 |
 | `VIDEO_POLL` | `wait_ms`（上限 200） | 有帧：`{"ok":true,"bytes":N,"pts_us":…,"width":…,"height":…,"stride":…,"format":"nv12"}` + `N` 字节载荷；无帧：`{"ok":true,"bytes":0}`。`N = stride × ceil(height/2) × 2`，亮度平面在前、半平面 UV 在后 |
 | `VIDEO_FLUSH` | — | `{"ok":true}`；丢弃未解出的码流与已解码帧（Codec2 `flush`） |
 | `VIDEO_DRAIN` | — | `{"ok":true}`；送 EOS，让解码器吐出缓存帧（Codec2 `drain`）；之后仍用 `VIDEO_POLL` 取 |
 | `VIDEO_CLOSE` | — | `{"ok":true}`，宿主释放解码器并断开 |
-| `VIDEO_STATS` | — | `{"ok":true,"codec":…,"hardware":bool,"mft":…,"width":…,"height":…,"dropped":N}`，调试用 |
+| `VIDEO_STATS` | — | `{"ok":true,"hardware":bool,"backend":…,"width":…,"height":…,"dropped":N}`，调试用 |
 
 - **帧率与背压**：客机最多两个输入在飞；宿主输出帧队列上限 12，超出丢最旧并在 `dropped` 里计数。`VIDEO_POLL` 取不到就返回空，**不重发旧帧**；时序以 `pts_us` 为准，丢帧不阻塞后续帧。
 - **像素与裁剪**：宿主只回 NV12。解码器给出的高度可能按 16 对齐（1080p 为 1088），组件按 Codec2 的 `C2StreamPictureSizeInfo` 把多余的行裁掉，再按 `stride` 逐行拷进 `C2GraphicBlock`。
 - **CSD**：SPS/PPS 随首个访问单元或 `VIDEO_CONFIGURE` 的 `csd_base64`（可选）带到宿主；两者都没有时宿主在第一个 `VIDEO_SUBMIT` 的访问单元里自己找。
 - **错误与回退**：连接失败、`VIDEO_CONFIGURE` 失败或连续 5 秒取不到帧时，组件把这一路标记为不可用并返回 `C2_NOT_FOUND`；宿主侧只影响这条连接，不重启 VM。宿主日志写 `<run_dir>/video.log`（`configure codec=avc hardware=… mft=…`）。
-- **当前限制**：参考机上 Media Foundation 只有软解，且微软的软件 H.264 MFT 在 EOS 之前不出帧（见[实测](../status/2026-12-04-video-decode-host-bridge.md)）。在这条限制解除（硬件 MFT 或 QSV/D3D11VA 后端）之前，通道适合功能验证与 `openwsa video probe`，不适合流式播放。
+- **后端**：`auto` 有 ffmpeg 就用 ffmpeg（可硬解），否则退 Media Foundation（[ADR-0024](../adr/0024-ffmpeg-video-backend.md)）。参考机上 MF 只有软解且软解在 EOS 前不出帧，所以**流式播放必须走 ffmpeg 后端**；`hardware:true` 表示 ffmpeg 用了 qsv/d3d11va。ffmpeg 的输出尺寸按显示尺寸（1080p 为 1080，不补 1088），时间戳取自已提交的 `pts_us` 升序队列。
 
 ## 4. 客机组件
 

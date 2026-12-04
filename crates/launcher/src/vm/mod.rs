@@ -14,6 +14,7 @@ mod pipe;
 mod shortcuts;
 pub mod tray;
 pub mod video;
+pub mod video_ffmpeg;
 mod window;
 
 use std::env;
@@ -223,13 +224,15 @@ pub struct CameraConfig {
 /// `openwsa video`：在镜像构建之前先验证宿主解码链路（M6 · 会话 4）。
 #[derive(Clone, Debug)]
 pub enum VideoAction {
-    /// 枚举本机可用的 H.264 / HEVC 解码 MFT。
+    /// 枚举本机可用的 H.264 / HEVC 解码 MFT 与 ffmpeg 加速器。
     List { codec: video::VideoCodec },
-    /// 解一段 Annex-B 码流，报告实际使用的 MFT 与帧数。
+    /// 解一段 Annex-B 码流，报告实际使用的后端与帧数。
     Probe {
         codec: video::VideoCodec,
         input: PathBuf,
         out_dir: Option<PathBuf>,
+        backend: video::VideoBackend,
+        accel: video_ffmpeg::HwAccel,
     },
 }
 
@@ -1278,31 +1281,17 @@ pub fn camera(cfg: CameraConfig) -> ExitCode {
 
 pub fn video(cfg: VideoConfig) -> ExitCode {
     match cfg.action {
-        VideoAction::List { codec } => match video::list_decoders(codec) {
-            Ok(list) => {
-                let items: Vec<String> = list
-                    .iter()
-                    .map(|d| {
-                        format!(
-                            "{{\"name\":{},\"hardware\":{}}}",
-                            bridge::json_escape(&d.name),
-                            d.hardware
-                        )
-                    })
-                    .collect();
-                println!("[{}]", items.join(","));
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("openwsa video list 失败：{err}");
-                ExitCode::from(1)
-            }
-        },
+        VideoAction::List { codec } => {
+            println!("{}", video::backends_json(codec));
+            ExitCode::SUCCESS
+        }
         VideoAction::Probe {
             codec,
             input,
             out_dir,
-        } => match video::probe_file(codec, &input, out_dir.as_deref()) {
+            backend,
+            accel,
+        } => match video::probe_file(codec, &input, out_dir.as_deref(), backend, accel) {
             Ok(report) => {
                 println!("{}", report.to_json());
                 ExitCode::SUCCESS

@@ -62,7 +62,7 @@ Codec2 → vsock 5002 → 宿主解码是新组件。2026-12-04 已把宿主侧�
 - **宿主的 Media Foundation 在本机只有软解**：`MFTEnumEx` 的硬件枚举为空，微软的 MFT 也不带 `MF_SA_D3D11_AWARE`；硬件解码本身可用（同一台机器上 `ffmpeg -hwaccel qsv` 与 `d3d11va` 都能解 1080p）。
 - **微软的软件 H.264 MFT 在 EOS 之前不出帧**：30 帧连续送进去，`ProcessOutput` 一直 `NEED_MORE_INPUT`，`COMMAND_DRAIN` 之后才一次性吐出。
 
-所以这一轮开机前要先定宿主后端（补装 Intel media 组件后复测硬件 MFT / 实现 QSV 或 D3D11VA / 引入 ffmpeg），判据是同一段 1080p 码流连续送 300 帧能持续取到帧，而不是等 drain。后端定了再做客机组件与镜像集成，清单见 `.work/session-4.md`。宿主协议与 `openwsa video probe` 已可在本机验证，不需要实例。
+2026-12-04 已选定后端：**可选的 ffmpeg 子进程**（[ADR-0024](../adr/0024-ffmpeg-video-backend.md)），不链接 libav\*，二进制不进仓库。本机实测 300 帧 1080p：d3d11va 1.54 s、qsv 2.08 s、软解 1.34 s、MF 1.84 s，硬解路径 `hardware:true`，且 drain 之前就能持续出帧。剩余的是客机组件与镜像集成：Codec2 组件、`media_codecs` 声明、`media_swcodec` 的 vsock 权限与 seccomp、构建期断言，清单见 `.work/session-4.md`。宿主协议与 `openwsa video probe` 已可在本机验证，不需要实例。
 
 ## 合计
 

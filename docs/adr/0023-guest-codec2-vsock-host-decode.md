@@ -1,6 +1,6 @@
 # ADR-0023：客机 Codec2 组件经 vsock 5002 把码流交给宿主解码
 
-- 状态：已接受（2026-12-04）架构；宿主解码后端仍待选型（见"后果"）
+- 状态：已接受（2026-12-04）架构；宿主解码后端已由 [ADR-0024](0024-ffmpeg-video-backend.md) 定为"Media Foundation + 可选 ffmpeg"
 - 日期：2026-12-04
 - 来源：[M6 评估](../status/m6-virtio-media-and-camera.md)、[宿主解码桥实现与实测](../status/2026-12-04-video-decode-host-bridge.md)
 
@@ -25,7 +25,7 @@ M6 的完成标准要求短视频应用使用硬件解码。此前评估已经�
 | 输出 | 宿主回 NV12：`width`、`height`、`stride` 与载荷；客机按 Codec2 的 `C2GraphicBlock` 行宽逐行拷贝，超出显示尺寸的行裁掉（1080p 在 MF 下是 1088 高） |
 | 背压 | 客机一次最多两个输入在飞；`VIDEO_POLL` 取不到帧就返回空，不重发旧帧；宿主最多缓存 12 帧，超出丢最旧 |
 | 回退 | 宿主没有可用解码器、或连接失败时组件返回 `C2_NOT_FOUND`，`MediaCodecList` 的排序让应用落到系统软解；宿主侧解码失败只影响这一路，不影响 VM |
-| 解码后端 | 宿主内部可替换：默认 Media Foundation；后端不影响协议与客机组件 |
+| 解码后端 | 宿主内部可替换：`auto` 有 ffmpeg 就用 ffmpeg（可硬解），否则 Media Foundation；后端不影响协议与客机组件（[ADR-0024](0024-ffmpeg-video-backend.md)） |
 
 宿主侧已按这个协议实现（`crates/launcher/src/vm/video.rs`）：`\\.\pipe\<guid>\vsock-5002` 服务端、MFT 枚举与解码、比 Annex-B 访问单元、`VIDEO_*` 操作，以及不依赖客机的 `openwsa video probe`。
 

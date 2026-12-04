@@ -26,7 +26,8 @@
 | [ADR-0020](0020-whp-enlightenment-schedule.md) | WHP 合成时钟与通知端口前移至首发前落地 | 已接受 |
 | [ADR-0021](0021-microg-default-restricted-spoofing.md) | microG 默认编入镜像，签名伪造限定在固定包名与证书 | 已接受（2026-12-04 修订：`signingInfo` 也伪造），待重建验证 |
 | [ADR-0022](0022-per-app-window-frame-transport.md) | 保留单窗口直上屏，多窗口改用宿主侧窗口加客机虚拟显示回传，帧不做编解码 | 已接受（首发只启用单窗口） |
-| [ADR-0023](0023-guest-codec2-vsock-host-decode.md) | 客机 Codec2 组件经 vsock 5002 把码流交给宿主解码，帧以 NV12 回传 | 已接受（宿主后端待选型） |
+| [ADR-0023](0023-guest-codec2-vsock-host-decode.md) | 客机 Codec2 组件经 vsock 5002 把码流交给宿主解码，帧以 NV12 回传 | 已接受 |
+| [ADR-0024](0024-ffmpeg-video-backend.md) | 视频解码增加可选的 ffmpeg 子进程后端（不链接 libav*，二进制不随仓库分发） | 已接受 |
 
 ## 写一条新 ADR
 

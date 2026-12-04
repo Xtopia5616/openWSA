@@ -1,76 +1,64 @@
 # 宿主解码桥实现与实测（M6 · 会话 4 之前）
 
-2026-12-04。按 [ADR-0023](../adr/0023-guest-codec2-vsock-host-decode.md) 落了宿主侧：Media Foundation 解码、vsock 5002 服务端、`openwsa video` 命令与一组不依赖客机的验证。客机 Codec2 组件与镜像集成尚未开始，见文末"下一步"。
+2026-12-04。按 [ADR-0023](../adr/0023-guest-codec2-vsock-host-decode.md) 与 [ADR-0024](../adr/0024-ffmpeg-video-backend.md) 落了宿主侧：vsock 5002 服务端、Media Foundation 解码、可选的 ffmpeg 子进程后端、`openwsa video` 命令与一组不依赖客机的验证。客机 Codec2 组件与镜像集成尚未开始，见文末"下一步"。
 
 ## 已实现
 
 | 位置 | 内容 |
 |---|---|
-| `crates/launcher/src/vm/video.rs` | MFT 枚举（硬件优先，退软件）、同步/异步 MFT 两条路径、NV12 取出（`IMF2DBuffer2` 对齐行宽优先）、Annex-B 访问单元切分、`VIDEO_*` 协议、`probe_file` |
+| `crates/launcher/src/vm/video.rs` | MFT 枚举（硬件优先、退软件）、同步/异步 MFT 路径、NV12 取出（`IMF2DBuffer2` 行宽优先）、Annex-B 访问单元切分、`VIDEO_*` 协议、`probe_file`、后端选择 |
+| `crates/launcher/src/vm/video_ffmpeg.rs` | ffmpeg 子进程后端：解析路径与 hwaccel、SPS 尺寸解析、PTS 队列、读线程与背压、失败回退 |
 | `crates/launcher/src/vm/bridge.rs` | `HostBridge` 新增 `\\.\pipe\<guid>\vsock-5002` 服务端，连接线程交给 `video::handle_video_connection` |
-| `crates/launcher/src/cli.rs`、`vm/mod.rs` | `openwsa video list`、`openwsa video probe <文件> [--codec avc\|hevc] [--out <目录>]` |
-| `crates/launcher/tests/data/tiny.h264` | 5 帧 64×64、baseline、keyint=1，由本机 ffmpeg 生成；30 帧与 1080p 的样本只用于本文的实测，没有进仓库 |
+| `crates/launcher/src/cli.rs`、`vm/mod.rs` | `openwsa video list`、`openwsa video probe <文件> [--codec avc\|hevc] [--out <目录>] [--backend auto\|mf\|ffmpeg] [--hwaccel auto\|qsv\|d3d11va\|none]` |
+| `crates/launcher/tests/data/` | `tiny.h264`（5 帧 64×64）、`hd60.h264`（60 帧 1920×1080），本机 ffmpeg 生成 |
 
-`VIDEO_*` 的操作与语义写进了[客机代理协议](../design/guest-agent.md) 3.2：`VIDEO_CONFIGURE` / `VIDEO_SUBMIT`（行头后跟二进制载荷）/ `VIDEO_POLL` / `VIDEO_FLUSH` / `VIDEO_DRAIN` / `VIDEO_CLOSE` / `VIDEO_STATS`。
+`VIDEO_CONFIGURE` 新增可选 `backend` / `hwaccel` 字段，应答带 `backend`；`VIDEO_STATS` 回 `hardware`、`backend`、尺寸与丢帧数。协议全文见[客机代理协议](../design/guest-agent.md) 3.2。
 
 ## 验证结果（本机，2026-12-04）
 
 ```
 > openwsa video list
-[{"name":"Microsoft H264 Video Decoder MFT","hardware":false}]
-
-> openwsa video probe crates\launcher\tests\data\tiny.h264
-{"codec":"avc","hardware":false,"mft":"Microsoft H264 Video Decoder MFT","width":64,"height":64,"frames":5,"elapsed_ms":143,"dropped":0}
-
-> openwsa video probe .artifacts\hd1080.h264   # 10 帧 1920×1080，实测用样本
-{"codec":"avc","hardware":false,"mft":"Microsoft H264 Video Decoder MFT","width":1920,"height":1088,"frames":10,"elapsed_ms":478,"dropped":0}
+{"codec":"avc","mf":[{"name":"Microsoft H264 Video Decoder MFT","hardware":false}],
+ "ffmpeg":{"path":"ffmpeg","accels":["cuda","vaapi","dxva2","qsv","d3d11va","opencl","vulkan","d3d12va","amf"]}}
 ```
 
-- `cargo test --offline`：**90 项通过**，其中 `vm::video` 五项——访问单元切分（5 帧切成 5 段、每段一个 `first_mb_in_slice=0`）、MFT 枚举非空、真实解码 5 帧到 NV12（校验 `stride×64×3/2` 与亮度方差）、经命名管道跑完整 `VIDEO_*` 协议。
+300 帧 1080p H.264（10 s，`bench1080.h264`，本机样本，未进仓库）：
+
+| 后端 | hardware | 帧数 | 耗时 | 掉帧 |
+|---|---|---|---|---|
+| `ffmpeg --hwaccel d3d11va` | true | 300 | **1.54 s** | 0 |
+| `ffmpeg --hwaccel qsv` | true | 300 | 2.08 s | 0 |
+| `ffmpeg --hwaccel none` | false | 300 | 1.34 s | 0 |
+| `mf` | false | 300 | 1.84 s | 0 |
+
+- `cargo test --offline`：**95 项通过**，其中 `vm::video` / `vm::video_ffmpeg` 十项——访问单元切分、MFT 枚举、真实解码到 NV12、命名管道跑完整 `VIDEO_*`、SPS 尺寸解析、ffmpeg 解码、**drain 之前就出帧**、**ffmpeg 与 MF 两后端逐字节一致**。
 - `cargo clippy --offline --all-targets -- -D warnings` 通过。
-- **正确性对照**：`video probe tiny.h264 --out …` 落盘的 5 帧 NV12 与 `ffmpeg -i tiny.h264 -pix_fmt nv12 -f rawvideo` 的输出**逐字节一致**（5 帧各 6144 字节，差异 0）。
-- 1080p 的输出高度是 **1088**（NV12 对齐），客机组件要按 Codec2 的 `C2StreamPictureSizeInfo` 裁掉多出来的行。
-- **吞吐**：300 帧 1080p H.264（10 s，`bench1080.h264`）用 MF 软解 1.67 s（约 180 fps），0 丢帧。对照同一段码流的 ffmpeg：软解 0.22 s、`-hwaccel qsv` 1.45 s、`-hwaccel d3d11va` 0.80 s——**1080p H.264 上硬解的初始化开销比解码本身还大**。硬解的收益要到 4K/HEVC/AV1 或宿主同时跑别的负载时才显出来，因此"是否真的硬解"的验收要拿 4K/HEVC 样本，不能只看 1080p。
+- 1080p 经 ffmpeg 输出 1920×1080（不补到 1088）；MF 输出 1088，客机组件要按 Codec2 的尺寸裁掉多余行。
 
 ## 关键发现
 
 ### 1. 参考机上没有 Media Foundation 的硬件解码 MFT
 
-`MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_HARDWARE, H264→NV12)` 返回 **0 个**；软件枚举只有 `Microsoft H264 Video Decoder MFT`。旁证：
+`MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_HARDWARE, H264→NV12)` 返回 **0 个**；软件枚举只有 `Microsoft H264 Video Decoder MFT`。旁证：`HKLM\SOFTWARE\Microsoft\Windows Media Foundation\HardwareMFT` 的 `EnableDecoders=1`；`System32`/DriverStore 里没有 `mfx_mft_*`；微软 MFT 的 `MF_SA_D3D11_AWARE` 返回 `MF_E_ATTRIBUTENOTFOUND`（0xC00D36B3）。
 
-| 检查 | 结果 |
-|---|---|
-| `HKLM\SOFTWARE\Microsoft\Windows Media Foundation\HardwareMFT` | `EnableEncoders=1`、`EnableDecoders=1`（策略没关） |
-| `C:\Windows\System32\mfx_mft_*` / DriverStore | 不存在（Intel 的 MF 解码 MFT 没装） |
-| `Win32_VideoController` | `Intel(R) Arc(TM) B390 GPU`，驱动 `32.0.101.8860` |
-| 微软 MFT 的 `MF_SA_D3D11_AWARE` | `MF_E_ATTRIBUTENOTFOUND`（0xC00D36B3），接不上 D3D11 设备管理器 |
+结论：**MF 这条路在参考机上只有软解**；硬件解码能力在，只是不经 MF 暴露。
 
-结论：**装完整的 Intel 驱动（带 media 组件）才可能出现硬件 MFT**；否则 MF 这条路只有软解。
+### 2. 硬件解码经 ffmpeg 可用（ADR-0024 选它）
 
-### 2. 硬件解码本身可用，但不经 MF
-
-同一台机器上：
-
-```
-> ffmpeg -hwaccel d3d11va -i tiny.h264 -f null -
-[h264] Decoder GUIDs reported as supported:
-{ee27417f-…} 103 106   {bf22ad00-…} 103 106   {1b81be68-…} 103 106
-
-> ffmpeg -hwaccel qsv -i hd1080.h264 -f null -
-Stream #0:0 -> #0:0 (h264 (h264_qsv) -> wrapped_avframe (native))
-```
-
-D3D11VA 报出支持 NV12 的解码 GUID，QSV 也能解 1080p。**所以"硬解不可用"是 MF 枚举的问题，不是 GPU 的问题**；后端可以换成 QSV（oneVPL）、D3D11VA 或 ffmpeg，三者都不影响 [ADR-0023](../adr/0023-guest-codec2-vsock-host-decode.md) 的协议与客机组件。
+同一台机器上 `ffmpeg -hwaccel qsv` 与 `-hwaccel d3d11va` 都能解 1080p，且经我们的后端跑通 300 帧（`hardware:true`）。ffmpeg 的 GPL/LGPL 与子进程边界的处理写在 ADR-0024。
 
 ### 3. 微软的软件 H.264 MFT 只在 EOS 出帧
 
-30 帧连续 `ProcessInput`、每次跟着 `ProcessOutput`：帧数为 **0**，`ProcessOutput` 一直 `MF_E_TRANSFORM_NEED_MORE_INPUT`；发 `MFT_MESSAGE_COMMAND_DRAIN` 之后，下一次 `ProcessOutput` 先回 `MF_E_TRANSFORM_STREAM_CHANGE`，再一次性吐出全部帧。已排除的变量：输出类型预置/延迟协商、`MF_LOW_LATENCY`、`MFSampleExtension_CleanPoint`、样本时长、`MF_MT_ALL_SAMPLES_INDEPENDENT`、1080p 与 64×64 两种尺寸、是否在独立线程解码。
+30 帧连续 `ProcessInput`、每次跟一次 `ProcessOutput`：帧数为 **0**，一直 `MF_E_TRANSFORM_NEED_MORE_INPUT`；`COMMAND_DRAIN` 之后才一次性吐出。已排除输出类型预置/延迟协商、`MF_LOW_LATENCY`、clean point、样本时长、线程与尺寸等变量。**MF 后端只适合整段解码（`video probe`），流式播放必须用 ffmpeg 后端。**
 
-因此当前 `probe` 与协议里的 `VIDEO_DRAIN` 都是"解完再取"。**这满足功能验证，不满足流式播放**；要等真正增量输出的后端（硬件 MFT 或 QSV/D3D11VA）再接客机做播放验收。这也是会话 4 不能只做"stage + 全量构建"的原因：后端选型要先定。
+### 4. ffmpeg 子进程的两个坑
+
+- **输入缓冲约 32 KiB**：一次只喂几 KB 又不等更多数据时，ffmpeg 会攒到 EOS 才出帧。探测/验收要用 ≥100 KiB 的码流；桥的输入按在飞字节数（256 KiB 上限）控制节奏，避免管道互锁。
+- **Windows 计时片 15.6 ms**：`poll` 里睡 1–2 ms 等帧会把吞吐压到 ~16 fps。现在先自旋 2 ms 再阻塞等待；背压时按"在飞字节"而不是"在飞帧数"判断，否则 ffmpeg 会因凑不满输入缓冲而卡住。
 
 ## 下一步
 
-1. **宿主后端选型**（会话 4 之前定）：装 Intel media 组件后复测硬件 MFT；或实现 QSV/D3D11VA 后端；或引入 ffmpeg 作为可选后端。判据是同一段 1080p 码流连续送 300 帧，`VIDEO_POLL` 能在 1 秒内取到 30 帧而不是等 `VIDEO_DRAIN`。
-2. **客机 Codec2 组件**：`c2.openwsa.avc.decoder` 实现（`SimpleC2Component` + vsock 客户端 + NV12 拷进 `C2GraphicBlock`）、`Android.bp`、`media_codecs.xml` 声明、`com.android.media.swcodec` 的可见性与 seccomp 策略、`media_swcodec` 的 vsock sepolicy。清单见 `.work/session-4.md`。
-3. **镜像集成**：`stage` 把组件与声明装进去，`preflight --soong` 增加 `m <组件模块>`，构建末断言 `/vendor/etc/media_codecs*.xml` 里有 `c2.openwsa.avc.decoder`。
-4. **开机验收**：`cmd media.codec list`（或 `dumpsys media.codec`）能看到组件；`MediaCodec` 解 1080p H.264，`logcat` 出现宿主 `video.log` 的 `configure codec=avc hardware=…`；画面正确、时间戳单调。
+1. **客机 Codec2 组件**（会话 4 主体）：`c2.openwsa.avc.decoder`（`SimpleC2Component` + vsock 客户端 + NV12 拷进 `C2GraphicBlock`）、`Android.bp`、`media_codecs.xml` 声明、`com.android.media.swcodec` 的可见性与 seccomp、`media_swcodec` 的 vsock sepolicy。清单见 `.work/session-4.md`。
+2. **镜像集成**：`stage` 装组件与声明，`preflight --soong` 增加 `m <组件模块>`，构建末断言 `/vendor/etc/media_codecs*.xml` 含 `c2.openwsa.avc.decoder`。
+3. **开机验收**：`dumpsys media.codec` 能看到组件；解 1080p H.264，`logcat` 出现宿主 `video.log` 的 `configure codec=avc hardware=true backend=ffmpeg(d3d11va)`；画面正确、时间戳单调；首帧延迟（含 ffmpeg 启动 ~0.3–0.5 s）记进验收。
+4. **分发**：安装器/文档要说明 ffmpeg 是可选运行时依赖，给出版本、许可证与获取方式（ADR-0024）。

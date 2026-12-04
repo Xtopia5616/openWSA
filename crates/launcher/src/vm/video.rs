@@ -18,6 +18,7 @@ use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 use super::bridge::{BridgeEnv, extract_json_string, extract_json_u64, json_escape};
+use super::video_ffmpeg::{FfmpegDecoder, HwAccel, resolve_ffmpeg};
 
 /// 解码通道的 vsock 端口：控制 5000、数据 5001、视频 5002。
 pub const VSOCK_VIDEO_PORT: u32 = 5002;
@@ -58,6 +59,126 @@ impl VideoCodec {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoBackend {
+    /// 有 ffmpeg 就用 ffmpeg（可硬解），否则退 Media Foundation。
+    Auto,
+    Mf,
+    Ffmpeg,
+}
+
+impl VideoBackend {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "mf" | "mediafoundation" | "media-foundation" => Some(Self::Mf),
+            "ffmpeg" => Some(Self::Ffmpeg),
+            _ => None,
+        }
+    }
+}
+
+/// 两个后端共用的入口：客机协议与 `video probe` 只依赖这组方法。
+pub enum Decoder {
+    Mf(MfVideoDecoder),
+    Ffmpeg(FfmpegDecoder),
+}
+
+impl Decoder {
+    pub fn create(
+        codec: VideoCodec,
+        backend: VideoBackend,
+        accel: HwAccel,
+        size_hint: Option<(u32, u32)>,
+    ) -> Result<Self, String> {
+        match backend {
+            VideoBackend::Mf => Ok(Self::Mf(MfVideoDecoder::create(codec)?)),
+            VideoBackend::Ffmpeg => {
+                let ffmpeg = resolve_ffmpeg().ok_or_else(no_ffmpeg_error)?;
+                Ok(Self::Ffmpeg(FfmpegDecoder::create(
+                    ffmpeg, codec, accel, size_hint,
+                )?))
+            }
+            VideoBackend::Auto => {
+                if let Some(ffmpeg) = resolve_ffmpeg() {
+                    match FfmpegDecoder::create(ffmpeg, codec, accel, size_hint) {
+                        Ok(decoder) => return Ok(Self::Ffmpeg(decoder)),
+                        Err(_) => {
+                            // ffmpeg 起不来就退 MF；错误在 VIDEO_STATS 里能看到后端名。
+                        }
+                    }
+                }
+                Ok(Self::Mf(MfVideoDecoder::create(codec)?))
+            }
+        }
+    }
+
+    pub fn submit(&mut self, access_unit: &[u8], pts_us: i64) -> Result<(), String> {
+        match self {
+            Self::Mf(decoder) => decoder.submit(access_unit, pts_us),
+            Self::Ffmpeg(decoder) => decoder.submit(access_unit, pts_us),
+        }
+    }
+
+    pub fn poll(&mut self, wait_ms: u32) -> Result<Option<VideoFrame>, String> {
+        match self {
+            Self::Mf(decoder) => decoder.poll(wait_ms),
+            Self::Ffmpeg(decoder) => decoder.poll(wait_ms),
+        }
+    }
+
+    pub fn flush(&mut self) -> Result<(), String> {
+        match self {
+            Self::Mf(decoder) => decoder.flush(),
+            Self::Ffmpeg(decoder) => decoder.flush(),
+        }
+    }
+
+    pub fn drain(&mut self) -> Result<(), String> {
+        match self {
+            Self::Mf(decoder) => decoder.drain(),
+            Self::Ffmpeg(decoder) => decoder.drain(),
+        }
+    }
+
+    pub fn hardware(&self) -> bool {
+        match self {
+            Self::Mf(decoder) => decoder.hardware(),
+            Self::Ffmpeg(decoder) => decoder.hardware(),
+        }
+    }
+
+    pub fn backend_name(&self) -> String {
+        match self {
+            Self::Mf(decoder) => format!("mf:{}", decoder.mft_name()),
+            Self::Ffmpeg(decoder) => decoder.backend_name(),
+        }
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Mf(decoder) => decoder.dimensions(),
+            Self::Ffmpeg(decoder) => decoder.dimensions(),
+        }
+    }
+
+    pub fn dropped_frames(&self) -> u64 {
+        match self {
+            Self::Mf(decoder) => decoder.dropped_frames(),
+            Self::Ffmpeg(decoder) => decoder.dropped_frames(),
+        }
+    }
+
+    /// ffmpeg 后端经管道送码流，写入会被子进程背压；探测时不能一口气全灌进去。
+    pub fn pipe_backed(&self) -> bool {
+        matches!(self, Self::Ffmpeg(_))
+    }
+}
+
+fn no_ffmpeg_error() -> String {
+    "没有找到 ffmpeg：设置 OPENWSA_FFMPEG、放到 openwsa.exe 同目录或加进 PATH".to_string()
+}
+
 #[derive(Clone, Debug)]
 pub struct VideoFrame {
     pub pts_us: i64,
@@ -79,6 +200,43 @@ impl VideoFrame {
             self.stride
         )
     }
+}
+
+/// `openwsa video list` 的输出：Media Foundation 的 MFT 清单加上 ffmpeg 的位置与可用加速器。
+pub fn backends_json(codec: VideoCodec) -> String {
+    let mf = list_decoders(codec)
+        .map(|list| {
+            list.iter()
+                .map(|d| {
+                    format!(
+                        "{{\"name\":{},\"hardware\":{}}}",
+                        json_escape(&d.name),
+                        d.hardware
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    let ffmpeg = resolve_ffmpeg();
+    let (ffmpeg_path, accels) = match &ffmpeg {
+        Some(path) => (
+            json_escape(&path.display().to_string()),
+            super::video_ffmpeg::available_accels(path)
+                .iter()
+                .map(|a| json_escape(a))
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
+        None => (String::new(), String::new()),
+    };
+    format!(
+        "{{\"codec\":\"{}\",\"mf\":[{}],\"ffmpeg\":{{\"path\":{},\"accels\":[{}]}}}}",
+        codec.name(),
+        mf,
+        ffmpeg_path,
+        accels
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -242,10 +400,6 @@ impl MfVideoDecoder {
 
     pub fn mft_name(&self) -> &str {
         &self.mft_name
-    }
-
-    pub fn codec(&self) -> VideoCodec {
-        self.codec
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
@@ -838,7 +992,7 @@ fn first_mb_zero(nal: &[u8]) -> bool {
 /// 处理一条客机 Codec2 连接：请求是 NDJSON 行，`VIDEO_SUBMIT` 后跟二进制载荷。
 pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io::Result<()> {
     let mut reader = BufReader::new(pipe.try_clone()?);
-    let mut decoder: Option<MfVideoDecoder> = None;
+    let mut decoder: Option<Decoder> = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
@@ -852,22 +1006,31 @@ pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io:
                     write_json(pipe, "{\"ok\":false,\"error\":\"bad_codec\"}")?;
                     continue;
                 };
-                match MfVideoDecoder::create(codec) {
+                let backend = extract_json_string(&line, "backend")
+                    .and_then(|value| VideoBackend::parse(&value))
+                    .unwrap_or(VideoBackend::Auto);
+                let accel = extract_json_string(&line, "hwaccel")
+                    .and_then(|value| HwAccel::parse(&value))
+                    .unwrap_or(HwAccel::Auto);
+                let width = extract_json_u64(&line, "width").unwrap_or(0) as u32;
+                let height = extract_json_u64(&line, "height").unwrap_or(0) as u32;
+                let size_hint = (width > 0 && height > 0).then_some((width, height));
+                match Decoder::create(codec, backend, accel, size_hint) {
                     Ok(new_decoder) => {
+                        let backend_name = new_decoder.backend_name();
                         env.log_line(
                             "video.log",
                             &format!(
-                                "configure codec={} hardware={} mft={:?}",
+                                "configure codec={} hardware={} backend={backend_name}",
                                 codec.name(),
-                                new_decoder.hardware(),
-                                new_decoder.mft_name()
+                                new_decoder.hardware()
                             ),
                         );
                         let resp = format!(
-                            "{{\"ok\":true,\"codec\":\"{}\",\"hardware\":{},\"mft\":{}}}\n",
+                            "{{\"ok\":true,\"codec\":\"{}\",\"hardware\":{},\"backend\":{}}}\n",
                             codec.name(),
                             new_decoder.hardware(),
-                            json_escape(new_decoder.mft_name())
+                            json_escape(&backend_name)
                         );
                         decoder = Some(new_decoder);
                         pipe.write_all(resp.as_bytes())?;
@@ -966,19 +1129,14 @@ pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io:
                 let (hardware, name, dims, dropped) = match decoder.as_ref() {
                     Some(active) => (
                         active.hardware(),
-                        active.mft_name().to_string(),
+                        active.backend_name(),
                         active.dimensions(),
                         active.dropped_frames(),
                     ),
                     None => (false, String::new(), (0, 0), 0),
                 };
-                let codec = decoder
-                    .as_ref()
-                    .map(|active| active.codec().name())
-                    .unwrap_or("");
                 let resp = format!(
-                    "{{\"ok\":true,\"codec\":\"{}\",\"hardware\":{},\"mft\":{},\"width\":{},\"height\":{},\"dropped\":{}}}\n",
-                    codec,
+                    "{{\"ok\":true,\"hardware\":{},\"backend\":{},\"width\":{},\"height\":{},\"dropped\":{}}}\n",
                     hardware,
                     json_escape(&name),
                     dims.0,
@@ -1013,7 +1171,7 @@ fn write_json(pipe: &mut std::fs::File, json: &str) -> io::Result<()> {
 pub struct ProbeReport {
     pub codec: VideoCodec,
     pub hardware: bool,
-    pub mft: String,
+    pub backend: String,
     pub width: u32,
     pub height: u32,
     pub frames: usize,
@@ -1024,10 +1182,10 @@ pub struct ProbeReport {
 impl ProbeReport {
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"codec\":\"{}\",\"hardware\":{},\"mft\":{},\"width\":{},\"height\":{},\"frames\":{},\"elapsed_ms\":{},\"dropped\":{}}}",
+            "{{\"codec\":\"{}\",\"hardware\":{},\"backend\":{},\"width\":{},\"height\":{},\"frames\":{},\"elapsed_ms\":{},\"dropped\":{}}}",
             self.codec.name(),
             self.hardware,
-            json_escape(&self.mft),
+            json_escape(&self.backend),
             self.width,
             self.height,
             self.frames,
@@ -1055,6 +1213,8 @@ pub fn probe_file(
     codec: VideoCodec,
     input: &std::path::Path,
     out_dir: Option<&std::path::Path>,
+    backend: VideoBackend,
+    accel: HwAccel,
 ) -> Result<ProbeReport, String> {
     let data = std::fs::read(input).map_err(|e| format!("读取 {} 失败: {e}", input.display()))?;
     let units = split_access_units(&data);
@@ -1066,32 +1226,67 @@ pub fn probe_file(
             .map_err(|e| format!("创建输出目录 {} 失败: {e}", dir.display()))?;
     }
     let started = Instant::now();
-    let mut decoder = MfVideoDecoder::create(codec)?;
+    let mut decoder = Decoder::create(codec, backend, accel, None)?;
     let mut frames = 0usize;
+    let mut in_flight_bytes = 0usize;
     for (index, unit) in units.iter().enumerate() {
+        // ffmpeg 的输入缓冲是 32 KiB 量级：在飞字节太少它会等着攒数据，太多又会把管道堵死。
+        if decoder.pipe_backed() {
+            let mut spins = 0;
+            while in_flight_bytes > 256 * 1024 {
+                match decoder.poll(0)? {
+                    Some(frame) => {
+                        store_frame(out_dir, &frame, &format!("{index:04}"), &mut frames)?;
+                        in_flight_bytes = in_flight_bytes.saturating_sub(frame.data.len());
+                    }
+                    None => {
+                        spins += 1;
+                        if spins > 2000 {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        }
         let pts_us = (index as i64) * 33_333;
         decoder.submit(unit, pts_us)?;
-        // 逐帧取回，避免解码器内部排队太深。
-        while let Some(frame) = decoder.poll(2)? {
+        in_flight_bytes += unit.len();
+        while let Some(frame) = decoder.poll(0)? {
             store_frame(out_dir, &frame, &format!("{index:04}"), &mut frames)?;
+            in_flight_bytes = in_flight_bytes.saturating_sub(frame.data.len());
         }
     }
     let _ = decoder.drain();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // ffmpeg 的 flush 是异步的：等一小段没有新帧再收尾，而不是第一个空轮询就退出。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut idle = 0;
     while Instant::now() < deadline {
-        match decoder.poll(20)? {
-            Some(frame) => {
+        match decoder.poll(50) {
+            Ok(Some(frame)) => {
+                idle = 0;
                 let tag = format!("drain-{frames:04}");
                 store_frame(out_dir, &frame, &tag, &mut frames)?;
             }
-            None => break,
+            Ok(None) => {
+                idle += 1;
+                if idle >= 20 {
+                    break;
+                }
+            }
+            Err(err) => {
+                if frames == 0 {
+                    return Err(err);
+                }
+                break;
+            }
         }
     }
     let (width, height) = decoder.dimensions();
     Ok(ProbeReport {
         codec,
         hardware: decoder.hardware(),
-        mft: decoder.mft_name().to_string(),
+        backend: decoder.backend_name(),
         width,
         height,
         frames,

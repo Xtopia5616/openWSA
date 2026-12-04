@@ -23,6 +23,8 @@ use crate::vm::TrayConfig;
 use crate::vm::VideoAction;
 use crate::vm::VideoConfig;
 use crate::vm::WindowMode;
+use crate::vm::video::VideoBackend;
+use crate::vm::video_ffmpeg::HwAccel;
 
 pub enum Command {
     Doctor { strict: bool },
@@ -475,6 +477,8 @@ fn parse_video(mut args: impl Iterator<Item = String>) -> Result<Command, ParseE
         return Err(ParseError::Help);
     }
     let mut codec = crate::vm::video::VideoCodec::Avc;
+    let mut backend = VideoBackend::Auto;
+    let mut accel = HwAccel::Auto;
     let mut input: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
@@ -490,6 +494,20 @@ fn parse_video(mut args: impl Iterator<Item = String>) -> Result<Command, ParseE
                 })?;
             }
             "--out" => out_dir = Some(PathBuf::from(next_value(&mut args, "--out")?)),
+            "--backend" => {
+                let value = next_value(&mut args, "--backend")?;
+                backend = VideoBackend::parse(&value).ok_or_else(|| ParseError::InvalidValue {
+                    flag: "--backend".into(),
+                    reason: format!("支持 auto | mf | ffmpeg，收到 '{value}'"),
+                })?;
+            }
+            "--hwaccel" => {
+                let value = next_value(&mut args, "--hwaccel")?;
+                accel = HwAccel::parse(&value).ok_or_else(|| ParseError::InvalidValue {
+                    flag: "--hwaccel".into(),
+                    reason: format!("支持 auto | qsv | d3d11va | none，收到 '{value}'"),
+                })?;
+            }
             other if !other.starts_with('-') && input.is_none() => {
                 input = Some(PathBuf::from(other));
             }
@@ -507,6 +525,8 @@ fn parse_video(mut args: impl Iterator<Item = String>) -> Result<Command, ParseE
                 codec,
                 input,
                 out_dir,
+                backend,
+                accel,
             }
         }
         other => {
@@ -637,7 +657,7 @@ openwsa — OpenWSA 启动器
   openwsa snapshot take <目录>    保存运行时虚拟机快照（M5，--compress 可选）
   openwsa location [lat,lon|host|clear]  下发 Windows 定位或坐标给客机（M6）
   openwsa camera <list|push [图]> 枚举 Windows 摄像头或推送测试帧（M6）
-  openwsa video <list|probe <文件>>  枚举宿主 H.264/HEVC 解码 MFT 或解码一段 Annex-B 码流（M6）
+  openwsa video <list|probe <文件>>  枚举宿主解码后端，或解码一段 Annex-B 码流（M6）\n                                  probe 支持 --backend auto|mf|ffmpeg 与 --hwaccel auto|qsv|d3d11va|none
   openwsa keymap validate <toml>  校验 gameDroid 键位映射与公平模式（M7）
   openwsa tray [--log-dir <目录>] 启动宿主常驻托盘与快捷菜单（M4）
   openwsa settings [--print]      打开或打印宿主设置面板（M4）
