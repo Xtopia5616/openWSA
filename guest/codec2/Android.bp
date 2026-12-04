@@ -1,4 +1,10 @@
-// OpenWSA 客机 Codec2 组件 c2.openwsa.avc.decoder。
+// OpenWSA 客机 Codec2 组件：c2.openwsa.{avc,hevc,vp9,av1}.decoder。
+//
+// 四个模块编同一份通用组件源码（OpenWsaBitstreamNormalizer.cpp、
+// OpenWsaVideoDecoder.cpp）+ vsock 客户端（OpenWsaVideoChannel.cpp）+ 一个薄工厂
+// （OpenWsaVideoDecoderFactory.cpp），由各自的编译宏选中编码描述（组件名、MIME、
+// 协议 codec 串、profile/level、CSD 策略与输入封装）。C2Store 按库加载、每个库
+// 只认一个组件名，所以必须四个 .so。
 //
 // 与 frameworks/av/media/codec2/components/* 里的软解组件使用同一套 defaults：
 // 组件骨架来自 libcodec2_soft_common，模块本身是 media.swcodec APEX 的运行时
@@ -11,8 +17,9 @@ package {
     default_applicable_licenses: ["Android-Apache-2.0"],
 }
 
-cc_library {
-    name: "libcodec2_soft_openwsa_avcdec",
+// 四个编码共用的编译配置与源码；编码由各模块的 cflags 宏区分。
+cc_defaults {
+    name: "libcodec2_soft_openwsa-defaults",
 
     defaults: [
         "libcodec2_soft-defaults",
@@ -22,7 +29,41 @@ cc_library {
     ],
 
     srcs: [
-        "OpenWsaAvcDecoder.cpp",
+        "OpenWsaBitstreamNormalizer.cpp",
+        "OpenWsaVideoDecoder.cpp",
+        "OpenWsaVideoDecoderFactory.cpp",
         "OpenWsaVideoChannel.cpp",
+    ],
+}
+
+cc_library {
+    name: "libcodec2_soft_openwsa_avcdec",
+    defaults: ["libcodec2_soft_openwsa-defaults"],
+    cflags: [
+        "-DOPENWSA_CODEC_AVC=1",
+    ],
+}
+
+cc_library {
+    name: "libcodec2_soft_openwsa_hevcdec",
+    defaults: ["libcodec2_soft_openwsa-defaults"],
+    cflags: [
+        "-DOPENWSA_CODEC_HEVC=1",
+    ],
+}
+
+cc_library {
+    name: "libcodec2_soft_openwsa_vp9dec",
+    defaults: ["libcodec2_soft_openwsa-defaults"],
+    cflags: [
+        "-DOPENWSA_CODEC_VP9=1",
+    ],
+}
+
+cc_library {
+    name: "libcodec2_soft_openwsa_av1dec",
+    defaults: ["libcodec2_soft_openwsa-defaults"],
+    cflags: [
+        "-DOPENWSA_CODEC_AV1=1",
     ],
 }

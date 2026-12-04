@@ -70,9 +70,13 @@ public:
     /**
      * VIDEO_SUBMIT。宿主输入队列满时返回 false 并置 `retryable`：
      * 调用方应稍后重送同一访问单元，不能跳帧。
+     *
+     * `width`/`height` 是当前 picture-size 的尺寸提示：宿主 vp9/av1 要靠它起
+     * rawvideo 读线程，传 0×0 表示“还不知道，等码流里的头自行解析”。宿主老版本
+     * 会忽略这两个字段，所以加字段保持向后兼容。
      */
-    bool submit(const uint8_t* data, size_t size, int64_t ptsUs, bool key,
-                bool* retryable, std::string* error);
+    bool submit(const uint8_t* data, size_t size, int64_t ptsUs, bool key, uint32_t width,
+                uint32_t height, bool* retryable, std::string* error);
 
     /**
      * VIDEO_POLL。返回 1 表示 `frame` 有效，0 表示 `waitMs` 内没有帧，

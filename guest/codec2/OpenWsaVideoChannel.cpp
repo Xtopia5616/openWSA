@@ -351,12 +351,17 @@ bool OpenWsaVideoChannel::configure(const char* codec, uint32_t width, uint32_t 
 }
 
 bool OpenWsaVideoChannel::submit(const uint8_t* data, size_t size, int64_t ptsUs, bool key,
-                                 bool* retryable, std::string* error) {
+                                 uint32_t width, uint32_t height, bool* retryable,
+                                 std::string* error) {
     *retryable = false;
-    char header[192];
+    // width/height 只是提示：vp9/av1 的宿主解码器必须知道分辨率才能起 rawvideo
+    // 读线程，0×0 表示“等码流里的头”。AVC/HEVC 的宿主仍以 SPS 为准；老版本宿主
+    // 忽略这两个字段（JSON 解析按 key 取值，多出来的键不影响）。
+    char header[224];
     snprintf(header, sizeof(header),
-             "{\"op\":\"VIDEO_SUBMIT\",\"size\":%zu,\"pts_us\":%lld,\"key\":%d}\n", size,
-             static_cast<long long>(ptsUs), key ? 1 : 0);
+             "{\"op\":\"VIDEO_SUBMIT\",\"size\":%zu,\"pts_us\":%lld,\"width\":%u,"
+             "\"height\":%u,\"key\":%d}\n",
+             size, static_cast<long long>(ptsUs), width, height, key ? 1 : 0);
     if (!writeAll(header, strlen(header)) ||
         !writeAll(reinterpret_cast<const char*>(data), size)) {
         *error = "写 VIDEO_SUBMIT 失败";

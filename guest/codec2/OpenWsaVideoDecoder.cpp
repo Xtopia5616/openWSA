@@ -14,13 +14,18 @@
  * limitations under the License.
  */
 
-// c2.openwsa.avc.decoder 的组件实现。结构照搬 AOSP 的 C2SoftAvcDec（同一个
-// SimpleC2Component 骨架），只把“解码”换成“把访问单元发给宿主、把 NV12 帧收回来”。
+// c2.openwsa.{avc,hevc,vp9,av1}.decoder 的通用实现。结构照搬 AOSP 的
+// C2SoftAvcDec（同一个 SimpleC2Component 骨架），只把“解码”换成“把访问单元发给
+// 宿主、把 NV12 帧收回来”。四个编码编同一份源码，由模块的编译宏选中一个
+// OpenWsaCodecDesc；四个 .so 各自导出一份 CreateCodec2Factory（见
+// OpenWsaVideoDecoderFactory.cpp）。
 //
-// 输出缓冲用 YV12 取块（与 C2SoftAvcDec 一致），因为宿主只回 NV12：亮度逐行拷，
+// 输出缓冲用 YV12 取块（与 AOSP 软解一致），因为宿主只回 NV12：亮度逐行拷，
 // 色度把交织的 UV 拆到 U/V 两个平面。声明给框架的仍是灵活的 YCBCR_420_888。
+// 只声明 8 位 profile（HEVC Main、VP9 Profile 0、AV1 Main 8-bit），10 位内容
+// 交给系统软解（ADR-0025）。
 
-#define LOG_TAG "OpenWsaAvcDec"
+#define LOG_TAG "OpenWsaVideoDecoder"
 
 #include <log/log.h>
 
@@ -38,31 +43,159 @@
 #include <unistd.h>
 #include <vector>
 
-#include "OpenWsaAvcDecoder.h"
+#include "OpenWsaVideoDecoder.h"
 #include "OpenWsaVideoChannel.h"
+
+// 每个模块恰好定义一个 OPENWSA_CODEC_* 宏；多定义或都不定义都编不过，
+// 免得某个 .so 悄悄变成别的编码。
+#if ((defined(OPENWSA_CODEC_AVC) ? 1 : 0) + (defined(OPENWSA_CODEC_HEVC) ? 1 : 0) + \
+     (defined(OPENWSA_CODEC_VP9) ? 1 : 0) + (defined(OPENWSA_CODEC_AV1) ? 1 : 0)) != 1
+#error "Exactly one of OPENWSA_CODEC_AVC/HEVC/VP9/AV1 must be defined"
+#endif
 
 namespace android {
 
 namespace {
-constexpr char COMPONENT_NAME[] = "c2.openwsa.avc.decoder";
 constexpr size_t kMinInputBufferSize = 2 * 1024 * 1024;
 constexpr uint32_t kDefaultOutputDelay = 0;
 constexpr uint32_t kMaxOutputDelay = 34;
 constexpr uint32_t kMaxDimension = 4096;
 constexpr uint32_t kDefaultWidth = 1920;
 constexpr uint32_t kDefaultHeight = 1080;
+// Codec2 在 configure 对齐 picture-size 之前用的占位值；这个尺寸不是真实分辨率，
+// 不能当尺寸提示发给宿主（2026-12-05 的 frames=0 就是宿主按 320×240 切 1080p 帧）。
+constexpr uint32_t kPlaceholderWidth = 320;
+constexpr uint32_t kPlaceholderHeight = 240;
 
 inline uint32_t align128(uint32_t value) {
     return (value + 127u) & ~127u;
 }
+
+#if defined(OPENWSA_CODEC_AVC)
+const OpenWsaCodecDesc kCurrentCodec = {
+        "c2.openwsa.avc.decoder",
+        MEDIA_MIMETYPE_VIDEO_AVC,
+        "avc",
+        C2Config::PROFILE_AVC_CONSTRAINED_BASELINE,
+        C2Config::LEVEL_AVC_5_2,
+        {C2Config::PROFILE_AVC_CONSTRAINED_BASELINE,
+         C2Config::PROFILE_AVC_BASELINE,
+         C2Config::PROFILE_AVC_MAIN,
+         C2Config::PROFILE_AVC_CONSTRAINED_HIGH,
+         C2Config::PROFILE_AVC_PROGRESSIVE_HIGH,
+         C2Config::PROFILE_AVC_HIGH},
+        {C2Config::LEVEL_AVC_1,
+         C2Config::LEVEL_AVC_1B,
+         C2Config::LEVEL_AVC_1_1,
+         C2Config::LEVEL_AVC_1_2,
+         C2Config::LEVEL_AVC_1_3,
+         C2Config::LEVEL_AVC_2,
+         C2Config::LEVEL_AVC_2_1,
+         C2Config::LEVEL_AVC_2_2,
+         C2Config::LEVEL_AVC_3,
+         C2Config::LEVEL_AVC_3_1,
+         C2Config::LEVEL_AVC_3_2,
+         C2Config::LEVEL_AVC_4,
+         C2Config::LEVEL_AVC_4_1,
+         C2Config::LEVEL_AVC_4_2,
+         C2Config::LEVEL_AVC_5,
+         C2Config::LEVEL_AVC_5_1,
+         C2Config::LEVEL_AVC_5_2},
+        OpenWsaCsdPolicy::kPrepend,
+        OpenWsaNalConfigKind::kAvcC,
+};
+#elif defined(OPENWSA_CODEC_HEVC)
+// 只声明 HEVC Main（8 位）。Main Still Picture 也是 8 位，但宿主 ffmpeg 的
+// 流式解码路径不针对它做特别处理，按 ADR-0025 的口径只声明 Main。
+const OpenWsaCodecDesc kCurrentCodec = {
+        "c2.openwsa.hevc.decoder",
+        MEDIA_MIMETYPE_VIDEO_HEVC,
+        "hevc",
+        C2Config::PROFILE_HEVC_MAIN,
+        C2Config::LEVEL_HEVC_MAIN_5_1,
+        {C2Config::PROFILE_HEVC_MAIN},
+        {C2Config::LEVEL_HEVC_MAIN_1,
+         C2Config::LEVEL_HEVC_MAIN_2,
+         C2Config::LEVEL_HEVC_MAIN_2_1,
+         C2Config::LEVEL_HEVC_MAIN_3,
+         C2Config::LEVEL_HEVC_MAIN_3_1,
+         C2Config::LEVEL_HEVC_MAIN_4,
+         C2Config::LEVEL_HEVC_MAIN_4_1,
+         C2Config::LEVEL_HEVC_MAIN_5,
+         C2Config::LEVEL_HEVC_MAIN_5_1,
+         C2Config::LEVEL_HEVC_MAIN_5_2,
+         C2Config::LEVEL_HEVC_HIGH_4,
+         C2Config::LEVEL_HEVC_HIGH_4_1,
+         C2Config::LEVEL_HEVC_HIGH_5,
+         C2Config::LEVEL_HEVC_HIGH_5_1,
+         C2Config::LEVEL_HEVC_HIGH_5_2},
+        OpenWsaCsdPolicy::kPrepend,
+        OpenWsaNalConfigKind::kHvcC,
+};
+#elif defined(OPENWSA_CODEC_VP9)
+// 只声明 VP9 Profile 0（4:2:0 8 位）。CSD 对宿主 ffmpeg 无用，直接丢弃。
+const OpenWsaCodecDesc kCurrentCodec = {
+        "c2.openwsa.vp9.decoder",
+        MEDIA_MIMETYPE_VIDEO_VP9,
+        "vp9",
+        C2Config::PROFILE_VP9_0,
+        C2Config::LEVEL_VP9_5,
+        {C2Config::PROFILE_VP9_0},
+        {C2Config::LEVEL_VP9_1,
+         C2Config::LEVEL_VP9_1_1,
+         C2Config::LEVEL_VP9_2,
+         C2Config::LEVEL_VP9_2_1,
+         C2Config::LEVEL_VP9_3,
+         C2Config::LEVEL_VP9_3_1,
+         C2Config::LEVEL_VP9_4,
+         C2Config::LEVEL_VP9_4_1,
+         C2Config::LEVEL_VP9_5},
+        OpenWsaCsdPolicy::kDrop,
+        OpenWsaNalConfigKind::kNone,
+};
+#elif defined(OPENWSA_CODEC_AV1)
+// 只声明 AV1 Main（Profile 0，8 位）。CSD 通常是 av1C（首字节 0x81），原样附到
+// 第一个访问单元前，由宿主剥掉 4 字节头。默认 level 与 AOSP 的 gav1/dav1d 组件
+// 一致（LEVEL_AV1_2_1）；实际按码流判断，组件只做能力声明。
+const OpenWsaCodecDesc kCurrentCodec = {
+        "c2.openwsa.av1.decoder",
+        MEDIA_MIMETYPE_VIDEO_AV1,
+        "av1",
+        C2Config::PROFILE_AV1_0,
+        C2Config::LEVEL_AV1_2_1,
+        {C2Config::PROFILE_AV1_0},
+        {C2Config::LEVEL_AV1_2,
+         C2Config::LEVEL_AV1_2_1,
+         C2Config::LEVEL_AV1_2_2,
+         C2Config::LEVEL_AV1_2_3,
+         C2Config::LEVEL_AV1_3,
+         C2Config::LEVEL_AV1_3_1,
+         C2Config::LEVEL_AV1_3_2,
+         C2Config::LEVEL_AV1_3_3,
+         C2Config::LEVEL_AV1_4,
+         C2Config::LEVEL_AV1_4_1,
+         C2Config::LEVEL_AV1_4_2,
+         C2Config::LEVEL_AV1_4_3,
+         C2Config::LEVEL_AV1_5,
+         C2Config::LEVEL_AV1_5_1,
+         C2Config::LEVEL_AV1_5_2,
+         C2Config::LEVEL_AV1_5_3},
+        OpenWsaCsdPolicy::kPrependRaw,
+        OpenWsaNalConfigKind::kNone,
+};
+#endif
+
+const OpenWsaCodecDesc& CurrentCodec() { return kCurrentCodec; }
+
 }  // namespace
 
-class OpenWsaAvcDec::IntfImpl : public SimpleInterface<void>::BaseParams {
+class OpenWsaVideoDecoder::IntfImpl : public SimpleInterface<void>::BaseParams {
 public:
-    explicit IntfImpl(const std::shared_ptr<C2ReflectorHelper>& helper)
-        : SimpleInterface<void>::BaseParams(helper, COMPONENT_NAME, C2Component::KIND_DECODER,
-                                            C2Component::DOMAIN_VIDEO,
-                                            MEDIA_MIMETYPE_VIDEO_AVC) {
+    explicit IntfImpl(const std::shared_ptr<C2ReflectorHelper>& helper,
+                      const OpenWsaCodecDesc& codec)
+        : SimpleInterface<void>::BaseParams(helper, codec.componentName,
+                                            C2Component::KIND_DECODER,
+                                            C2Component::DOMAIN_VIDEO, codec.mime) {
         noPrivateBuffers();
         noInputReferences();
         noOutputReferences();
@@ -103,28 +236,13 @@ public:
                          .withSetter(MaxPictureSizeSetter, mSize)
                          .build());
 
+        // profile/level 的允许集合与默认值都来自描述结构：AVC 沿用原来的列表，
+        // 其余三个只声明 8 位 profile。
         addParameter(DefineParam(mProfileLevel, C2_PARAMKEY_PROFILE_LEVEL)
                          .withDefault(new C2StreamProfileLevelInfo::input(
-                                 0u, C2Config::PROFILE_AVC_CONSTRAINED_BASELINE,
-                                 C2Config::LEVEL_AVC_5_2))
-                         .withFields(
-                                 {C2F(mProfileLevel, profile)
-                                          .oneOf({C2Config::PROFILE_AVC_CONSTRAINED_BASELINE,
-                                                  C2Config::PROFILE_AVC_BASELINE,
-                                                  C2Config::PROFILE_AVC_MAIN,
-                                                  C2Config::PROFILE_AVC_CONSTRAINED_HIGH,
-                                                  C2Config::PROFILE_AVC_PROGRESSIVE_HIGH,
-                                                  C2Config::PROFILE_AVC_HIGH}),
-                                  C2F(mProfileLevel, level)
-                                          .oneOf({C2Config::LEVEL_AVC_1, C2Config::LEVEL_AVC_1B,
-                                                  C2Config::LEVEL_AVC_1_1, C2Config::LEVEL_AVC_1_2,
-                                                  C2Config::LEVEL_AVC_1_3, C2Config::LEVEL_AVC_2,
-                                                  C2Config::LEVEL_AVC_2_1, C2Config::LEVEL_AVC_2_2,
-                                                  C2Config::LEVEL_AVC_3, C2Config::LEVEL_AVC_3_1,
-                                                  C2Config::LEVEL_AVC_3_2, C2Config::LEVEL_AVC_4,
-                                                  C2Config::LEVEL_AVC_4_1, C2Config::LEVEL_AVC_4_2,
-                                                  C2Config::LEVEL_AVC_5, C2Config::LEVEL_AVC_5_1,
-                                                  C2Config::LEVEL_AVC_5_2})})
+                                 0u, codec.defaultProfile, codec.defaultLevel))
+                         .withFields({C2F(mProfileLevel, profile).oneOf(codec.profiles),
+                                      C2F(mProfileLevel, level).oneOf(codec.levels)})
                          .withSetter(ProfileLevelSetter, mSize)
                          .build());
 
@@ -328,23 +446,26 @@ private:
     std::shared_ptr<C2StreamPixelFormatInfo::output> mPixelFormat;
 };
 
-OpenWsaAvcDec::OpenWsaAvcDec(const char* name, c2_node_id_t id,
-                             const std::shared_ptr<IntfImpl>& intfImpl)
+OpenWsaVideoDecoder::OpenWsaVideoDecoder(const char* name, c2_node_id_t id,
+                                         const std::shared_ptr<IntfImpl>& intfImpl)
     : SimpleC2Component(std::make_shared<SimpleInterface<IntfImpl>>(name, id, intfImpl)),
+      mCodec(CurrentCodec()),
       mIntf(intfImpl),
       mChannel(new OpenWsaVideoChannel()) {}
 
-OpenWsaAvcDec::OpenWsaAvcDec(const char* name, c2_node_id_t id,
-                             const std::shared_ptr<C2ReflectorHelper>& helper)
-    : OpenWsaAvcDec(name, id, std::make_shared<IntfImpl>(helper)) {}
+OpenWsaVideoDecoder::OpenWsaVideoDecoder(const char* name, c2_node_id_t id,
+                                         const std::shared_ptr<C2ReflectorHelper>& helper)
+    : OpenWsaVideoDecoder(name, id,
+                          std::make_shared<IntfImpl>(helper, CurrentCodec())) {}
 
-OpenWsaAvcDec::~OpenWsaAvcDec() {
+OpenWsaVideoDecoder::~OpenWsaVideoDecoder() {
     onRelease();
 }
 
-c2_status_t OpenWsaAvcDec::onInit() {
+c2_status_t OpenWsaVideoDecoder::onInit() {
     mPending.clear();
     mCsd.clear();
+    mNormalizer.reset();
     mSignalledError = false;
     mSignalledOutputEos = false;
     if (!mChannel->connect()) {
@@ -360,55 +481,58 @@ c2_status_t OpenWsaAvcDec::onInit() {
         height = size->height;
     }
     // Codec2 的 picture-size 参数在 configure 之后才由客户端对齐，init 时往往还是
-    // 组件默认的 320×240。协议里的宽高只是提示，交给宿主自己从 SPS 取；带错提示
-    // 会让宿主的 rawvideo 读线程按错误尺寸切帧（2026-12-05 实测第一帧就 short read）。
-    // 只在客户端已经给出非默认尺寸时才传，其余情况按 0×0 让宿主解析 SPS。
-    if (width <= 320 && height <= 240) {
+    // 占位的 320×240。协议里的宽高只是提示，交给宿主自己从码流取；带错提示会让
+    // 宿主的 rawvideo 读线程按错误尺寸切帧（2026-12-05 实测第一帧就 short read）。
+    // 只在客户端已经给出非占位尺寸时才传，其余情况按 0×0 让宿主等码流里的头。
+    if (width <= kPlaceholderWidth && height <= kPlaceholderHeight) {
         width = 0;
         height = 0;
     }
     std::string backend;
     std::string error;
-    if (!mChannel->configure("avc", width, height, &mHardware, &backend, &error)) {
-        ALOGE("host decoder configuration failed: %s", error.c_str());
+    if (!mChannel->configure(mCodec.protocolCodec, width, height, &mHardware, &backend, &error)) {
+        ALOGE("%s: host decoder configuration failed: %s", mCodec.protocolCodec, error.c_str());
         mChannel->close();
         return C2_NOT_FOUND;
     }
     mBackend = backend;
-    ALOGI("host decoder ready (hardware=%s backend=%s)", mHardware ? "true" : "false",
-          mBackend.c_str());
+    ALOGI("%s: host decoder ready (hardware=%s backend=%s)", mCodec.protocolCodec,
+          mHardware ? "true" : "false", mBackend.c_str());
     return C2_OK;
 }
 
-c2_status_t OpenWsaAvcDec::onStop() {
+c2_status_t OpenWsaVideoDecoder::onStop() {
     mChannel->close();
     mPending.clear();
     mCsd.clear();
+    mNormalizer.reset();
     return C2_OK;
 }
 
-void OpenWsaAvcDec::onReset() {
+void OpenWsaVideoDecoder::onReset() {
     (void)onStop();
 }
 
-void OpenWsaAvcDec::onRelease() {
+void OpenWsaVideoDecoder::onRelease() {
     mChannel->close();
     mPending.clear();
     mCsd.clear();
+    mNormalizer.reset();
 }
 
-c2_status_t OpenWsaAvcDec::onFlush_sm() {
+c2_status_t OpenWsaVideoDecoder::onFlush_sm() {
     std::string error;
     if (mChannel->connected() && !mChannel->flush(&error)) {
         ALOGW("VIDEO_FLUSH failed: %s", error.c_str());
     }
     mPending.clear();
     mCsd.clear();
+    mNormalizer.reset();
     mSignalledOutputEos = false;
     return C2_OK;
 }
 
-void OpenWsaAvcDec::failChannel(const std::string& error) {
+void OpenWsaVideoDecoder::failChannel(const std::string& error) {
     ALOGE("host video channel failed: %s", error.c_str());
     mSignalledError = true;
     mChannel->close();
@@ -425,7 +549,7 @@ void OpenWsaAvcDec::failChannel(const std::string& error) {
     }
 }
 
-void OpenWsaAvcDec::completeEmpty(const std::unique_ptr<C2Work>& work, uint32_t flags) {
+void OpenWsaVideoDecoder::completeEmpty(const std::unique_ptr<C2Work>& work, uint32_t flags) {
     if (!work) {
         return;
     }
@@ -437,7 +561,20 @@ void OpenWsaAvcDec::completeEmpty(const std::unique_ptr<C2Work>& work, uint32_t 
     work->result = C2_OK;
 }
 
-std::shared_ptr<C2GraphicBlock> OpenWsaAvcDec::fillOutputBlock(
+void OpenWsaVideoDecoder::submitSizeHint(uint32_t* width, uint32_t* height) {
+    *width = 0;
+    *height = 0;
+    IntfImpl::Lock lock = mIntf->lock();
+    const std::shared_ptr<C2StreamPictureSizeInfo::output> size = mIntf->getSize_l();
+    // 320×240 是 configure 对齐之前的占位值，不是真实分辨率。宿主 vp9/av1 要靠
+    // 这两个字段起 rawvideo 读线程；0×0 表示“还没有提示，等码流里的头”。
+    if (size->width > kPlaceholderWidth || size->height > kPlaceholderHeight) {
+        *width = size->width;
+        *height = size->height;
+    }
+}
+
+std::shared_ptr<C2GraphicBlock> OpenWsaVideoDecoder::fillOutputBlock(
         const std::shared_ptr<C2BlockPool>& pool, const OpenWsaFrame& frame) {
     const uint32_t width = frame.width;
     const uint32_t height = frame.height;
@@ -511,9 +648,9 @@ std::shared_ptr<C2GraphicBlock> OpenWsaAvcDec::fillOutputBlock(
     return block;
 }
 
-bool OpenWsaAvcDec::deliverFrame(const OpenWsaFrame& frame,
-                                 const std::shared_ptr<C2BlockPool>& pool,
-                                 const std::unique_ptr<C2Work>& current) {
+bool OpenWsaVideoDecoder::deliverFrame(const OpenWsaFrame& frame,
+                                       const std::shared_ptr<C2BlockPool>& pool,
+                                       const std::unique_ptr<C2Work>& current) {
     if (mPending.empty()) {
         // 宿主在最后一个输入之后又吐了一帧（例如 drain 之后的补帧），没有工作项可挂：
         // 丢掉比伪造一个时间戳更安全，下一帧仍有自己的时间戳。
@@ -580,8 +717,8 @@ bool OpenWsaAvcDec::deliverFrame(const OpenWsaFrame& frame,
     return buffer != nullptr;
 }
 
-void OpenWsaAvcDec::drainHost(const std::shared_ptr<C2BlockPool>& pool,
-                              const std::unique_ptr<C2Work>& current) {
+void OpenWsaVideoDecoder::drainHost(const std::shared_ptr<C2BlockPool>& pool,
+                                    const std::unique_ptr<C2Work>& current) {
     std::string error;
     if (mChannel->connected() && !mChannel->drain(&error)) {
         ALOGW("VIDEO_DRAIN failed: %s", error.c_str());
@@ -621,8 +758,44 @@ void OpenWsaAvcDec::drainHost(const std::shared_ptr<C2BlockPool>& pool,
     ALOGI("drained: %llu frames delivered", static_cast<unsigned long long>(mFramesDelivered));
 }
 
-void OpenWsaAvcDec::process(const std::unique_ptr<C2Work>& work,
-                            const std::shared_ptr<C2BlockPool>& pool) {
+void OpenWsaVideoDecoder::handleCodecConfig(const uint8_t* data, size_t size,
+                                            const std::unique_ptr<C2Work>& work) {
+    switch (mCodec.csdPolicy) {
+        case OpenWsaCsdPolicy::kDrop:
+            ALOGI("%s CSD: %zu bytes dropped (host decoder does not need it)",
+                  mCodec.protocolCodec, size);
+            break;
+        case OpenWsaCsdPolicy::kPrepend: {
+            // MP4 的 CSD 是 avcC/hvcC 配置记录（首字节 configurationVersion=1），里面
+            // 的 SPS/PPS 带 2 字节长度前缀；先转成 Annex-B 再缓存。已经是 Annex-B 的
+            // CSD（首字节 0x00）原样缓存。
+            std::vector<uint8_t> annexB;
+            if (mNormalizer.appendCodecConfigAsAnnexB(mCodec.nalConfig, data, size, &annexB)) {
+                mCsd.insert(mCsd.end(), annexB.begin(), annexB.end());
+                ALOGI("%s CSD: %s %zu bytes -> %zu bytes Annex-B (nalLengthSize=%u)",
+                      mCodec.protocolCodec,
+                      mCodec.nalConfig == OpenWsaNalConfigKind::kAvcC ? "avcC" : "hvcC", size,
+                      annexB.size(), mNormalizer.nalLengthSize());
+            } else {
+                mCsd.insert(mCsd.end(), data, data + size);
+                ALOGI("%s CSD: %zu bytes cached as Annex-B (total %zu)", mCodec.protocolCodec,
+                      size, mCsd.size());
+            }
+            break;
+        }
+        case OpenWsaCsdPolicy::kPrependRaw:
+            // AV1：通常是 av1C（首字节 0x81），原样附到第一个访问单元前，宿主剥 4 字节头。
+            mCsd.insert(mCsd.end(), data, data + size);
+            ALOGI("%s CSD: %zu bytes cached (total %zu)", mCodec.protocolCodec, size,
+                  mCsd.size());
+            break;
+    }
+    work->workletsProcessed = 1u;
+    work->input.buffers.clear();
+}
+
+void OpenWsaVideoDecoder::process(const std::unique_ptr<C2Work>& work,
+                                  const std::shared_ptr<C2BlockPool>& pool) {
     work->result = C2_OK;
     work->workletsProcessed = 0u;
     work->worklets.front()->output.flags = work->input.flags;
@@ -659,34 +832,48 @@ void OpenWsaAvcDec::process(const std::unique_ptr<C2Work>& work,
         return;
     }
 
-    // CSD 单独成帧：攒起来附到下一个访问单元前面，而不是单独 submit。
+    // CSD 单独成帧：按编码各自的策略缓存或丢弃，不单独 submit（会顶偏宿主的时间戳）。
     if ((work->input.flags & C2FrameData::FLAG_CODEC_CONFIG) != 0) {
-        mCsd.insert(mCsd.end(), rView.data(), rView.data() + inSize);
-        ALOGI("codec config: %zu bytes cached", mCsd.size());
-        work->workletsProcessed = 1u;
-        work->input.buffers.clear();
+        handleCodecConfig(rView.data(), inSize, work);
         return;
     }
 
     const uint64_t frameIndex = work->input.ordinal.frameIndex.peeku();
     const int64_t ptsUs = static_cast<int64_t>(work->input.ordinal.timestamp.peekll());
 
+    // AVC/HEVC：MP4 的访问单元是“长度前缀 + NAL”，先转成 Annex-B 再提交；已经是
+    // Annex-B（或按已知长度前缀切分不完整）时原样提交。转换结果再附 CSD。
+    const uint8_t* auData = rView.data();
+    size_t auSize = inSize;
+    std::vector<uint8_t> annexB;
+    if (mCodec.nalConfig != OpenWsaNalConfigKind::kNone &&
+        mNormalizer.appendAccessUnitAsAnnexB(auData, auSize, &annexB)) {
+        auData = annexB.data();
+        auSize = annexB.size();
+    }
+
     std::vector<uint8_t> payload;
-    const uint8_t* inputData = rView.data();
-    size_t inputSize = inSize;
+    const uint8_t* inputData = auData;
+    size_t inputSize = auSize;
     if (!mCsd.empty()) {
-        payload.reserve(mCsd.size() + inSize);
+        payload.reserve(mCsd.size() + auSize);
         payload.insert(payload.end(), mCsd.begin(), mCsd.end());
-        payload.insert(payload.end(), rView.data(), rView.data() + inSize);
+        payload.insert(payload.end(), auData, auData + auSize);
         inputData = payload.data();
         inputSize = payload.size();
     }
+
+    // 尺寸提示：宿主 vp9/av1 要靠它起 rawvideo 读线程；AVC/HEVC 仍以码流里的头为准。
+    uint32_t hintWidth = 0;
+    uint32_t hintHeight = 0;
+    submitSizeHint(&hintWidth, &hintHeight);
 
     bool retryable = false;
     std::string error;
     bool submitted = false;
     for (int attempt = 0; attempt < 20; ++attempt) {
-        if (mChannel->submit(inputData, inputSize, ptsUs, true, &retryable, &error)) {
+        if (mChannel->submit(inputData, inputSize, ptsUs, true, hintWidth, hintHeight, &retryable,
+                             &error)) {
             submitted = true;
             break;
         }
@@ -727,7 +914,8 @@ void OpenWsaAvcDec::process(const std::unique_ptr<C2Work>& work,
     work->input.buffers.clear();
 }
 
-c2_status_t OpenWsaAvcDec::drain(uint32_t drainMode, const std::shared_ptr<C2BlockPool>& pool) {
+c2_status_t OpenWsaVideoDecoder::drain(uint32_t drainMode,
+                                       const std::shared_ptr<C2BlockPool>& pool) {
     if (drainMode == NO_DRAIN) {
         return C2_OK;
     }
@@ -738,48 +926,25 @@ c2_status_t OpenWsaAvcDec::drain(uint32_t drainMode, const std::shared_ptr<C2Blo
     return C2_OK;
 }
 
-class OpenWsaAvcDecFactory : public C2ComponentFactory {
-public:
-    OpenWsaAvcDecFactory()
-        : mHelper(std::static_pointer_cast<C2ReflectorHelper>(
-                  GetCodec2PlatformComponentStore()->getParamReflector())) {}
+std::shared_ptr<C2Component> CreateOpenWsaVideoDecoderComponent(
+        c2_node_id_t id, const std::shared_ptr<C2ReflectorHelper>& helper,
+        const std::function<void(C2Component*)>& deleter) {
+    const OpenWsaCodecDesc& codec = CurrentCodec();
+    std::shared_ptr<OpenWsaVideoDecoder::IntfImpl> intf =
+            std::make_shared<OpenWsaVideoDecoder::IntfImpl>(helper, codec);
+    return std::shared_ptr<C2Component>(
+            new OpenWsaVideoDecoder(codec.componentName, id, intf), deleter);
+}
 
-    c2_status_t createComponent(c2_node_id_t id, std::shared_ptr<C2Component>* const component,
-                                std::function<void(C2Component*)> deleter) override {
-        *component = std::shared_ptr<C2Component>(
-                new OpenWsaAvcDec(COMPONENT_NAME, id, std::make_shared<OpenWsaAvcDec::IntfImpl>(
-                                                           mHelper)),
-                deleter);
-        return C2_OK;
-    }
-
-    c2_status_t createInterface(c2_node_id_t id,
-                                std::shared_ptr<C2ComponentInterface>* const interface,
-                                std::function<void(C2ComponentInterface*)> deleter) override {
-        *interface = std::shared_ptr<C2ComponentInterface>(
-                new SimpleInterface<OpenWsaAvcDec::IntfImpl>(
-                        COMPONENT_NAME, id,
-                        std::make_shared<OpenWsaAvcDec::IntfImpl>(mHelper)),
-                deleter);
-        return C2_OK;
-    }
-
-    ~OpenWsaAvcDecFactory() override = default;
-
-private:
-    std::shared_ptr<C2ReflectorHelper> mHelper;
-};
+std::shared_ptr<C2ComponentInterface> CreateOpenWsaVideoDecoderInterface(
+        c2_node_id_t id, const std::shared_ptr<C2ReflectorHelper>& helper,
+        const std::function<void(C2ComponentInterface*)>& deleter) {
+    const OpenWsaCodecDesc& codec = CurrentCodec();
+    return std::shared_ptr<C2ComponentInterface>(
+            new SimpleInterface<OpenWsaVideoDecoder::IntfImpl>(
+                    codec.componentName, id,
+                    std::make_shared<OpenWsaVideoDecoder::IntfImpl>(helper, codec)),
+            deleter);
+}
 
 }  // namespace android
-
-__attribute__((cfi_canonical_jump_table)) extern "C" ::C2ComponentFactory*
-CreateCodec2Factory() {
-    ALOGV("in %s", __func__);
-    return new ::android::OpenWsaAvcDecFactory();
-}
-
-__attribute__((cfi_canonical_jump_table)) extern "C" void DestroyCodec2Factory(
-        ::C2ComponentFactory* factory) {
-    ALOGV("in %s", __func__);
-    delete factory;
-}
