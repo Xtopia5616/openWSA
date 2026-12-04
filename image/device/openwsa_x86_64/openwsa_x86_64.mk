@@ -58,6 +58,27 @@ PRODUCT_CHARACTERISTICS := desktop
 # false and makes ActivityTaskSupervisor reject launches on extra displays.
 PRODUCT_PACKAGE_OVERLAYS += device/openwsa/openwsa_x86_64/overlay
 
+# WebView provider list (ADR-0025). The overlay lives in the separate static-only root
+# overlay_static/frameworks/base/core/res/res/xml/config_webview_packages.xml and is
+# parsed by WebViewUpdateService while SystemServer is still in startCoreServices
+# (services/core/java/com/android/server/webkit/SystemImpl.java reads
+# com.android.internal.R.xml.config_webview_packages). That read goes through the system
+# context, whose Resources is Resources.getSystem(): LoadedApk(ActivityThread) caches it
+# and ResourcesManager never attaches overlay paths to the system AssetManager, so a
+# runtime overlay applied later in boot can never change the provider list.
+#
+# generic_system.mk sets PRODUCT_ENFORCE_RRO_TARGETS := *, so an overlay directory that is
+# not excluded ships as a runtime RRO (/product/overlay/..._auto_generated_rro_product.apk,
+# which the batch-11 image contains) and the early parse keeps reading AOSP's default.
+# Excluding the framework-res res directory of a *separate* overlay root compiles only that
+# file into framework-res.apk while the pre-existing overlay/frameworks/base/core/res/res
+# values keep behaving exactly as before (runtime RRO), so freezing b12 does not silently
+# change desktop/lockscreen support booleans that were never statically merged before.
+PRODUCT_PACKAGE_OVERLAYS += device/openwsa/openwsa_x86_64/overlay_static
+
+PRODUCT_ENFORCE_RRO_EXCLUDED_OVERLAYS += \
+    device/openwsa/openwsa_x86_64/overlay_static/frameworks/base/core/res/res
+
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.software.freeform_window_management.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.software.freeform_window_management.xml \
     frameworks/native/data/etc/android.hardware.touchscreen.multitouch.distinct.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.touchscreen.multitouch.distinct.xml \
@@ -102,7 +123,8 @@ PRODUCT_VENDOR_PROPERTIES += \
 
 PRODUCT_PRODUCT_PROPERTIES += \
     ro.appsearch.feature.enable_isolated_storage=true \
-    ro.enable.nonprotected_appsearch_vm=true
+    ro.enable.nonprotected_appsearch_vm=true \
+    ro.openwsa.image.version=1.0.0
 
 # Default ARM64 -> x86_64 NativeBridge via Digitalis (ADR-0004).
 #

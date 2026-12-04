@@ -4,14 +4,18 @@
 
 import importlib.util
 import io
+import base64
+import hashlib
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
+from xml.etree import ElementTree
 
 IMAGE_DIR = Path(__file__).resolve().parent.parent
 
@@ -423,9 +427,9 @@ class BuildVariantTests(unittest.TestCase):
 
     def test_cloud_build_forwards_the_variant_to_preflight_and_build(self) -> None:
         script = (IMAGE_DIR.parent / "tools" / "cloud" / "build-image.sh").read_text(encoding="utf-8")
-        self.assertIn('--variant "$variant"', script)
+        self.assertIn('--variant "$v"', script)
         # A non-default variant must not reuse the userdebug preflight stamp.
-        self.assertIn('stamp=$stamp.$variant', script)
+        self.assertIn('.openwsa-staged.%s', script)
 
 
 class OverlayTests(unittest.TestCase):
@@ -741,11 +745,25 @@ class Codec2IntegrationTests(unittest.TestCase):
             "VIDEO_CLOSE",
         ):
             self.assertIn(op, channel)
-        decoder = (guest / "OpenWsaAvcDecoder.cpp").read_text(encoding="utf-8")
-        self.assertIn('COMPONENT_NAME[] = "c2.openwsa.avc.decoder"', decoder)
+        # 客机在 VIDEO_SUBMIT 头里带上客户端 configure 后的真实尺寸；vp9/av1 的宿主
+        # rawvideo 读线程没有 SPS 可解析，只能靠这个提示。
+        self.assertIn('"width"', channel)
+        self.assertIn('"height"', channel)
+        decoder = (guest / "OpenWsaVideoDecoder.cpp").read_text(encoding="utf-8")
+        for codec in ("avc", "hevc", "vp9", "av1"):
+            self.assertIn(f'"c2.openwsa.{codec}.decoder"', decoder)
         # CSD 是独立工作项，必须缓存后附到第一帧；单独 submit 会把宿主的时间戳
         # 队列顶偏（video_ffmpeg.rs 每收一次 submit 就排一个 pts）。
         self.assertIn("FLAG_CODEC_CONFIG", decoder)
+        # MediaExtractor/MediaCodec 给 HEVC/Avc 的是 hvcC/avcC + 长度前缀样本，组件
+        # 必须先归一化成 Annex-B，否则宿主 ffmpeg 收到配置记录会 0 帧。
+        normalizer = (guest / "OpenWsaBitstreamNormalizer.cpp").read_text(encoding="utf-8")
+        for needle in ("hvcC", "avcC", "nalLengthSize", "kStartCode"):
+            self.assertIn(needle, normalizer)
+        bp = (guest / "Android.bp").read_text(encoding="utf-8")
+        for codec in ("avc", "hevc", "vp9", "av1"):
+            self.assertIn(f'name: "libcodec2_soft_openwsa_{codec}dec"', bp)
+        self.assertIn("OpenWsaVideoDecoderFactory.cpp", bp)
 
     def test_preflight_checks_every_registration_point(self) -> None:
         script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
@@ -757,19 +775,30 @@ class Codec2IntegrationTests(unittest.TestCase):
             "mediaswcodec-x86_64.policy",
         ):
             self.assertIn(needle, script)
-        self.assertIn("m libcodec2_soft_openwsa_avcdec", script)
+        self.assertIn("for codec in avc hevc vp9 av1", script)
+        self.assertIn("libcodec2_soft_openwsa_hevcdec", script)
+        self.assertIn("libcodec2_soft_openwsa_vp9dec", script)
+        self.assertIn("libcodec2_soft_openwsa_av1dec", script)
 
     def test_patches_touch_the_files_the_preflight_checks(self) -> None:
-        for rel, needles in (
-            ("frameworks/av/0001-openwsa-avc-vsock-decoder.patch",
-             ("libcodec2_soft_openwsa_avcdec.so", "libcodec2_soft_openwsa_avcdec",
-              "c2.openwsa.avc.decoder", "socket: 1", "connect: 1", "poll: 1")),
-            ("system/sepolicy/0002-openwsa-mediaswcodec-vsock.patch",
-             ("unconstrained_vsock_violators", "vsock_socket")),
+        av_patch = (
+            IMAGE_DIR / "patches/frameworks/av/0001-openwsa-avc-vsock-decoder.patch"
+        ).read_text(encoding="utf-8")
+        for codec, mime in (
+            ("avc", "video/avc"),
+            ("hevc", "video/hevc"),
+            ("vp9", "video/x-vnd.on2.vp9"),
+            ("av1", "video/av01"),
         ):
-            patch = (IMAGE_DIR / "patches" / rel).read_text(encoding="utf-8")
-            for needle in needles:
-                self.assertIn(needle, patch, f"{rel} is missing {needle}")
+            self.assertIn(f"libcodec2_soft_openwsa_{codec}dec", av_patch)
+            self.assertIn(f'c2.openwsa.{codec}.decoder" type="{mime}"', av_patch)
+        for needle in ("socket: 1", "connect: 1", "poll: 1"):
+            self.assertIn(needle, av_patch)
+        sepolicy = (
+            IMAGE_DIR / "patches/system/sepolicy/0002-openwsa-mediaswcodec-vsock.patch"
+        ).read_text(encoding="utf-8")
+        for needle in ("unconstrained_vsock_violators", "vsock_socket"):
+            self.assertIn(needle, sepolicy)
 
     def test_build_checks_the_staged_apex_tree(self) -> None:
         # media.swcodec 是压缩 APEX（apex_payload.img），不能直接 unzip 看内容；
@@ -777,8 +806,209 @@ class Codec2IntegrationTests(unittest.TestCase):
         script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
         self.assertIn("com.android.media.swcodec", script)
         self.assertIn("image.apex", script)
-        self.assertIn("lib64/libcodec2_soft_openwsa_avcdec.so", script)
+        self.assertIn("for codec in avc hevc vp9 av1", script)
+        self.assertIn("libcodec2_soft_openwsa_${codec}dec.so", script)
         self.assertIn("etc/media_codecs.xml", script)
+
+
+class FreezeScopeTests(unittest.TestCase):
+    """ADR-0025：冻结镜像带镜像版本属性，且同一份源码能出 user 与 userdebug 两套。"""
+
+    def test_product_sets_the_image_version_property(self) -> None:
+        mk = (
+            IMAGE_DIR / "device/openwsa_x86_64/openwsa_x86_64.mk"
+        ).read_text(encoding="utf-8")
+        self.assertIn("ro.openwsa.image.version=1.0.0", mk)
+
+    def test_preflight_requires_the_image_version_property(self) -> None:
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        self.assertIn("ro.openwsa.image.version=1.0.0", script)
+        self.assertIn("PRODUCT_PRODUCT_PROPERTIES is missing ro.openwsa.image.version", script)
+
+    def test_cloud_build_supports_two_variants_from_one_tree(self) -> None:
+        script = (IMAGE_DIR.parent / "tools/cloud/build-image.sh").read_text(encoding="utf-8")
+        self.assertIn("--variants", script)
+        # Stage is variant-independent and must run once, not once per variant.
+        self.assertIn("stage_needed", script)
+        # Each variant keeps its own dist, otherwise the second build's prune step
+        # would delete the first image or the two zips would be indistinguishable.
+        self.assertIn("dist-$v", script)
+        self.assertIn("sha256sum -c SHA256SUMS", script)
+        # Per-variant preflight stamps: the fail-fast compiles are variant-specific.
+        self.assertIn(".openwsa-staged.%s", script)
+
+    def test_interface_contract_document_exists(self) -> None:
+        doc = IMAGE_DIR.parent / "docs/design/image-interface.md"
+        self.assertTrue(doc.is_file(), "ADR-0025 要求的镜像接口契约文档缺失")
+        text = doc.read_text(encoding="utf-8")
+        for needle in ("vsock", "5000", "5001", "5002", "v4l2loopback", "00:14.0"):
+            self.assertIn(needle, text)
+
+
+class WifiReportingTests(unittest.TestCase):
+    """ADR-0018: the guest reports an unmetered TRANSPORT_WIFI network on eth0.
+
+    The desktop guest has no Wi-Fi device; the network is the host slirp NIC. AOSP
+    lets `config_ethernet_interfaces` map an interface to the default capabilities
+    ("*", which includes NOT_METERED) and override its transport ("1" = WIFI). The
+    Cuttlefish static RRO replaces the whole array at runtime, so both the overlay
+    and the base resource are patched; a patch that lands on only one of them can
+    silently leave eth0 as ETHERNET until boot.
+    """
+
+    def test_overlay_maps_eth0_to_wifi_and_keeps_the_eth1_entry(self) -> None:
+        patch = (
+            IMAGE_DIR
+            / "patches/device/google/cuttlefish/0003-openwsa-report-transport-wifi.patch"
+        ).read_text(encoding="utf-8")
+        self.assertIn("a/shared/overlays/connectivity/res/values/config.xml", patch)
+        self.assertIn("config_ethernet_interfaces", patch)
+        self.assertIn("+        <item>eth0;*;;1</item>", patch)
+        # The array is replaced as a whole, so the existing eth1 restriction must stay.
+        self.assertNotIn("-        <item>eth1;11,12,14;;</item>", patch)
+        self.assertIn("         <item>eth1;11,12,14;;</item>", patch)
+
+    def test_base_resource_also_carries_the_entry(self) -> None:
+        patch = (
+            IMAGE_DIR
+            / "patches/packages/modules/Connectivity/0001-openwsa-report-transport-wifi.patch"
+        ).read_text(encoding="utf-8")
+        self.assertIn("a/service/ServiceConnectivityResources/res/values/config.xml", patch)
+        self.assertIn("+        <item>eth0;*;;1</item>", patch)
+
+    def test_preflight_checks_both_copies_and_the_eth1_entry(self) -> None:
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        self.assertIn("shared/overlays/connectivity/res/values/config.xml", script)
+        self.assertIn("service/ServiceConnectivityResources/res/values/config.xml", script)
+        self.assertIn("<item>eth0;*;;1</item>", script)
+        self.assertIn("<item>eth1;11,12,14;;</item>", script)
+        self.assertIn("Wi-Fi reporting is missing", script)
+
+
+class AgentImageIntegrityTests(unittest.TestCase):
+    """拖放与多窗口在代理 APK 里；镜像必须带当前包，而不是只带一个能开机的包。
+
+    stage 只复制文件，旧包或半新包会安静地留在镜像里；拖放回归只有在开机后
+    才能发现。预检因此用预编译包自带的 SHA256SUMS 校验暂存的 APK，并检查 dex
+    里确实有宿主依赖的命令字符串。
+    """
+
+    def test_preflight_hashes_the_staged_agent_apk(self) -> None:
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        self.assertIn("sha256sum -c --quiet SHA256SUMS", script)
+        self.assertIn("Staged agent APK does not match SHA256SUMS", script)
+
+    def test_preflight_requires_the_drop_and_window_command_strings(self) -> None:
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        for op in ("FILE_RECEIVE", "APK_INSTALL", "WINDOW_CREATE"):
+            self.assertIn(op, script)
+        self.assertIn("AGENTOPS", script)
+
+    def _agent_ops_checker(self) -> str:
+        import re
+
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        match = re.search(r"<<'AGENTOPS'\n(.*?)\nAGENTOPS", script, re.S)
+        self.assertIsNotNone(match, "the agent dex check is not in aosp17.sh")
+        return match.group(1)
+
+    def _run(self, tmp: Path, entries: dict[str, bytes]) -> subprocess.CompletedProcess:
+        apk = tmp / "openwsa-agent.apk"
+        with zipfile.ZipFile(apk, "w") as zf:
+            for name, data in entries.items():
+                zf.writestr(name, data)
+        checker = tmp / "check.py"
+        checker.write_text(self._agent_ops_checker(), encoding="utf-8")
+        return subprocess.run(
+            [sys.executable, str(checker), str(apk)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_apk_with_drop_and_window_ops_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run(
+                Path(tmp),
+                {"classes.dex": b"FILE_RECEIVE\x00APK_INSTALL\x00WINDOW_CREATE\x00DISPLAY_DENSITY\x00"},
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_apk_missing_a_drop_op_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run(Path(tmp), {"classes.dex": b"FILE_RECEIVE\x00"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("APK_INSTALL", result.stderr)
+
+
+class WebViewOverlayTests(unittest.TestCase):
+    """ADR-0025：冻结后仍要能换 WebView。
+
+    WebViewUpdateService 在 startCoreServices 用系统 context 解析
+    config_webview_packages，运行期 RRO 不影响 system AssetManager，所以该文件必须
+    静态合并进 framework-res.apk；而 generic_system.mk 的
+    PRODUCT_ENFORCE_RRO_TARGETS := * 会默认把 overlay 变成 RRO，必须显式排除。
+    这些在任何一处失效时都是"开机后才发现 provider 列表没变"，所以在预检/构建末都查。
+    """
+
+    OVERLAY = "device/openwsa_x86_64/overlay_static/frameworks/base/core/res/res/xml/config_webview_packages.xml"
+
+    def test_overlay_keeps_aosp_provider_and_adds_the_post_install_one(self) -> None:
+        xml = (IMAGE_DIR / self.OVERLAY).read_text(encoding="utf-8")
+        self.assertIn('packageName="com.android.webview"', xml)
+        self.assertIn('packageName="org.openwsa.webview"', xml)
+        self.assertIn('availableByDefault="true"', xml)
+        self.assertIn('availableByDefault="false"', xml)
+        root = ElementTree.fromstring(xml)
+        self.assertEqual(root.tag, "webviewproviders")
+        providers = root.findall("webviewprovider")
+        self.assertGreaterEqual(len(providers), 2)
+
+    def test_post_install_provider_signature_is_the_aosp_testkey(self) -> None:
+        # 证书是公开 testkey 的 X.509 DER；改错/换 key 在 user 构建里只会表现为
+        # "Incorrect signature" 的静默失效，所以把 DER 的 SHA-256 固定住。
+        xml = (IMAGE_DIR / self.OVERLAY).read_text(encoding="utf-8")
+        root = ElementTree.fromstring(xml)
+        provider = next(
+            p for p in root.findall("webviewprovider")
+            if p.get("packageName") == "org.openwsa.webview"
+        )
+        signature = provider.findtext("signature")
+        self.assertIsNotNone(signature)
+        der = base64.b64decode(signature)
+        self.assertEqual(len(der), 1196)
+        self.assertEqual(
+            hashlib.sha256(der).hexdigest(),
+            "a40da80a59d170caa950cf15c18c454d47a39b26989d8b640ecd745ba71bf5dc",
+        )
+
+    def test_root_is_static_and_excluded_from_rro_enforcement(self) -> None:
+        mk = (
+            IMAGE_DIR / "device/openwsa_x86_64/openwsa_x86_64.mk"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            "PRODUCT_PACKAGE_OVERLAYS += device/openwsa/openwsa_x86_64/overlay_static",
+            mk,
+        )
+        self.assertIn(
+            "device/openwsa/openwsa_x86_64/overlay_static/frameworks/base/core/res/res",
+            mk,
+        )
+        # The pre-existing framework-res overlay keeps its old (runtime RRO) behaviour;
+        # freezing must not silently switch those booleans to static merging.
+        self.assertNotIn(
+            "device/openwsa/openwsa_x86_64/overlay/frameworks/base/core/res/res",
+            mk.split("PRODUCT_ENFORCE_RRO_EXCLUDED_OVERLAYS", 1)[1].split("PRODUCT_COPY_FILES", 1)[0],
+        )
+
+    def test_preflight_and_build_end_check_the_static_merge(self) -> None:
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        self.assertIn("config_webview_packages.xml", script)
+        self.assertIn("PRODUCT_ENFORCE_RRO_EXCLUDED_OVERLAYS", script)
+        self.assertIn("org.openwsa.webview", script)
+        # 构建末必须证明文件真的进了 framework-res.apk（静态合并），而不是只查源码。
+        self.assertIn("framework-res.apk", script)
+        self.assertIn("framework_res", script)
 
 
 if __name__ == "__main__":

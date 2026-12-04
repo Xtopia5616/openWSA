@@ -907,9 +907,9 @@ if [[ $product == "$openwsa_product" ]]; then
         grep -Eq '^user=_app.*name=org\.openwsa\.agent.*levelFrom=none' "$agent_seapp" ||
             die 'Staged seapp_contexts must run the agent at levelFrom=none; otherwise MLS denies the /dev/video10 write (batch 9 acceptance).'
     fi
-    # Video decode bridge (ADR-0023). The component is a normal Soong module, but
-    # everything that makes it reachable is an AOSP patch: the platform store's
-    # library list, the media.swcodec APEX runtime dependency, the APEX's
+    # Video decode bridge (ADR-0023). The components are normal Soong modules, but
+    # everything that makes them reachable is an AOSP patch: the platform store's
+    # library list, the media.swcodec APEX runtime dependencies, the APEX's
     # media_codecs.xml, the mediaswcodec vsock policy and its seccomp filter. A
     # patch that stops applying, or a module that stops being packaged, would
     # otherwise only show up as "codec not found" after boot, so check each piece
@@ -917,18 +917,25 @@ if [[ $product == "$openwsa_product" ]]; then
     codec2_stage=$source_dir/$openwsa_device_dir/codec2
     [[ -f $codec2_stage/Android.bp ]] ||
         die "The Codec2 component is not staged: $codec2_stage (run 'bash image/aosp17.sh stage' again)."
-    grep -Fq 'libcodec2_soft_openwsa_avcdec' \
-        "$source_dir/frameworks/av/media/codec2/vndk/C2Store.cpp" ||
-        die 'C2Store.cpp does not register libcodec2_soft_openwsa_avcdec.so (image/patches/frameworks/av).'
-    grep -Fq '"libcodec2_soft_openwsa_avcdec"' \
-        "$source_dir/frameworks/av/media/module/codecserviceregistrant/Android.bp" ||
-        die 'libcodec2-runtime-libs does not list libcodec2_soft_openwsa_avcdec; the library would not be inside the media.swcodec APEX.'
-    grep -Fq 'c2.openwsa.avc.decoder' \
-        "$source_dir/frameworks/av/media/libstagefright/data/media_codecs_sw.xml" ||
-        die 'media_codecs_sw.xml has no c2.openwsa.avc.decoder entry (image/patches/frameworks/av).'
+    for codec in avc hevc vp9 av1; do
+        grep -Fq "libcodec2_soft_openwsa_${codec}dec.so" \
+            "$source_dir/frameworks/av/media/codec2/vndk/C2Store.cpp" ||
+            die "C2Store.cpp does not register libcodec2_soft_openwsa_${codec}dec.so (image/patches/frameworks/av)."
+        grep -Fq "\"libcodec2_soft_openwsa_${codec}dec\"" \
+            "$source_dir/frameworks/av/media/module/codecserviceregistrant/Android.bp" ||
+            die "libcodec2-runtime-libs does not list libcodec2_soft_openwsa_${codec}dec; the library would not be inside the media.swcodec APEX."
+        grep -Fq "c2.openwsa.${codec}.decoder" \
+            "$source_dir/frameworks/av/media/libstagefright/data/media_codecs_sw.xml" ||
+            die "media_codecs_sw.xml has no c2.openwsa.${codec}.decoder entry (image/patches/frameworks/av)."
+        grep -Fq "name: \"libcodec2_soft_openwsa_${codec}dec\"" "$codec2_stage/Android.bp" ||
+            die "guest/codec2/Android.bp does not build libcodec2_soft_openwsa_${codec}dec."
+    done
     grep -Fq 'typeattribute mediaswcodec unconstrained_vsock_violators;' \
         "$source_dir/system/sepolicy/private/mediaswcodec.te" ||
         die 'mediaswcodec.te lacks the vsock exemption for the video bridge (image/patches/system/sepolicy).'
+    grep -Fq 'allow mediaswcodec self:vsock_socket' \
+        "$source_dir/system/sepolicy/private/mediaswcodec.te" ||
+        die 'mediaswcodec.te lacks the vsock client allow rule (image/patches/system/sepolicy).'
     grep -Fq 'allow mediaswcodec self:vsock_socket' \
         "$source_dir/system/sepolicy/private/mediaswcodec.te" ||
         die 'mediaswcodec.te lacks the vsock client allow rule (image/patches/system/sepolicy).'
@@ -961,6 +968,29 @@ frameworks/base/packages/SettingsProvider/res/values/defaults.xml bool def_stay_
 frameworks/base/packages/SettingsProvider/res/values/defaults.xml integer def_screen_off_timeout
 frameworks/base/packages/SettingsProvider/res/values/defaults.xml bool def_bluetooth_on
 OVERLAYS
+    # WebView provider list (ADR-0025). WebViewUpdateService parses this file from the
+    # system context during startCoreServices, and Resources.getSystem() never attaches
+    # runtime overlay paths, so the list must be statically merged into framework-res.apk.
+    # That needs three things to line up: the overlay file, the separate static overlay
+    # root in PRODUCT_PACKAGE_OVERLAYS, and that root's framework-res res directory in
+    # PRODUCT_ENFORCE_RRO_EXCLUDED_OVERLAYS (otherwise generic_system.mk's
+    # PRODUCT_ENFORCE_RRO_TARGETS := * turns it into a runtime RRO and the parse keeps
+    # reading the AOSP default).
+    webview_overlay=$source_dir/$openwsa_device_dir/overlay_static/frameworks/base/core/res/res/xml/config_webview_packages.xml
+    [[ -f $webview_overlay ]] ||
+        die "WebView provider overlay is missing: $webview_overlay (ADR-0025)."
+    grep -Fq 'packageName="org.openwsa.webview"' "$webview_overlay" ||
+        die 'The WebView overlay has no org.openwsa.webview provider (ADR-0025).'
+    grep -Fq 'packageName="com.android.webview"' "$webview_overlay" ||
+        die 'The WebView overlay lost the AOSP com.android.webview provider (ADR-0025).'
+    [[ -f $source_dir/frameworks/base/core/res/res/xml/config_webview_packages.xml ]] ||
+        die 'AOSP has no frameworks/base/core/res/res/xml/config_webview_packages.xml; the overlay target is stale (ADR-0025).'
+    package_overlays=$(get_build_var PRODUCT_PACKAGE_OVERLAYS)
+    grep -Fq -- 'device/openwsa/openwsa_x86_64/overlay_static' <<< "$package_overlays" ||
+        die 'PRODUCT_PACKAGE_OVERLAYS is missing the static WebView overlay root (ADR-0025).'
+    rro_excluded=$(get_build_var PRODUCT_ENFORCE_RRO_EXCLUDED_OVERLAYS)
+    grep -Fq -- 'device/openwsa/openwsa_x86_64/overlay_static/frameworks/base/core/res/res' <<< "$rro_excluded" ||
+        die 'PRODUCT_ENFORCE_RRO_EXCLUDED_OVERLAYS does not exclude the static WebView overlay; it would ship as a runtime RRO and the provider list would be a silent no-op (ADR-0025).'
     # A signature|privileged permission missing from the privapp allowlist crashes
     # system_server during systemReady (tested in the M3 agent bring-up). The agent's
     # manifest ships with its prebuilts so this can be checked before any compile.
@@ -1007,11 +1037,63 @@ AGENTPERMS
             die 'Agent privileged permissions do not match the allowlist.'
         fi
     fi
+    # Drag-and-drop and multi-window are implemented inside the decoupled agent APK,
+    # and stage only proves the files were copied: a stale bundle or a partially
+    # regenerated one boots fine and silently loses FILE_RECEIVE / APK_INSTALL. Hash
+    # the staged APK against the bundle's own SHA256SUMS and look for the command
+    # strings the host relies on, so both fail here instead of after the drop.
+    agent_apk=$agent_stage/openwsa-agent.apk
+    if [[ -f $agent_stage/openwsa-agent-prebuilts.mk ]]; then
+        [[ -s $agent_apk ]] ||
+            die "Staged agent has no openwsa-agent.apk: rerun guest/agent/make-agent-prebuilts.ps1."
+        [[ -f $agent_stage/SHA256SUMS ]] ||
+            die "Staged agent has no SHA256SUMS: rerun guest/agent/make-agent-prebuilts.ps1."
+        if ! ( cd "$agent_stage" && sha256sum -c --quiet SHA256SUMS ); then
+            die 'Staged agent APK does not match SHA256SUMS; rerun guest/agent/make-agent-prebuilts.ps1.'
+        fi
+        if ! python3 - "$agent_apk" <<'AGENTOPS'
+import sys
+import zipfile
+
+required = ("FILE_RECEIVE", "APK_INSTALL", "WINDOW_CREATE", "DISPLAY_DENSITY")
+with zipfile.ZipFile(sys.argv[1]) as apk:
+    dex = b"".join(apk.read(name) for name in apk.namelist() if name.endswith(".dex"))
+missing = [op for op in required if op.encode() not in dex]
+if missing:
+    print("agent APK is missing " + ", ".join(missing), file=sys.stderr)
+sys.exit(1 if missing else 0)
+AGENTOPS
+        then
+            die 'Staged agent APK lacks the drag-and-drop / multi-window command strings (rerun guest/agent/build-agent.ps1).'
+        fi
+    fi
     vendor_props=$(get_build_var PRODUCT_VENDOR_PROPERTIES)
     for prop in ro.vendor.disable_rename_eth0=true ro.vendor.virtwifi.port=eth0; do
         grep -Fq -- "$prop" <<< "$vendor_props" ||
             die "PRODUCT_VENDOR_PROPERTIES is missing $prop (ADR-0018)."
     done
+    # Image identity (ADR-0025). The agent reports this string in STATUS_REPORT and the
+    # launcher prints it from `openwsa status`; a release image without it cannot be
+    # told apart from a development build after the fact, so fail here.
+    product_props=$(get_build_var PRODUCT_PRODUCT_PROPERTIES)
+    grep -Fq -- 'ro.openwsa.image.version=1.0.0' <<< "$product_props" ||
+        die 'PRODUCT_PRODUCT_PROPERTIES is missing ro.openwsa.image.version=1.0.0 (ADR-0025).'
+    # Unmetered Wi-Fi reporting (ADR-0018). The guest has no Wi-Fi device; the desktop
+    # network is the host slirp NIC eth0. `config_ethernet_interfaces` can map an
+    # interface to the "*" default capabilities (NOT_METERED is in the default set)
+    # and override its transport; entry "eth0;*;;1" reports TRANSPORT_WIFI. The
+    # Cuttlefish static RRO replaces the whole array at runtime, and the base resource
+    # is the fallback when it does not, so both are patched and checked here.
+    wifi_overlay=$source_dir/device/google/cuttlefish/shared/overlays/connectivity/res/values/config.xml
+    wifi_base=$source_dir/packages/modules/Connectivity/service/ServiceConnectivityResources/res/values/config.xml
+    for wifi_file in "$wifi_overlay" "$wifi_base"; do
+        [[ -f $wifi_file ]] ||
+            die "Wi-Fi reporting target is missing: $wifi_file"
+        grep -Fq '<item>eth0;*;;1</item>' "$wifi_file" ||
+            die "Wi-Fi reporting is missing from $wifi_file (image/patches/*0001|0003-openwsa-report-transport-wifi)."
+    done
+    grep -Fq '<item>eth1;11,12,14;;</item>' "$wifi_overlay" ||
+        die 'Cuttlefish connectivity overlay lost the eth1 restriction entry (image/patches/device/google/cuttlefish).'
     # Digitalis can arrive two ways: built from source after the sync overlay
     # swapped in the fork, or as the upstream prebuilt bundle staged from the
     # device tree. Both must end with the translator property set and the
@@ -1110,9 +1192,10 @@ if [[ $action == preflight ]]; then
         m system_ext_sepolicy.cil
         m se_freeze_test
         m services
-        # The Codec2 component is the newest module in this batch; compiling it here
-        # catches header/API drift in the media.swcodec APEX before the full build.
-        m libcodec2_soft_openwsa_avcdec
+        # The Codec2 components are the newest modules in this batch; compiling them
+        # here catches header/API drift in the media.swcodec APEX before the full build.
+        m libcodec2_soft_openwsa_avcdec libcodec2_soft_openwsa_hevcdec \
+            libcodec2_soft_openwsa_vp9dec libcodec2_soft_openwsa_av1dec
     fi
     if [[ ${#patched_projects[@]} -gt 0 ]]; then
         trap - EXIT INT TERM
@@ -1177,18 +1260,35 @@ if [[ $product == "$openwsa_product" ]]; then
         die "vendor/etc/ueventd.rc in the product out lacks the /dev/video10 0666 camera rule: $ueventd_installed"
     release=$(cat -- "$source_dir/$openwsa_device_dir/kernel/kernel-release")
     verify_product_kernel "$OUT_DIR/target/product/$product" "$source_dir/$openwsa_device_dir/kernel" "$release"
-    # The decoder only works if the library really is inside the media.swcodec APEX
-    # and the APEX's own media_codecs.xml declares it: a runtime_libs entry that
+    # The decoder only works if the libraries really are inside the media.swcodec APEX
+    # and the APEX's own media_codecs.xml declares them: a runtime_libs entry that
     # packaged nothing, or an XML entry that landed in the wrong file, both build
     # cleanly. The APEX is a compressed payload (apex_payload.img), so inspect the
     # staged image.apex tree that gets packed instead of trying to unzip the APEX.
     swcodec_tree=$(find "$OUT_DIR/soong/.intermediates/frameworks/av/apex/com.android.media.swcodec" \
         -maxdepth 3 -type d -name image.apex 2>/dev/null | head -1)
     [[ -n $swcodec_tree ]] || die 'media.swcodec image.apex staging tree not found under out/soong/.intermediates.'
-    [[ -f $swcodec_tree/lib64/libcodec2_soft_openwsa_avcdec.so ]] ||
-        die "media.swcodec APEX does not contain lib64/libcodec2_soft_openwsa_avcdec.so ($swcodec_tree)"
-    grep -Fq 'c2.openwsa.avc.decoder' "$swcodec_tree/etc/media_codecs.xml" ||
-        die "media.swcodec APEX media_codecs.xml does not declare c2.openwsa.avc.decoder ($swcodec_tree)"
+    for codec in avc hevc vp9 av1; do
+        [[ -f $swcodec_tree/lib64/libcodec2_soft_openwsa_${codec}dec.so ]] ||
+            die "media.swcodec APEX does not contain lib64/libcodec2_soft_openwsa_${codec}dec.so ($swcodec_tree)"
+        grep -Fq "c2.openwsa.${codec}.decoder" "$swcodec_tree/etc/media_codecs.xml" ||
+            die "media.swcodec APEX media_codecs.xml does not declare c2.openwsa.${codec}.decoder ($swcodec_tree)"
+    done
+    # Freeze identity (ADR-0025): build.prop must name the variant and the image version,
+    # otherwise the two variants are indistinguishable after the build and the agent's
+    # STATUS_REPORT cannot identify the image.
+    product_build_prop=$OUT_DIR/target/product/$product/system/build.prop
+    [[ -f $product_build_prop ]] || die "build.prop missing: $product_build_prop"
+    grep -Fq "ro.build.type=$build_variant" "$product_build_prop" ||
+        die "build.prop ro.build.type is not $build_variant ($product_build_prop)"
+    grep -Fq 'ro.openwsa.image.version=1.0.0' "$product_build_prop" ||
+        die "build.prop has no ro.openwsa.image.version=1.0.0 ($product_build_prop)"
+    # The WebView provider list only takes effect when it is baked into framework-res.apk;
+    # shipped as a runtime RRO it is a silent no-op (see preflight, ADR-0025).
+    framework_res=$OUT_DIR/target/product/$product/system/framework/framework-res.apk
+    [[ -f $framework_res ]] || die "framework-res.apk is missing: $framework_res"
+    unzip -p "$framework_res" res/xml/config_webview_packages.xml | grep -Fq 'org.openwsa.webview' ||
+        die 'framework-res.apk does not contain the OpenWSA WebView provider list; the overlay stayed a runtime RRO (ADR-0025).'
 fi
 
 (

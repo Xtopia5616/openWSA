@@ -1,0 +1,17 @@
+diff --git a/service/ServiceConnectivityResources/res/values/config.xml b/service/ServiceConnectivityResources/res/values/config.xml
+index 923518c..7806084 100644
+--- a/service/ServiceConnectivityResources/res/values/config.xml
++++ b/service/ServiceConnectivityResources/res/values/config.xml
+@@ -208,6 +208,12 @@
+                     left out, this will default to TRANSPORT_ETHERNET.
+          -->
+     <string-array translatable="false" name="config_ethernet_interfaces">
++        <!-- OpenWSA: the desktop guest has no Wi-Fi device. The host-slirp NIC
++             eth0 is an unmetered uplink, so map it to the default network
++             capabilities ("*" includes NOT_METERED) and propagate it as
++             TRANSPORT_WIFI (type 1). Apps that gate on Wi-Fi/unmetered then work
++             (ADR-0018). Keep the other entries of this array. -->
++        <item>eth0;*;;1</item>
+         <!--
+         <item>eth1;12,13,14,15;ip=192.168.0.10/24 gateway=192.168.0.1 dns=4.4.4.4,8.8.8.8</item>
+         <item>eth2;;ip=192.168.0.11/24</item>

@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+   WebView 提供者清单（ADR-0025：镜像冻结后仍要能换 WebView）。
+
+   AOSP android-17.0.0_r1 的
+   frameworks/base/core/res/res/xml/config_webview_packages.xml 只有一项：
+       <webviewprovider description="Android WebView" packageName="com.android.webview"
+                        availableByDefault="true"/>
+   解析方是 frameworks/base/services/core/java/com/android/server/webkit/SystemImpl.java
+   （构造器 + readSignatures()），根节点 webviewproviders，子节点 webviewprovider
+   的属性为 packageName（必需）、description（必需）、availableByDefault、isFallback，
+   证书是 <signature>BASE64(DER)</signature> 子节点（WebViewProviderInfo 里
+   Base64.decode 之后 new Signature(...)）。
+
+   resources.arsc 之外的 res/xml 资源是整文件覆盖，所以这里要把 AOSP 的默认条目
+   原样保留。这个覆盖以静态方式编译进 framework-res.apk（见 openwsa_x86_64.mk 的
+   PRODUCT_ENFORCE_RRO_EXCLUDED_OVERLAYS）：WebViewUpdateService 在
+   SystemServer.startCoreServices 里解析本文件，用的是 system context
+   （Resources.getSystem()），运行期 RRO 不会更新它。
+
+   后装提供者的可用条件（user 构建，ro.debuggable=0）见
+   WebViewUpdateServiceImpl2.validityResult() / providerHasValidSignature()：
+   targetSdkVersion >= 33（UserPackage.MINIMUM_SUPPORTED_SDK，Tiramisu）；
+   versionCode 不低于预装 WebView 的 Chromium 分支号（user 构建才强制）；
+   恰好一个签名且与下面的 <signature> 相同；清单里有
+   com.android.webview.WebViewLibrary meta-data；该包已为所有用户安装且启用。
+   声明 availableByDefault="false" 表示它不会成为开机默认提供者，装好后要在
+   “开发者选项 -> WebView 实现”里选一次（或由 shell 写
+   settings put global webview_provider）。
+-->
+<webviewproviders>
+    <!-- AOSP 自带、随镜像预装的 provider，保持默认。它装在 product 分区，是
+         system app（ApplicationInfo.isSystemApp()），providerHasValidSignature()
+         对 system app 直接放行，因此不需要 <signature>，也不需要把它的签名写死。 -->
+    <webviewprovider description="Android WebView" packageName="com.android.webview"
+                     availableByDefault="true"/>
+
+    <!-- OpenWSA 自己的可后装 provider。当前镜像里没有这个包，装了才出现在
+         “WebView 实现”列表里；用户选中后由 WebViewUpdateServiceImpl2 做上面的
+         校验。签名用 AOSP 公开的 test-keys 里的 testkey（与
+         com.android.webview 的签名同一个：external/chromium-webview 的
+         android_app_import 走 default_dev_cert，Soong 的默认开发证书是
+         build/make/target/product/security/testkey，PRODUCT_DEFAULT_DEV_CERTIFICATE
+         未改）。证书是公开的，X.509 DER 的 base64 如下；不列平台证书，因为这个
+         提供者不需要平台签名，与预装 WebView 保持同一签名来源即可。 -->
+    <webviewprovider description="OpenWSA WebView" packageName="org.openwsa.webview"
+                     availableByDefault="false" isFallback="false">
+        <signature>MIIEqDCCA5CgAwIBAgIJAJNurL4H8gHfMA0GCSqGSIb3DQEBBQUAMIGUMQswCQYDVQQGEwJVUzETMBEGA1UECBMKQ2FsaWZvcm5pYTEWMBQGA1UEBxMNTW91bnRhaW4gVmlldzEQMA4GA1UEChMHQW5kcm9pZDEQMA4GA1UECxMHQW5kcm9pZDEQMA4GA1UEAxMHQW5kcm9pZDEiMCAGCSqGSIb3DQEJARYTYW5kcm9pZEBhbmRyb2lkLmNvbTAeFw0wODAyMjkwMTMzNDZaFw0zNTA3MTcwMTMzNDZaMIGUMQswCQYDVQQGEwJVUzETMBEGA1UECBMKQ2FsaWZvcm5pYTEWMBQGA1UEBxMNTW91bnRhaW4gVmlldzEQMA4GA1UEChMHQW5kcm9pZDEQMA4GA1UECxMHQW5kcm9pZDEQMA4GA1UEAxMHQW5kcm9pZDEiMCAGCSqGSIb3DQEJARYTYW5kcm9pZEBhbmRyb2lkLmNvbTCCASAwDQYJKoZIhvcNAQEBBQADggENADCCAQgCggEBANaTGQTexgskse3HYuDZ2CU+Ps1s6x3i/waMqOi8qM1r03hupwqnbOYOuw+ZNVn/2T53qUPn6D1LZLjk/qLT5lbx4meoG7+yMLV4wgRDvkxyGLhG9SEVhvA4oU6Jwr44f46+z4/Kw9oe4zDJ6pPQp8PcSvNQIg1QCAcy4ICXF+5qBTNZ5qaU7Cyz8oSgpGbIepTYOzEJOmc3Li9kEsBubULxWBjf/gOBzAzURNps3cO4JFgZSAGzJWQTT7/emMkod0jb9WdqVA2BVMi7yge54kdVMxHEa5r3b97szI5p58ii0I54JiCUP5lyfTwE/nKZHZnfm644oLIXf6MdW2r+6R8CAQOjgfwwgfkwHQYDVR0OBBYEFEhZAFY9JyxGrhGGBaR0GawJyowRMIHJBgNVHSMEgcEwgb6AFEhZAFY9JyxGrhGGBaR0GawJyowRoYGapIGXMIGUMQswCQYDVQQGEwJVUzETMBEGA1UECBMKQ2FsaWZvcm5pYTEWMBQGA1UEBxMNTW91bnRhaW4gVmlldzEQMA4GA1UEChMHQW5kcm9pZDEQMA4GA1UECxMHQW5kcm9pZDEQMA4GA1UEAxMHQW5kcm9pZDEiMCAGCSqGSIb3DQEJARYTYW5kcm9pZEBhbmRyb2lkLmNvbYIJAJNurL4H8gHfMAwGA1UdEwQFMAMBAf8wDQYJKoZIhvcNAQEFBQADggEBAHqvlozrUMRBBVEY0NqrrwFbinZaJ6cVosK0TyIUFf/azgMJWr+kLfcHCHJsIGnlw27drgQAvilFLAhLwn62oX6snb4YLCBOsVMR9FXYJLZW2+TcIkCRLXWG/oiVHQGo/rWuWkJgU134NDEFJCJGjDbiLCpe+ZTWHdcwauTJ9pUbo8EvHRkU3cYfGmLaLfgn9gP+pWA7LFQNvXwBnDa6sppCccEX31I828XzgXpJ4O+mDL1/dBd+ek8ZPUP0IgdyZm5MTYPhvVqGCHzzTy3sIeJFymwrsBbmg2OAUNLEMO6nwmocSdN2ClirfxqCzJOLSDE4QyS9BAH6EhY6UFcOaE0=</signature>
+    </webviewprovider>
+</webviewproviders>

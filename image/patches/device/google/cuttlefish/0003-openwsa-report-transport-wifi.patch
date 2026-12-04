@@ -1,0 +1,17 @@
+diff --git a/shared/overlays/connectivity/res/values/config.xml b/shared/overlays/connectivity/res/values/config.xml
+index ead8b95..cb17f71 100644
+--- a/shared/overlays/connectivity/res/values/config.xml
++++ b/shared/overlays/connectivity/res/values/config.xml
+@@ -19,6 +19,12 @@
+ <resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
+     <!-- Restricting eth1 for auto/pc/phone/tv -->
+     <string-array translatable="false" name="config_ethernet_interfaces">
++        <!-- OpenWSA: the desktop guest has no Wi-Fi device. The host-slirp NIC
++             eth0 is an unmetered uplink, so map it to the default network
++             capabilities ("*" includes NOT_METERED) and propagate it as
++             TRANSPORT_WIFI (type 1). Apps that gate on Wi-Fi/unmetered then work
++             (ADR-0018). Keep the other entries of this array. -->
++        <item>eth0;*;;1</item>
+         <item>eth1;11,12,14;;</item>
+     </string-array>
+ </resources>
