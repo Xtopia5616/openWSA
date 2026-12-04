@@ -19,6 +19,38 @@
 - **窗口拖放**：镜像本身不需要改动——`FILE_RECEIVE` 已在第十一批镜像的代理里（代理预编译包 2026-12-04 14:31，早于镜像构建）。但 `--gpu 2d` 验收用的 `.artifacts/crosvm-build/release/crosvm.exe` 构建于 2026-12-02，二进制里没有 `file_drop`，不含 `0026`；`.artifacts/crosvm-gfx/release/crosvm.exe`（2026-12-03 03:34）含。2026-12-05 已从 `.artifacts/crosvm-src/crosvm` 重建 2D 版并完成端到端验收（见[拖放验收](2026-12-05-window-drag-and-drop.md)），本项收口。
 - 若 Wi-Fi 上报要改客机代理（例如 `PROXY_INFO` 的 `transport` 字段），代理预编译包必须重打后再构建，否则镜像里仍是旧代理。
 
+### b12 收口（2026-12-05 03:00，上下云前核对）
+
+b12 是 b11 之后唯一一轮构建，构建通过即封版。冻结前在本机完成的内容：
+
+- **视频硬解**：b11 的 `frames=0` 已有两个根因，都在 b11 之后提交的 `78b3bf2` 里：宿主把 Codec2 组件 init 时的 320×240 默认 picture-size 当真实提示，ffmpeg 的 rawvideo 读线程按 320×240 切 1080p，第一帧就 `failed to fill whole buffer`；客机组件每帧阻塞等输出（首帧 3 s、之后 1 s），60 帧片源 10 秒只送进 3 个访问单元，宿主的 ffmpeg 输入凑不满。修复后首帧出现、输入保持流动；强制失败开关 `OPENWSA_VIDEO_FORCE_FAIL`/`OPENWSA_VIDEO_HWACCEL` 供验收回退与后端对照用。宿主侧改动不需要镜像；`guest/codec2/OpenWsaAvcDecoder.cpp` 的改动随 b12 `--force-stage` 重新进镜像。
+- **未计费 Wi-Fi 上报**：按上一节的框架层能力上报落地，两处 `config_ethernet_interfaces` 补丁（Cuttlefish 静态 RRO + `ServiceConnectivityResources` 基础资源），eth0 报 `TRANSPORT_WIFI` + 默认能力集（含 `NOT_METERED`）。预检检查两处补丁都在；不需要改代理，也不动内核。
+- **拖放暴露的代理问题**：拖放验收本身证明链路不需要改代理，但镜像里的代理包只靠 `stage` 复制，旧包或半新包能安静地留在镜像里。b12 预检新增两道检查：暂存代理 APK 必须匹配预编译包自带的 `SHA256SUMS`；APK 的 dex 必须含 `FILE_RECEIVE`/`APK_INSTALL`/`WINDOW_CREATE`。`OPENWSA_REQUIRE_AGENT=1` 仍作为构建前置。
+- **文档**：ADR-0018 的 Wi-Fi 条目补实现与取舍，视频客机组件记录补 b11 根因与 b12 验收口径；冻结记录见[镜像冻结 b12](2026-12-05-image-freeze-b12.md)。
+
+### 冻结范围扩大（2026-12-05，[ADR-0025](../adr/0025-image-freeze-scope.md)）
+
+镜像冻结后长期不改，所以以后只能靠改镜像才能加的东西要在封版前一次放进去。在上面 b12 的三项之外，封版构建还要包含：
+
+| 项 | 镜像侧 | 镜像外（宿主/代理，但须在封版前完成） |
+|---|---|---|
+| `user` + `userdebug` 双变体 | 同一份源码各构建一次（`--variant`），`build-image.sh` 按变体分别打包与校验 | 启动器开机判定改用代理 `STATUS_REPORT.boot_completed`（串口 `getprop` 只作 userdebug 回退）；DPI 改为宿主命令 `DISPLAY_DENSITY` 由代理执行，不再 `su 0 wm density`；代理预编译包重打 |
+| HEVC / VP9 / AV1 解码组件 | `c2.openwsa.{hevc,vp9,av1}.decoder`：组件源码、`Android.bp`、frameworks/av 补丁（`C2Store.cpp`、registrant、`media_codecs_sw.xml`）、预检与构建末断言；只声明 8 位 profile | `VIDEO_CONFIGURE.codec` 扩 `vp9\|av1`；ffmpeg 后端 IVF 封装、AV1 `av1C` 处理；MF 对 `vp9\|av1` 回 `ok:false` |
+| 镜像身份 | `ro.openwsa.image.version=1.0.0` | 代理 `STATUS_REPORT` 加 `image_version`、`build_type`、`decoders`；启动器记录并在 `status` 输出 |
+| WebView 提供者 | overlay `config_webview_packages`，保留 `com.android.webview`，加可后装提供者（带证书签名，`user` 构建要验签） | — |
+| 接口契约 | — | 新增 `docs/design/image-interface.md`：vsock 5000/5001/5002、hvc 编号、PCI 地址、内核命令行参数、客机 gfxstream 版本、代理协议字段，宿主以后不得破坏 |
+
+封版前必须验掉：两个变体各开机一次且代理链路通（`user` 下没有串口 shell，验收全走代理与 `openwsa` 命令）；四个解码组件各自出帧与强制失败回退；音频播放与录音实测；一批真实 ARM64 应用跑 `run-compat.py`。签名沿用 AOSP test-keys；不归档 target_files（本机空间不足）。
+
+**2026-12-05 本地收口（上云前，已完成）**：上表五项都已落进工作区并通过本地验证，实现位置与验证记录见[镜像冻结 b12](2026-12-05-image-freeze-b12.md)。关键实现选择：
+
+- 双变体：`tools/cloud/build-image.sh --variants user,userdebug`，stage 一次、preflight 按变体各一次、产物落 `out/dist-<variant>/` 各自 `sha256sum -c SHA256SUMS`；`image/aosp17.sh` 构建末断言 `build.prop` 的 `ro.build.type` 与 `ro.openwsa.image.version`。
+- 开机判定：启动器优先轮询 `guest-status.json` 的 `boot_completed`；串口 `getprop` 只在看到 userdebug 的 `console:/ $`/`#` 提示符后才作为回退（`user` 镜像没有 console 服务）。
+- DPI：宿主命令 `DISPLAY_DENSITY` → 代理写 `Settings.Secure.DISPLAY_DENSITY_FORCED` 并反射 `IWindowManager.setForcedDisplayDensityForUser`（反射失败报 `:saved_until_reboot`），`su 0 wm density` 已删除。
+- 解码：通用 `OpenWsaVideoDecoder` + 四个 .so + 纯 C++ `OpenWsaBitstreamNormalizer`（avcC/hvcC→Annex-B、长度前缀 NAL→起始码，真实 MediaExtractor 路径必需）；宿主 `VideoCodec` 扩 vp9/av1、IVF（帧头 timestamp 用 30/1 时间基下的帧序号）、AV1 av1C 剥离、MF 只收 avc/hevc。
+- 镜像身份与 WebView：`ro.openwsa.image.version=1.0.0`；`config_webview_packages` 放**单独的静态 overlay 根** `overlay_static/` 并排除出 RRO（运行期 RRO 改不了 `startCoreServices` 用系统 context 读的列表），既有 framework-res overlay 行为不变；预检与构建末分别断言 overlay 与 `framework-res.apk` 内容。
+- 接口契约：`docs/design/image-interface.md`。
+
 ## 成本结构
 
 一次构建的固定开销与装了几个功能基本无关：

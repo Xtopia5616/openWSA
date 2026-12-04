@@ -42,7 +42,7 @@
 | `APPS_CLEAR` | — | `{"ok":true}` |
 | `NOTIFY_POST` | `id`,`package`,`title`,`text` | `{"ok":true}` |
 | `NOTIFY_REMOVE` | `id` | `{"ok":true}` |
-| `STATUS_REPORT` | `boot_completed`,`ime_ready`,`accessibility`,`notification`,`display_count`,`native_bridge` | `{"ok":true}` |
+| `STATUS_REPORT` | `boot_completed`,`ime_ready`,`accessibility`,`notification`,`display_count`,`native_bridge`,`image_version`（`ro.openwsa.image.version`，缺失为空串）,`build_type`（`ro.build.type`）,`decoders`（`c2.openwsa.*` 解码组件名数组） | `{"ok":true}` |
 | `EVENT_LOG` | `level`,`message` | `{"ok":true}` |
 
 未知 `op` 返回 `{"ok":false,"error":"unknown_op:<op>"}`。
@@ -57,6 +57,7 @@
 | `APP_STOP` | `package` | `force-stop` 该应用 |
 | `APK_INSTALL` | `name`,`size` | 通过数据通道读取宿主暂存的 APK 并静默安装 |
 | `DISPLAY0_FOCUS` | — | 把 `Display 0` 的窗口前置（弹窗兜底） |
+| `DISPLAY_DENSITY` | `density`（>0） | 动态设置主屏密度：先把 `Settings.Secure.DISPLAY_DENSITY_FORCED` 写入持久化，再反射 `IWindowManager.setForcedDisplayDensityForUser(0, density)` 立即生效（等价 `wm density`，`user` 变体没有 `su`/串口 shell 时宿主用它）；反射失败时报 `display_density:…:saved_until_reboot` |
 | `CAMERA_FRAME` | `drop_id`,`name`,`size`,`width`,`height` | 单帧静态图经数据通道取回，落 `MediaStore` 的 `Pictures/OpenWSA`；不写视频节点 |
 | `CAMERA_STREAM_START` | `width`,`height`,`format`（`yuyv`\|`mjpg`，默认 `yuyv`）,`fps`（默认 30，上限 60）,`source`（`host`\|`test`，默认 `host`） | 打开 `/dev/video10` 并 `VIDIOC_S_FMT`，之后持续写帧；已在运行则按新参数重启。`test` 源只支持 `yuyv`，由客机自己生成滚动色条 |
 | `CAMERA_STREAM_STOP` | — | 停止视频流并关闭节点 |
@@ -115,22 +116,23 @@
 
 ### 3.2 视频解码通道（[ADR-0023](../adr/0023-guest-codec2-vsock-host-decode.md)）
 
-客机自建的 Codec2 组件（`c2.openwsa.avc.decoder`）在初始化时连宿主 vsock **5002**（命名管道 `\\.\pipe\<host-guid>\vsock-5002`），一个组件实例一条连接。通道是"客机请求、宿主应答"，帧由客机用 `VIDEO_POLL` 主动取，宿主不能反向推送。实现位于宿主 `crates/launcher/src/vm/video.rs`，客机组件见 `guest/codec2/`（`OpenWsaAvcDecoder.cpp` 与 `OpenWsaVideoChannel.cpp`）。
+客机自建的 Codec2 组件（`c2.openwsa.avc.decoder`、`c2.openwsa.hevc.decoder`、`c2.openwsa.vp9.decoder`、`c2.openwsa.av1.decoder`，只声明 8 位 profile）在初始化时连宿主 vsock **5002**（命名管道 `\\.\pipe\<host-guid>\vsock-5002`），一个组件实例一条连接。通道是"客机请求、宿主应答"，帧由客机用 `VIDEO_POLL` 主动取，宿主不能反向推送。实现位于宿主 `crates/launcher/src/vm/video.rs`，客机组件见 `guest/codec2/`（通用 `OpenWsaVideoDecoder`、四个 codec 的 factory 与 `OpenWsaVideoChannel.cpp`）。
 
 | `op` | 字段 | 应答 |
 |---|---|---|
-| `VIDEO_CONFIGURE` | `codec`（`avc`\|`hevc`）,`width`,`height`（可选，提示用）,`backend`（`auto`\|`mf`\|`ffmpeg`，可选）,`hwaccel`（`auto`\|`qsv`\|`d3d11va`\|`none`，可选） | `{"ok":true,"codec":"avc","hardware":bool,"backend":"ffmpeg(d3d11va)"}`；宿主建不出解码器时 `{"ok":false,"error":"…"}`，组件应返回 `C2_NOT_FOUND` 让应用落到系统软解 |
-| `VIDEO_SUBMIT` | `size`,`pts_us`,`key`（0/1） + `size` 字节 Annex-B 载荷 | `{"ok":true}` 表示已接收；`{"ok":false,"error":"busy"}` 表示宿主输入队列满，组件等一下再送同一帧，不能跳帧 |
+| `VIDEO_CONFIGURE` | `codec`（`avc`\|`hevc`\|`vp9`\|`av1`）,`width`,`height`（可选，提示用；320×240 视为组件默认值、忽略）,`backend`（`auto`\|`mf`\|`ffmpeg`，可选）,`hwaccel`（`auto`\|`qsv`\|`d3d11va`\|`none`，可选） | `{"ok":true,"codec":"avc","hardware":bool,"backend":"ffmpeg(d3d11va)"}`；宿主建不出解码器时 `{"ok":false,"error":"…"}`，组件应返回 `C2_NOT_FOUND` 让应用落到系统软解（Media Foundation 只支持 avc/hevc，vp9/av1 固定走 ffmpeg） |
+| `VIDEO_SUBMIT` | `width`,`height`（客机在客户端 configure 后给出的真实 picture-size，未知为 0；vp9/av1 必需）,`size`,`pts_us`,`key`（0/1） + `size` 字节载荷 | `{"ok":true}` 表示已接收；`{"ok":false,"error":"busy"}` 表示宿主输入队列满，组件等一下再送同一帧，不能跳帧 |
 | `VIDEO_POLL` | `wait_ms`（上限 200） | 有帧：`{"ok":true,"bytes":N,"pts_us":…,"width":…,"height":…,"stride":…,"format":"nv12"}` + `N` 字节载荷；无帧：`{"ok":true,"bytes":0}`。`N = stride × ceil(height/2) × 2`，亮度平面在前、半平面 UV 在后 |
 | `VIDEO_FLUSH` | — | `{"ok":true}`；丢弃未解出的码流与已解码帧（Codec2 `flush`） |
 | `VIDEO_DRAIN` | — | `{"ok":true}`；送 EOS，让解码器吐出缓存帧（Codec2 `drain`）；之后仍用 `VIDEO_POLL` 取 |
 | `VIDEO_CLOSE` | — | `{"ok":true}`，宿主释放解码器并断开 |
 | `VIDEO_STATS` | — | `{"ok":true,"hardware":bool,"backend":…,"width":…,"height":…,"dropped":N}`，调试用 |
 
+- **载荷格式**：`avc`/`hevc` 是 Annex-B 访问单元，宿主直接喂 `-f h264|hevc`；`vp9`/`av1` 不是 Annex-B，宿主在内部按 IVF 封装（32 字节文件头 + 每帧 12 字节帧头）喂 `-f ivf`，客机侧仍只发原始访问单元。IVF 文件头的时间基是 30/1，帧头 timestamp 写的是该时间基下的**帧序号**（不是 `pts_us`）：写 µs 会让 ffmpeg 按 CFR 补出成百上千帧（实测 3 帧输入膨胀成近 10 万帧输出、管道阻塞）。显示时间戳仍由宿主按提交顺序的 `pts_us` 队列给出，与 IVF 帧头无关。
 - **帧率与背压**：客机最多两个输入在飞；宿主输出帧队列上限 12，超出丢最旧并在 `dropped` 里计数。`VIDEO_POLL` 取不到就返回空，**不重发旧帧**；时序以 `pts_us` 为准，丢帧不阻塞后续帧。
 - **像素与裁剪**：宿主只回 NV12。解码器给出的高度可能按 16 对齐（1080p 为 1088），组件按 Codec2 的 `C2StreamPictureSizeInfo` 把多余的行裁掉，再按 `stride` 逐行拷进 `C2GraphicBlock`。
-- **CSD**：SPS/PPS 随首个访问单元或 `VIDEO_CONFIGURE` 的 `csd_base64`（可选）带到宿主；两者都没有时宿主在第一个 `VIDEO_SUBMIT` 的访问单元里自己找。
-- **错误与回退**：连接失败、`VIDEO_CONFIGURE` 失败或连续 5 秒取不到帧时，组件把这一路标记为不可用并返回 `C2_NOT_FOUND`；宿主侧只影响这条连接，不重启 VM。宿主日志写 `<run_dir>/video.log`（`configure codec=avc hardware=… mft=…`）。
+- **CSD 与输入归一化**：真实播放器经 MediaCodec 交付的是 avcC/hvcC 配置记录 + 长度前缀的 NAL，客机组件先把它们归一化成 Annex-B（参数集加起始码、每个 NAL 前加 `00 00 00 01`）再提交，所以宿主 `-f h264|hevc` 永远只看到 Annex-B；已经是 Annex-B 的输入原样通过。`avc`/`hevc` 把归一化后的 CSD 缓存后附到首个访问单元前；`vp9` 丢弃 CSD；`av1` 把 CSD 原样（通常是 av1C，首字节 `0x81`）附到首个访问单元前，宿主剥掉 4 字节 av1C 头、把其后的配置 OBU 与访问单元一起写进 IVF 帧。`VIDEO_CONFIGURE` 的 `csd_base64` 仍可选，两者都没有时宿主在第一个 `VIDEO_SUBMIT` 的载荷里自己找。
+- **错误与回退**：连接失败、`VIDEO_CONFIGURE` 失败或连续 5 秒取不到帧时，组件把这一路标记为不可用并返回 `C2_NOT_FOUND`；宿主侧只影响这条连接，不重启 VM。宿主日志写 `<run_dir>/video.log`（`configure codec=avc hardware=… backend=…`）。
 - **后端**：`auto` 有 ffmpeg 就用 ffmpeg（可硬解），否则退 Media Foundation（[ADR-0024](../adr/0024-ffmpeg-video-backend.md)）。参考机上 MF 只有软解且软解在 EOS 前不出帧，所以**流式播放必须走 ffmpeg 后端**；`hardware:true` 表示 ffmpeg 用了 qsv/d3d11va。ffmpeg 的输出尺寸按显示尺寸（1080p 为 1080，不补 1088），时间戳取自已提交的 `pts_us` 升序队列。
 
 ## 4. 客机组件
