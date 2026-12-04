@@ -4,9 +4,11 @@
 //! 的 GPL-2.0-or-later 不靠链接合并），构建也不引入 ffmpeg 的开发包。代价是每帧多一次
 //! 管道拷贝，以及需要自己把时间戳对回访问单元。
 //!
-//! 进程形状：`ffmpeg -f h264 -i pipe:0 ... -f rawvideo -pix_fmt nv12 pipe:1`。
-//! 输入写 Annex-B 访问单元，输出按 `宽×高×3/2` 切帧；帧的显示时间戳取自已提交的
-//! `pts_us`（按显示顺序最小优先），不依赖 ffmpeg 生成的时间戳。
+//! 进程形状：`ffmpeg -f <格式> -i pipe:0 ... -f rawvideo -pix_fmt nv12 pipe:1`。
+//! AVC/HEVC 的输入是 Annex-B 访问单元；VP9/AV1 不是 Annex-B，要按 IVF 封装
+//! （32 字节文件头 + 每帧 12 字节帧头）喂 `-f ivf`。输出按 `宽×高×3/2` 切帧；
+//! 帧的显示时间戳取自已提交的 `pts_us`（按显示顺序最小优先），不依赖 ffmpeg
+//! 生成的时间戳。
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -132,10 +134,15 @@ pub struct FfmpegDecoder {
     dropped: u64,
     frames_seen: u64,
     draining: bool,
+    /// IVF 文件头是否已经写给当前子进程（VP9/AV1）。重启进程后会重新写。
+    ivf_started: bool,
+    /// 当前 IVF 流已写出的帧数，用作帧头时间戳（30/1 时间基下的帧序号）。
+    ivf_frames: u64,
 }
 
 impl FfmpegDecoder {
-    /// 建立 ffmpeg 子进程。`size_hint` 来自 Codec2 的配置，拿不到时会从 SPS 解析。
+    /// 建立 ffmpeg 子进程。`size_hint` 来自 `VIDEO_CONFIGURE`，对 VP9/AV1 是
+    /// 必需的（拿不到时第一次 `submit` 还可以从 `VIDEO_SUBMIT` 的宽高补上）。
     pub fn create(
         ffmpeg: PathBuf,
         codec: VideoCodec,
@@ -159,6 +166,8 @@ impl FfmpegDecoder {
             dropped: 0,
             frames_seen: 0,
             draining: false,
+            ivf_started: false,
+            ivf_frames: 0,
         })
     }
 
@@ -173,6 +182,9 @@ impl FfmpegDecoder {
         self.reader = None;
         self.pending_pts.clear();
         self.draining = false;
+        // 新进程需要自己的 IVF 文件头；下一帧提交时重写，帧序号同样从头开始。
+        self.ivf_started = false;
+        self.ivf_frames = 0;
         Ok(())
     }
 
@@ -221,28 +233,77 @@ impl FfmpegDecoder {
         Ok(())
     }
 
-    pub fn submit(&mut self, access_unit: &[u8], pts_us: i64) -> Result<(), String> {
-        if self.size.is_none() {
-            if let Some(sps) = find_sps(access_unit) {
-                self.size = parse_h264_sps_dimensions(sps);
-            }
-            if self.size.is_none() {
-                return Err("无法从 SPS 得到帧尺寸".to_string());
-            }
-        }
+    /// 送一个访问单元（不是整块输入缓冲）。
+    ///
+    /// `size_hint` 来自 `VIDEO_SUBMIT` 头里的 `width`/`height`：客机在客户端
+    /// configure 之后给出的真实 picture-size，`None` 表示未知（0/缺省）。
+    /// 帧尺寸的取值规则见 [`resolve_frame_size`]：AVC 优先 SPS，HEVC/VP9/AV1
+    /// 只认尺寸提示。VP9/AV1 在这里按 IVF 封装写入。
+    pub fn submit(
+        &mut self,
+        access_unit: &[u8],
+        pts_us: i64,
+        size_hint: Option<(u32, u32)>,
+    ) -> Result<(), String> {
+        self.size = Some(resolve_frame_size(
+            self.codec,
+            self.size,
+            access_unit,
+            size_hint,
+        )?);
         // 先起读线程再写输入：1080p 的一帧比管道缓冲大，反过来会互相等死。
         self.ensure_reader()?;
+        if self.codec.is_ivf() {
+            self.submit_ivf(access_unit)?;
+        } else {
+            self.write_input(access_unit)?;
+        }
         self.pending_pts.push_back(pts_us);
         let Some(stdin) = self.stdin.as_mut() else {
             return Err("ffmpeg 输入已关闭".to_string());
         };
-        if stdin.write_all(access_unit).is_err() {
-            return Err(self.last_error("写入 ffmpeg 失败"));
-        }
         stdin
             .flush()
             .map_err(|e| format!("flush ffmpeg 失败: {e}"))?;
         Ok(())
+    }
+
+    /// VP9/AV1：第一次写 32 字节 IVF 文件头，随后每帧 12 字节帧头 + 访问单元。
+    ///
+    /// 帧头时间戳写帧序号而不是 `pts_us`：IVF 文件头的时间基是 30/1，把
+    /// 33333 µs 当成 33333 个 tick 会触发 ffmpeg 的 CFR 补帧，实测 3 帧输入
+    /// 解出 99998 帧、读线程永远追不上。显示时间戳始终由宿主 `pending_pts`
+    /// 队列按提交顺序给出，与 IVF 帧头无关。
+    fn submit_ivf(&mut self, access_unit: &[u8]) -> Result<(), String> {
+        let first_frame = !self.ivf_started;
+        // AV1 的 CSD（av1C，首字节 0x81）由客机附在第一个访问单元前面：
+        // 去掉 4 字节 av1C 头，余下的配置 OBU 与这个访问单元一起作为第一帧写入。
+        // VP9 的 CSD 客机不发，原样透传。
+        let payload = if first_frame && self.codec == VideoCodec::Av1 {
+            strip_av1c(access_unit)
+        } else {
+            access_unit
+        };
+        if first_frame {
+            let (width, height) = self.size.ok_or_else(|| "还不知道帧尺寸".to_string())?;
+            let header = ivf_header(self.codec, width, height)
+                .ok_or_else(|| format!("{} 不支持 IVF 封装", self.codec.name()))?;
+            self.write_input(&header)?;
+            self.ivf_started = true;
+        }
+        let frame_header = ivf_frame_header(payload.len(), self.ivf_frames);
+        self.write_input(&frame_header)?;
+        self.write_input(payload)?;
+        self.ivf_frames += 1;
+        Ok(())
+    }
+
+    fn write_input(&mut self, data: &[u8]) -> Result<(), String> {
+        let wrote = match self.stdin.as_mut() {
+            Some(stdin) => stdin.write_all(data),
+            None => return Err("ffmpeg 输入已关闭".to_string()),
+        };
+        wrote.map_err(|_| self.last_error("写入 ffmpeg 失败"))
     }
 
     pub fn poll(&mut self, wait_ms: u32) -> Result<Option<VideoFrame>, String> {
@@ -377,9 +438,12 @@ fn spawn_ffmpeg(
     codec: VideoCodec,
     accel: HwAccel,
 ) -> Result<(Child, ChildStdin, StderrTail), String> {
+    // VP9/AV1 的访问单元不是 Annex-B：用 IVF 封装喂 ffmpeg，文件头与帧头由
+    // `submit_ivf` 在第一次提交时写。
     let input_format = match codec {
         VideoCodec::Avc => "h264",
         VideoCodec::Hevc => "hevc",
+        VideoCodec::Vp9 | VideoCodec::Av1 => "ivf",
     };
     let mut cmd = Command::new(ffmpeg);
     cmd.args([
@@ -439,6 +503,83 @@ fn spawn_ffmpeg(
         }
     });
     Ok((child, stdin, tail))
+}
+
+/// 决定 ffmpeg 的 rawvideo 读线程按多大切帧。
+///
+/// - `known`：`VIDEO_CONFIGURE` 给过的尺寸提示（`None` 表示没给）；
+/// - `size_hint`：本次 `VIDEO_SUBMIT` 头里的 `width`/`height`（0 视为未知）；
+/// - AVC：先按访问单元里的 SPS 解析（沿用 78b3bf2 的行为），失败再回退到提示；
+/// - HEVC/VP9/AV1：没有 SPS 解析器，必须由客机给出尺寸提示。
+pub fn resolve_frame_size(
+    codec: VideoCodec,
+    known: Option<(u32, u32)>,
+    access_unit: &[u8],
+    size_hint: Option<(u32, u32)>,
+) -> Result<(u32, u32), String> {
+    let usable = |size: Option<(u32, u32)>| size.filter(|&(width, height)| width > 0 && height > 0);
+    if let Some(size) = usable(known) {
+        return Ok(size);
+    }
+    let hint = usable(size_hint);
+    match codec {
+        VideoCodec::Avc => {
+            if let Some(sps) = find_sps(access_unit)
+                && let Some(size) = parse_h264_sps_dimensions(sps)
+            {
+                return Ok(size);
+            }
+            hint.ok_or_else(|| "无法从 SPS 得到帧尺寸，客机也未提供尺寸提示".to_string())
+        }
+        VideoCodec::Hevc => hint.ok_or_else(|| "无法得到 HEVC 帧尺寸（客机未提供）".to_string()),
+        VideoCodec::Vp9 | VideoCodec::Av1 => {
+            hint.ok_or_else(|| format!("无法得到 {} 帧尺寸（客机未提供）", codec.name()))
+        }
+    }
+}
+
+/// 去掉 AV1 CSD 的 av1C 头（`0x81` 开头、4 字节），返回其后的配置 OBU。
+/// 不是 av1C 的输入原样返回（访问单元本身不要求 `0x81` 开头）。
+pub fn strip_av1c(data: &[u8]) -> &[u8] {
+    if data.len() >= 4 && data[0] == 0x81 {
+        &data[4..]
+    } else {
+        data
+    }
+}
+
+/// IVF 文件头：32 字节，"DKIF" + version/header_len + fourcc + 宽高 +
+/// 时间基 30/1 + 帧数 0 + 保留 0，全部小端。AVC/HEVC 不用 IVF，返回 `None`。
+pub fn ivf_header(codec: VideoCodec, width: u32, height: u32) -> Option<[u8; 32]> {
+    let fourcc: &[u8; 4] = match codec {
+        VideoCodec::Vp9 => b"VP90",
+        VideoCodec::Av1 => b"AV01",
+        VideoCodec::Avc | VideoCodec::Hevc => return None,
+    };
+    let mut header = [0u8; 32];
+    header[0..4].copy_from_slice(b"DKIF");
+    header[4..6].copy_from_slice(&0u16.to_le_bytes()); // version
+    header[6..8].copy_from_slice(&32u16.to_le_bytes()); // header_len
+    header[8..12].copy_from_slice(fourcc);
+    // IVF 的宽高字段是 u16；超过 65535 的尺寸不在本桥的范围内。
+    header[12..14].copy_from_slice(&(width as u16).to_le_bytes());
+    header[14..16].copy_from_slice(&(height as u16).to_le_bytes());
+    header[16..20].copy_from_slice(&30u32.to_le_bytes()); // timebase denominator
+    header[20..24].copy_from_slice(&1u32.to_le_bytes()); // timebase numerator
+    header[24..28].copy_from_slice(&0u32.to_le_bytes()); // frame_count
+    header[28..32].copy_from_slice(&0u32.to_le_bytes()); // unused
+    Some(header)
+}
+
+/// IVF 帧头：12 字节，帧数据长度 u32 LE + 时间戳 u64 LE。
+///
+/// 时间戳的单位由文件头的时间基决定（本桥写 30/1），所以传的是帧序号而不是
+/// `pts_us`；写微秒会被 ffmpeg 当成巨大的 tick 差并触发 CFR 补帧。
+pub fn ivf_frame_header(frame_bytes: usize, timestamp: u64) -> [u8; 12] {
+    let mut header = [0u8; 12];
+    header[0..4].copy_from_slice(&(frame_bytes as u32).to_le_bytes());
+    header[4..12].copy_from_slice(&timestamp.to_le_bytes());
+    header
 }
 
 /// 找到访问单元里的 SPS（NAL 类型 7）。
@@ -637,28 +778,23 @@ pub fn decode_annex_b(
     let mut frames = 0usize;
     let mut decoder = FfmpegDecoder::create(ffmpeg, codec, accel, None)?;
     for (index, unit) in access_units.iter().enumerate() {
-        decoder.submit(unit, (index as i64) * 33_333)?;
+        decoder.submit(unit, (index as i64) * 33_333, None)?;
         while let Some(frame) = decoder.poll(1)? {
             frames += 1;
             on_frame(frame)?;
         }
     }
     let _ = decoder.drain();
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    let mut idle = 0;
+    // 硬件解码器的初始化可能要 1 s 以上（本机 qsv 首帧约 1.2 s），不能用
+    // “连续空轮询就放弃”来判断结束；只看总时限。
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while frames < access_units.len() && std::time::Instant::now() < deadline {
         match decoder.poll(50) {
             Ok(Some(frame)) => {
                 frames += 1;
                 on_frame(frame)?;
-                idle = 0;
             }
-            Ok(None) => {
-                idle += 1;
-                if idle >= 10 {
-                    break;
-                }
-            }
+            Ok(None) => {}
             Err(err) => {
                 if frames == 0 {
                     return Err(err);
@@ -712,7 +848,7 @@ mod tests {
         let mut frames = 0usize;
         for (index, unit) in units.iter().enumerate() {
             decoder
-                .submit(unit, (index as i64) * 33_333)
+                .submit(unit, (index as i64) * 33_333, None)
                 .expect("submit");
             while decoder.poll(5).expect("poll").is_some() {
                 frames += 1;
@@ -761,7 +897,8 @@ mod tests {
         };
         let mut reference = Vec::new();
         for (index, unit) in units.iter().enumerate() {
-            mf.submit(unit, (index as i64) * 33_333).expect("mf submit");
+            mf.submit(unit, (index as i64) * 33_333, None)
+                .expect("mf submit");
         }
         let _ = mf.drain();
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -816,5 +953,189 @@ mod tests {
             assert_eq!((frame.width, frame.height), (64, 64));
             assert_eq!(frame.data.len(), expected_frame_bytes(64, 64));
         }
+    }
+
+    #[test]
+    fn strips_av1c_header_and_keeps_config_obus() {
+        let mut buffer = vec![0x81u8, 0x00, 0x0c, 0x00];
+        buffer.extend_from_slice(&[0x0a, 0x0b, 0x0c]);
+        assert_eq!(strip_av1c(&buffer), &[0x0a, 0x0b, 0x0c]);
+
+        // 不是 av1C 的访问单元原样保留。
+        assert_eq!(strip_av1c(&[0x12, 0x00, 0x34]), &[0x12, 0x00, 0x34]);
+        // 长度不足 4 时即使首字节是 0x81 也不剥。
+        assert_eq!(strip_av1c(&[0x81, 0x00, 0x0c]), &[0x81, 0x00, 0x0c]);
+        assert!(strip_av1c(&[0x81, 0x00, 0x0c, 0x00]).is_empty());
+    }
+
+    #[test]
+    fn builds_ivf_file_header() {
+        let header = ivf_header(VideoCodec::Vp9, 1920, 1080).expect("vp9 用 IVF");
+        assert_eq!(&header[0..4], b"DKIF");
+        assert_eq!(u16::from_le_bytes(header[4..6].try_into().unwrap()), 0);
+        assert_eq!(u16::from_le_bytes(header[6..8].try_into().unwrap()), 32);
+        assert_eq!(&header[8..12], b"VP90");
+        assert_eq!(u16::from_le_bytes(header[12..14].try_into().unwrap()), 1920);
+        assert_eq!(u16::from_le_bytes(header[14..16].try_into().unwrap()), 1080);
+        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 30);
+        assert_eq!(u32::from_le_bytes(header[20..24].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(header[24..28].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(header[28..32].try_into().unwrap()), 0);
+
+        let av1 = ivf_header(VideoCodec::Av1, 64, 48).expect("av1 用 IVF");
+        assert_eq!(&av1[8..12], b"AV01");
+        assert_eq!(u16::from_le_bytes(av1[12..14].try_into().unwrap()), 64);
+        assert_eq!(u16::from_le_bytes(av1[14..16].try_into().unwrap()), 48);
+
+        assert!(ivf_header(VideoCodec::Avc, 64, 48).is_none());
+        assert!(ivf_header(VideoCodec::Hevc, 64, 48).is_none());
+    }
+
+    #[test]
+    fn builds_ivf_frame_header() {
+        let header = ivf_frame_header(1234, 7);
+        assert_eq!(u32::from_le_bytes(header[0..4].try_into().unwrap()), 1234);
+        assert_eq!(u64::from_le_bytes(header[4..12].try_into().unwrap()), 7);
+    }
+
+    #[test]
+    fn resolves_frame_size_per_codec() {
+        let data = tiny_stream();
+        let units = super::super::video::split_access_units(&data);
+        let avc_unit = units[0];
+        // AVC：SPS 优先，SPS 解析不出来才用提示。
+        assert_eq!(
+            resolve_frame_size(VideoCodec::Avc, None, avc_unit, None),
+            Ok((64, 64))
+        );
+        let no_sps = [0u8, 0, 1, 0x67, 0];
+        assert_eq!(
+            resolve_frame_size(VideoCodec::Avc, None, &no_sps, Some((320, 240))),
+            Ok((320, 240))
+        );
+        assert!(resolve_frame_size(VideoCodec::Avc, None, &no_sps, None).is_err());
+        // 已有的尺寸（configure 给的）优先于本次提示。
+        assert_eq!(
+            resolve_frame_size(VideoCodec::Avc, Some((800, 600)), avc_unit, None),
+            Ok((800, 600))
+        );
+        // HEVC：只认提示，没有时的错误文案是协议约定的一部分。
+        assert_eq!(
+            resolve_frame_size(VideoCodec::Hevc, None, avc_unit, Some((1920, 1080))),
+            Ok((1920, 1080))
+        );
+        assert_eq!(
+            resolve_frame_size(VideoCodec::Hevc, None, avc_unit, None).unwrap_err(),
+            "无法得到 HEVC 帧尺寸（客机未提供）"
+        );
+        // VP9/AV1：只认提示，(0,0) 视为未知。
+        assert_eq!(
+            resolve_frame_size(VideoCodec::Vp9, None, &[], Some((1280, 720))),
+            Ok((1280, 720))
+        );
+        assert_eq!(
+            resolve_frame_size(VideoCodec::Vp9, None, &[], None).unwrap_err(),
+            "无法得到 vp9 帧尺寸（客机未提供）"
+        );
+        assert!(resolve_frame_size(VideoCodec::Av1, None, &[], Some((0, 0))).is_err());
+        assert_eq!(
+            resolve_frame_size(VideoCodec::Av1, Some((640, 360)), &[], None),
+            Ok((640, 360))
+        );
+    }
+
+    /// 把 IVF 文件拆成文件头里的尺寸与逐帧访问单元（测试用）。
+    fn parse_ivf(data: &[u8]) -> ((u32, u32), Vec<Vec<u8>>) {
+        assert!(data.len() >= 32, "IVF 文件头不完整");
+        assert_eq!(&data[0..4], b"DKIF");
+        let width = u16::from_le_bytes(data[12..14].try_into().unwrap()) as u32;
+        let height = u16::from_le_bytes(data[14..16].try_into().unwrap()) as u32;
+        let mut units = Vec::new();
+        let mut offset = 32usize;
+        while offset + 12 <= data.len() {
+            let size = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
+            offset += 12;
+            assert!(offset + size <= data.len(), "IVF 帧数据被截断");
+            units.push(data[offset..offset + size].to_vec());
+            offset += size;
+        }
+        ((width, height), units)
+    }
+
+    #[test]
+    fn decodes_generated_vp9_and_av1_ivf() {
+        let Some(ffmpeg) = resolve_ffmpeg() else {
+            eprintln!("跳过：本机没有 ffmpeg");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("openwsa-ivf-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        for (codec, encoder) in [
+            (VideoCodec::Vp9, "libvpx-vp9"),
+            (VideoCodec::Av1, "libaom-av1"),
+        ] {
+            let file = dir.join(format!("{}.ivf", codec.name()));
+            let status = Command::new(&ffmpeg)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=size=64x64:rate=30:duration=0.1",
+                    "-c:v",
+                    encoder,
+                ])
+                .args(if codec == VideoCodec::Av1 {
+                    &["-cpu-used", "8"][..]
+                } else {
+                    &[][..]
+                })
+                .args(["-f", "ivf"])
+                .arg(&file)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if !matches!(status, Ok(status) if status.success()) {
+                eprintln!("跳过 {encoder}：本机 ffmpeg 不能编码");
+                continue;
+            }
+            let data = std::fs::read(&file).expect("读 IVF 样本");
+            let ((width, height), units) = parse_ivf(&data);
+            assert_eq!((width, height), (64, 64));
+            assert!(!units.is_empty());
+            // 宿主把原始访问单元重新按 IVF 封装后喂 ffmpeg；帧头时间戳用帧序号，
+            // 用它做 end-to-end 校验：时间戳写成 pts_us 时 ffmpeg 会补出几万帧。
+            let mut decoder =
+                FfmpegDecoder::create(ffmpeg.clone(), codec, HwAccel::None, Some((width, height)))
+                    .expect("create");
+            for (index, unit) in units.iter().enumerate() {
+                decoder
+                    .submit(unit, (index as i64) * 33_333, Some((width, height)))
+                    .expect("submit");
+            }
+            let _ = decoder.drain();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut frames = 0usize;
+            while frames < units.len() && std::time::Instant::now() < deadline {
+                if let Some(frame) = decoder.poll(50).expect("poll") {
+                    assert_eq!((frame.width, frame.height), (width, height));
+                    assert_eq!(frame.data.len(), expected_frame_bytes(width, height));
+                    frames += 1;
+                }
+            }
+            assert_eq!(
+                frames,
+                units.len(),
+                "{} 经 IVF 应解出 {} 帧",
+                codec.name(),
+                units.len()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

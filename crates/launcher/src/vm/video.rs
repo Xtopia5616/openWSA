@@ -1,8 +1,8 @@
-//! 宿主视频硬件解码桥（M6 · 会话 4）。
+//! 宿主视频解码桥（M6 · 会话 4）。
 //!
-//! 客机 Codec2 组件把 H.264/HEVC 访问单元经 vsock 5002 送到这里，宿主用
-//! Media Foundation 的解码 MFT（优先硬件）解出 NV12 帧再回传，客机把帧拷进
-//! Codec2 的 GraphicBlock。传输格式见 `docs/design/guest-agent.md` 3.2。
+//! 客机 Codec2 组件把 H.264/HEVC/VP9/AV1 访问单元经 vsock 5002 送到这里，宿主用
+//! Media Foundation（仅 AVC/HEVC）或 ffmpeg 子进程解出 NV12 帧再回传，客机把帧
+//! 拷进 Codec2 的 GraphicBlock。传输格式见 `docs/design/guest-agent.md` 3.2。
 //!
 //! 这里所有 COM/Win32 调用都是手写 FFI：与 `camera.rs`、`window.rs` 一致，
 //! 只为几十个函数引入整套绑定不划算。vtable 槽位取自 Windows SDK 10.0.26100
@@ -33,13 +33,19 @@ const MAX_PENDING_FRAMES: usize = 12;
 pub enum VideoCodec {
     Avc,
     Hevc,
+    Vp9,
+    Av1,
 }
 
 impl VideoCodec {
+    /// 解析客机协议与 CLI 里的编码名。除 `avc`/`hevc`/`vp9`/`av1` 外，
+    /// 同时接受 AOSP 的 MIME 习惯（`video/avc`、`video/x-vnd.on2.vp9` 等）。
     pub fn parse(value: &str) -> Option<Self> {
         match value.to_ascii_lowercase().as_str() {
             "avc" | "h264" | "video/avc" => Some(Self::Avc),
             "hevc" | "h265" | "video/hevc" => Some(Self::Hevc),
+            "vp9" | "video/vp9" | "video/x-vnd.on2.vp9" => Some(Self::Vp9),
+            "av1" | "video/av1" | "video/av01" | "video/x-vnd.on2.av01" => Some(Self::Av1),
             _ => None,
         }
     }
@@ -48,14 +54,23 @@ impl VideoCodec {
         match self {
             Self::Avc => "avc",
             Self::Hevc => "hevc",
+            Self::Vp9 => "vp9",
+            Self::Av1 => "av1",
         }
     }
 
-    fn subtype(self) -> Guid {
+    /// Media Foundation 只有 H.264 / HEVC 的输入格式；VP9/AV1 走 ffmpeg 后端。
+    fn mf_subtype(self) -> Option<Guid> {
         match self {
-            Self::Avc => MF_VIDEO_FORMAT_H264,
-            Self::Hevc => MF_VIDEO_FORMAT_HEVC,
+            Self::Avc => Some(MF_VIDEO_FORMAT_H264),
+            Self::Hevc => Some(MF_VIDEO_FORMAT_HEVC),
+            Self::Vp9 | Self::Av1 => None,
         }
+    }
+
+    /// VP9/AV1 的访问单元不是 Annex-B，ffmpeg 后端要用 IVF 封装。
+    pub fn is_ivf(self) -> bool {
+        matches!(self, Self::Vp9 | Self::Av1)
     }
 }
 
@@ -118,10 +133,18 @@ impl Decoder {
         }
     }
 
-    pub fn submit(&mut self, access_unit: &[u8], pts_us: i64) -> Result<(), String> {
+    /// 送一个访问单元。`size_hint` 来自 `VIDEO_SUBMIT` 头里的 `width`/`height`
+    /// （客机在客户端 configure 之后给出的真实 picture-size；`None` 表示未知）。
+    /// AVC 会先从 SPS 解析尺寸，HEVC/VP9/AV1 依赖这个提示（见各后端实现）。
+    pub fn submit(
+        &mut self,
+        access_unit: &[u8],
+        pts_us: i64,
+        size_hint: Option<(u32, u32)>,
+    ) -> Result<(), String> {
         match self {
-            Self::Mf(decoder) => decoder.submit(access_unit, pts_us),
-            Self::Ffmpeg(decoder) => decoder.submit(access_unit, pts_us),
+            Self::Mf(decoder) => decoder.submit(access_unit, pts_us, size_hint),
+            Self::Ffmpeg(decoder) => decoder.submit(access_unit, pts_us, size_hint),
         }
     }
 
@@ -250,8 +273,12 @@ pub struct DecoderInfo {
     pub hardware: bool,
 }
 
-/// 报告本机可用的 H.264 / HEVC 解码 MFT，硬件优先。
+/// 报告本机可用的 H.264 / HEVC 解码 MFT，硬件优先。VP9/AV1 没有 Media
+/// Foundation 输入格式，返回空列表（解码走 ffmpeg 后端）。
 pub fn list_decoders(codec: VideoCodec) -> Result<Vec<DecoderInfo>, String> {
+    if codec.mf_subtype().is_none() {
+        return Ok(Vec::new());
+    }
     let api = mf_api()?;
     let mut out = Vec::new();
     for (hardware, flags) in [
@@ -297,7 +324,15 @@ pub struct MfVideoDecoder {
 
 impl MfVideoDecoder {
     /// 建立解码器。硬件 MFT 打不开（驱动缺失、被策略禁用）时退回软件解码。
+    /// Media Foundation 只有 H.264 / HEVC 的输入格式，VP9/AV1 返回错误，
+    /// 由 `auto` 或调用方改用 ffmpeg 后端（协议回 `{"ok":false}`）。
     pub fn create(codec: VideoCodec) -> Result<Self, String> {
+        if codec.mf_subtype().is_none() {
+            return Err(format!(
+                "Media Foundation 后端不支持 {}（只支持 avc/hevc）",
+                codec.name()
+            ));
+        }
         let api = mf_api()?;
         // SAFETY: 每个使用 Media Foundation 的线程都要初始化 COM；重复调用返回 S_FALSE。
         unsafe { (api.co_init)(std::ptr::null_mut(), 0) };
@@ -416,7 +451,14 @@ impl MfVideoDecoder {
     }
 
     /// 送一个访问单元（Annex-B，通常带 AUD/SPS/PPS/IDR）。`pts_us` 是显示时间戳。
-    pub fn submit(&mut self, access_unit: &[u8], pts_us: i64) -> Result<(), String> {
+    /// `size_hint` 只为与 ffmpeg 后端保持同一签名：MF 的帧尺寸来自 MFT 的输出
+    /// 类型，这里不使用客机提示。
+    pub fn submit(
+        &mut self,
+        access_unit: &[u8],
+        pts_us: i64,
+        _size_hint: Option<(u32, u32)>,
+    ) -> Result<(), String> {
         if access_unit.is_empty() {
             return Err("空访问单元".to_string());
         }
@@ -1032,7 +1074,9 @@ pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io:
                 // 会带自己接口的默认 320×240 过来。若按它起 ffmpeg 的 rawvideo
                 // 读线程，1080p 帧会按 320×240 切，第一帧就 short read
                 //（"failed to fill whole buffer"，2026-12-05 实测）。320×240 视为
-                // “没有提示”，交给 SPS 解析；真正的 320×240 码流也由 SPS 得到。
+                // “没有提示”，交给 SPS 解析（AVC）或后续 VIDEO_SUBMIT 的
+                // width/height（HEVC/VP9/AV1）；真正的 320×240 码流也由 SPS
+                // 或客机在 submit 头里的真实尺寸得到。
                 let hint_is_component_default = width == 320 && height == 240;
                 let size_hint = (width > 0 && height > 0 && !hint_is_component_default)
                     .then_some((width, height));
@@ -1068,6 +1112,11 @@ pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io:
             "VIDEO_SUBMIT" => {
                 let size = extract_json_u64(&line, "size").unwrap_or(0) as usize;
                 let pts_us = extract_json_u64(&line, "pts_us").unwrap_or(0) as i64;
+                // 客机在客户端 configure 之后给出的真实 picture-size；0/缺省表示未知。
+                // HEVC/VP9/AV1 必须靠它才能起 rawvideo 读线程（AVC 优先用 SPS）。
+                let width = extract_json_u64(&line, "width").unwrap_or(0) as u32;
+                let height = extract_json_u64(&line, "height").unwrap_or(0) as u32;
+                let size_hint = (width > 0 && height > 0).then_some((width, height));
                 if size == 0 || size > MAX_ACCESS_UNIT_BYTES {
                     write_json(pipe, "{\"ok\":false,\"error\":\"bad_size\"}")?;
                     continue;
@@ -1079,13 +1128,16 @@ pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io:
                     write_json(pipe, "{\"ok\":false,\"error\":\"not_configured\"}")?;
                     continue;
                 };
-                match active.submit(&payload, pts_us) {
+                match active.submit(&payload, pts_us, size_hint) {
                     Ok(()) => {
                         // 前三次提交的尺寸足以判断客机送来的是访问单元还是整块输入缓冲
                         // （Codec2 的线性块容量可能是 max-input-size），逐帧记录会淹没日志。
                         if submit_count < 3 {
                             submit_count += 1;
-                            env.log_line("video.log", &format!("submit #{submit_count} size={size}"));
+                            env.log_line(
+                                "video.log",
+                                &format!("submit #{submit_count} size={size}"),
+                            );
                         }
                         write_json(pipe, "{\"ok\":true}")?
                     }
@@ -1251,6 +1303,8 @@ fn store_frame(
     Ok(())
 }
 /// 解码一段 Annex-B H.264/HEVC 文件，用来在没有客机的情况下验证宿主解码链路。
+/// VP9/AV1 的访问单元不是 Annex-B（宿主按 IVF 封装，见 `video_ffmpeg`），
+/// 只能走客机 `VIDEO_*` 通道，这里直接返回错误。
 pub fn probe_file(
     codec: VideoCodec,
     input: &std::path::Path,
@@ -1258,6 +1312,12 @@ pub fn probe_file(
     backend: VideoBackend,
     accel: HwAccel,
 ) -> Result<ProbeReport, String> {
+    if codec.is_ivf() {
+        return Err(format!(
+            "{} 不是 Annex-B 码流，probe 只支持 avc/hevc；vp9/av1 走客机 VIDEO_* 通道",
+            codec.name()
+        ));
+    }
     let data = std::fs::read(input).map_err(|e| format!("读取 {} 失败: {e}", input.display()))?;
     let units = split_access_units(&data);
     if units.is_empty() {
@@ -1292,7 +1352,7 @@ pub fn probe_file(
             }
         }
         let pts_us = (index as i64) * 33_333;
-        decoder.submit(unit, pts_us)?;
+        decoder.submit(unit, pts_us, None)?;
         in_flight_bytes += unit.len();
         while let Some(frame) = decoder.poll(0)? {
             store_frame(out_dir, &frame, &format!("{index:04}"), &mut frames)?;
@@ -1969,9 +2029,12 @@ unsafe fn enumerate_activates(
     codec: VideoCodec,
     flags: u32,
 ) -> Result<Vec<(Com, Option<String>)>, String> {
+    let Some(sub) = codec.mf_subtype() else {
+        return Ok(Vec::new());
+    };
     let input = MftRegisterTypeInfo {
         major: MF_MEDIA_TYPE_VIDEO,
-        sub: codec.subtype(),
+        sub,
     };
     let output = MftRegisterTypeInfo {
         major: MF_MEDIA_TYPE_VIDEO,
@@ -2027,7 +2090,12 @@ unsafe fn set_bitstream_input_type(
     unsafe {
         let hr = attrs_set_guid(media_type.raw(), &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
         hr_ok(hr, "SetGUID(MF_MT_MAJOR_TYPE)")?;
-        let subtype = codec.subtype();
+        let subtype = codec.mf_subtype().ok_or_else(|| {
+            format!(
+                "Media Foundation 后端不支持 {}（只支持 avc/hevc）",
+                codec.name()
+            )
+        })?;
         let hr = attrs_set_guid(media_type.raw(), &MF_MT_SUBTYPE, &subtype);
         hr_ok(hr, "SetGUID(MF_MT_SUBTYPE)")?;
         let _ = attrs_set_u32(media_type.raw(), &MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
@@ -2100,18 +2168,26 @@ mod tests {
             line.trim().to_string()
         };
 
+        // VP9 在 Media Foundation 后端没有解码格式：VIDEO_CONFIGURE 必须回
+        // {"ok":false}，客机组件据此返回 C2_NOT_FOUND 落到系统软解。
+        client
+            .write_all(b"{\"op\":\"VIDEO_CONFIGURE\",\"codec\":\"vp9\",\"backend\":\"mf\"}\n")
+            .unwrap();
+        client.flush().unwrap();
+        let rejected = read_line(&mut reader);
+        assert!(rejected.contains("\"ok\":false"), "{rejected}");
+
+        let data = tiny_stream();
         client
             .write_all(b"{\"op\":\"VIDEO_CONFIGURE\",\"codec\":\"avc\"}\n")
             .unwrap();
         client.flush().unwrap();
         let configured = read_line(&mut reader);
         assert!(configured.contains("\"ok\":true"), "{configured}");
-
-        let data = tiny_stream();
         let units = split_access_units(&data);
         for (index, unit) in units.iter().enumerate() {
             let header = format!(
-                "{{\"op\":\"VIDEO_SUBMIT\",\"size\":{},\"pts_us\":{}}}\n",
+                "{{\"op\":\"VIDEO_SUBMIT\",\"size\":{},\"pts_us\":{},\"width\":64,\"height\":64}}\n",
                 unit.len(),
                 index * 33333
             );
@@ -2168,7 +2244,7 @@ mod tests {
                 let mut decoder = MfVideoDecoder::create(VideoCodec::Avc).unwrap();
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 for (index, unit) in units.iter().enumerate() {
-                    decoder.submit(unit, (index as i64) * 33_333).unwrap();
+                    decoder.submit(unit, (index as i64) * 33_333, None).unwrap();
                 }
                 let _ = decoder.drain();
                 let mut frames = 0;
@@ -2195,7 +2271,7 @@ mod tests {
         let mut decoder = MfVideoDecoder::create(VideoCodec::Avc).expect("create decoder");
         for (index, unit) in units.iter().enumerate() {
             decoder
-                .submit(unit, (index as i64) * 33_333)
+                .submit(unit, (index as i64) * 33_333, None)
                 .unwrap_or_else(|err| panic!("submit 第 {index} 帧失败: {err}"));
         }
         let _ = decoder.drain();
@@ -2234,5 +2310,74 @@ mod tests {
             .sum::<f64>()
             / y_plane.len() as f64;
         assert!(var > 10.0, "测试图应该有纹理，方差 {var}");
+    }
+
+    #[test]
+    fn parses_video_codec_names() {
+        for (value, codec) in [
+            ("avc", VideoCodec::Avc),
+            ("H264", VideoCodec::Avc),
+            ("video/avc", VideoCodec::Avc),
+            ("hevc", VideoCodec::Hevc),
+            ("video/hevc", VideoCodec::Hevc),
+            ("vp9", VideoCodec::Vp9),
+            ("video/vp9", VideoCodec::Vp9),
+            ("video/x-vnd.on2.vp9", VideoCodec::Vp9),
+            ("av1", VideoCodec::Av1),
+            ("video/av1", VideoCodec::Av1),
+            ("video/av01", VideoCodec::Av1),
+            ("video/x-vnd.on2.av01", VideoCodec::Av1),
+        ] {
+            assert_eq!(VideoCodec::parse(value), Some(codec), "{value}");
+        }
+        assert_eq!(VideoCodec::parse("vp8"), None);
+        assert_eq!(VideoCodec::parse(""), None);
+
+        assert_eq!(VideoCodec::Avc.name(), "avc");
+        assert_eq!(VideoCodec::Hevc.name(), "hevc");
+        assert_eq!(VideoCodec::Vp9.name(), "vp9");
+        assert_eq!(VideoCodec::Av1.name(), "av1");
+        assert!(!VideoCodec::Avc.is_ivf());
+        assert!(!VideoCodec::Hevc.is_ivf());
+        assert!(VideoCodec::Vp9.is_ivf());
+        assert!(VideoCodec::Av1.is_ivf());
+    }
+
+    #[test]
+    fn media_foundation_rejects_vp9_and_av1() {
+        for codec in [VideoCodec::Vp9, VideoCodec::Av1] {
+            assert!(
+                list_decoders(codec).expect("枚举 vp9/av1").is_empty(),
+                "{} 没有 Media Foundation 解码格式",
+                codec.name()
+            );
+            // 后端 = mf 时 create 必须失败；VIDEO_CONFIGURE 的错误路径据此回 ok:false。
+            let err = match Decoder::create(codec, VideoBackend::Mf, HwAccel::None, None) {
+                Ok(_) => panic!("{} 不应有 MF 解码器", codec.name()),
+                Err(err) => err,
+            };
+            assert!(
+                err.contains("Media Foundation 后端不支持"),
+                "{}: {err}",
+                codec.name()
+            );
+            let err = match MfVideoDecoder::create(codec) {
+                Ok(_) => panic!("{} 不应有 MF 解码器", codec.name()),
+                Err(err) => err,
+            };
+            assert!(err.contains(codec.name()), "{err}");
+        }
+    }
+
+    #[test]
+    fn backends_json_has_empty_mf_list_for_vp9_and_av1() {
+        for codec in [VideoCodec::Vp9, VideoCodec::Av1] {
+            let json = backends_json(codec);
+            assert!(
+                json.contains(&format!("\"codec\":\"{}\"", codec.name())),
+                "{json}"
+            );
+            assert!(json.contains("\"mf\":[]"), "{json}");
+        }
     }
 }
