@@ -3,6 +3,9 @@
 //!
 //! 命令只是被排进队列；客机代理用 `CMD_POLL` 取走执行，再用 `CMD_RESULT` 回报。这里默认等待
 //! 回报出现在 `STATUS` 里，超时则只提示命令已入队。
+//!
+//! `launch` 默认把应用起在 `Display 0` 主窗口；`--display` 指定其它屏，`--window` 在多窗口
+//! 模式下要求宿主先建一个应用窗口（[ADR-0022](../../../docs/adr/0022-per-app-window-frame-transport.md)）。
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -27,6 +30,8 @@ pub enum AppAction {
         package: String,
         activity: String,
         display_id: Option<u32>,
+        /// 多窗口模式：为应用建一个宿主窗口与可信虚拟显示。
+        window: bool,
     },
     Kill {
         package: String,
@@ -89,6 +94,7 @@ fn execute(cfg: &AppConfig, pipe: &str) -> Result<(), String> {
             package,
             activity,
             display_id,
+            window,
         } => {
             let mut request = format!(
                 "{{\"op\":\"APP_LAUNCH\",\"package\":{},\"activity\":{}",
@@ -98,11 +104,19 @@ fn execute(cfg: &AppConfig, pipe: &str) -> Result<(), String> {
             if let Some(display) = display_id {
                 request.push_str(&format!(",\"display_id\":{display}"));
             }
+            if *window {
+                request.push_str(",\"window\":true");
+            }
             request.push('}');
             let reply = checked(commands::send_request(pipe, &request)?)?;
             let id = command_id(&reply)?;
             let display = bridge::extract_json_u64(&reply, "display_id").unwrap_or(0);
-            println!("已排队启动 {package}（命令 {id}，显示 {display}）");
+            if *window {
+                let window_id = bridge::extract_json_u64(&reply, "window_id").unwrap_or(0);
+                println!("已排队启动 {package}（命令 {id}，宿主窗口 {window_id}）");
+            } else {
+                println!("已排队启动 {package}（命令 {id}，显示 {display}）");
+            }
             match wait_result(cfg, pipe, id) {
                 Ok(()) => Ok(()),
                 Err(err)

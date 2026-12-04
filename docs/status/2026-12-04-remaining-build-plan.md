@@ -44,10 +44,12 @@
 
 - **摄像头复验**：第九批已把 DAC 与 `mlstrustedsubject` 都改了，这一轮只验证——`setenforce 1` 下 `CAMERA_STREAM … --es source test` 返回 `ok`，`dmesg` 无 `avc: denied … video10`。方案 2（`camera` 组辅助进程）不进这一轮。
 - **NFC 清理**：在树上把 `com.android.nfcservices` APEX、`NfcNci`、`nfc_extras`、`cuttlefish_overlay_nfc` 从模块列表里去掉；构建后断言产物里没有这些名字。
-- **多窗口最小闭环**（[ADR-0022](../adr/0022-per-app-window-frame-transport.md)，只做一个额外窗口）：客机 `WindowHost` 用 `ADD_TRUSTED_DISPLAY` 建可信虚拟显示、`ImageReader` 取帧走数据通道、`INJECT_EVENTS` 注入输入；宿主加 `--window-mode multi` 与 `openwsa launch … --window`，每个应用一个宿主窗口，帧直接 blit；`WINDOW_CREATE` / `WINDOW_CLOSE` / `WINDOW_INPUT` 与 `FRAME_POLL` 按[客机代理协议](../design/guest-agent.md)实现；建显失败、连续 5 s 无帧或代理断开时回退 `Display 0`。
+- **多窗口最小闭环**（[ADR-0022](../adr/0022-per-app-window-frame-transport.md)，只做一个额外窗口）：客机 `WindowHost` 用 `ADD_TRUSTED_DISPLAY` 建可信虚拟显示、`ImageReader` 取帧走数据通道、`INJECT_EVENTS` 注入输入；宿主加 `--window-mode multi` 与 `openwsa launch … --window`，每个应用一个宿主窗口，帧直接 blit；`WINDOW_CREATE` / `WINDOW_RESIZE` / `WINDOW_CLOSE`、`EVENT_POLL` 与 `FRAME_POLL` 按[客机代理协议](../design/guest-agent.md) 3.1 实现；建显失败或 15 s 内没有首帧时回退 `Display 0`。
 - **不进**：多应用/多窗口扩展、DPI 联动、`user` 变体、摄像头方案 2、GCE 蓝牙上报（接受 `VIRTUAL_DEVICE_BOOT_FAILED`，只影响 Cuttlefish 托管语义）。
 
-顺序：先在树上改 NFC 与多窗口（`--force-stage` 的预检几分钟就能暴露策略与权限问题），再一次全量构建；失败就地续跑，不为单个行为重开一轮。
+2026-12-04 已在本地把多窗口代码落进树（宿主 `vm/window.rs`、桥接 `EVENT_POLL`/`FRAME_POLL`、客机 `WindowHost`/`WindowSession`/`InputInjector`、清单权限与 privapp 白名单、sepolicy 说明），`cargo test`、`cargo clippy -D warnings` 与 `build-agent.ps1` 均通过，细节见[多窗口最小闭环](2026-12-04-multi-window-minimal.md)。下一轮不再写这部分，只做 stage + preflight + 全量构建和开机验收。
+
+顺序：先把 NFC 清理也落进树，再一次 `--force-stage` 预检（几分钟即可暴露策略与权限问题），随后全量构建；失败就地续跑，不为单个行为重开一轮。
 
 开机判据：摄像头（Enforcing）通过；`pm list packages`、`/system/apex`、`cmd overlay list` 里无 NFC；`openwsa run --window-mode multi` + `openwsa launch <包名> --window` 出现一个显示应用画面的宿主窗口，输入能到客机，关窗后虚拟显示释放，权限被拒时回退 `Display 0`。
 

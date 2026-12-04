@@ -26,12 +26,14 @@ final class CommandRouter {
     private final ApkInstaller installer;
     private final LocationBridge location;
     private final CameraBridge camera;
+    private final WindowHost windowHost;
 
-    CommandRouter(Context ctx) {
+    CommandRouter(Context ctx, WindowHost windowHost) {
         this.ctx = ctx;
         this.installer = new ApkInstaller(ctx);
         this.location = new LocationBridge(ctx);
         this.camera = new CameraBridge(ctx);
+        this.windowHost = windowHost;
     }
 
     void pollOnce() {
@@ -60,11 +62,28 @@ final class CommandRouter {
         long id = cmd.optLong("id");
         String op = cmd.optString("op");
         String error = null;
+        long resultWindowId = 0;
+        int resultDisplayId = 0;
         try {
             switch (op) {
                 case "APP_LAUNCH":
                     error = launch(cmd.optString("package"), cmd.optString("activity"),
                             cmd.optInt("display_id", 0));
+                    break;
+                case "WINDOW_CREATE":
+                    resultWindowId = cmd.optLong("window_id");
+                    resultDisplayId = windowHost.create(resultWindowId, cmd.optString("package"),
+                            cmd.optInt("width", 480), cmd.optInt("height", 800),
+                            cmd.optInt("dpi", 240));
+                    break;
+                case "WINDOW_RESIZE":
+                    resultWindowId = cmd.optLong("window_id");
+                    windowHost.resize(resultWindowId, cmd.optInt("width", 480),
+                            cmd.optInt("height", 800), cmd.optInt("dpi", 240));
+                    break;
+                case "WINDOW_CLOSE":
+                    resultWindowId = cmd.optLong("window_id");
+                    windowHost.close(resultWindowId);
                     break;
                 case "APP_STOP":
                     error = stop(cmd.optString("package"));
@@ -108,6 +127,9 @@ final class CommandRouter {
                 default:
                     error = "unknown_op:" + op;
             }
+        } catch (IllegalStateException e) {
+            Log.w(Agent.TAG, "command " + op + " failed", e);
+            error = e.getMessage() != null ? e.getMessage() : String.valueOf(e);
         } catch (RuntimeException e) {
             Log.w(Agent.TAG, "command " + op + " failed", e);
             error = String.valueOf(e);
@@ -117,6 +139,12 @@ final class CommandRouter {
                     .put("ok", error == null);
             if (error != null) {
                 res.put("error", error);
+            }
+            if (resultWindowId > 0) {
+                res.put("window_id", resultWindowId);
+            }
+            if (resultDisplayId > 0) {
+                res.put("display_id", resultDisplayId);
             }
             Agent.CONTROL.call(res);
         } catch (JSONException ignored) {
@@ -141,10 +169,12 @@ final class CommandRouter {
                 | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
         ActivityOptions opts = ActivityOptions.makeBasic();
         opts.setLaunchDisplayId(displayId);
-        // Freeform windowing mode (5) via hidden API; ignored where unsupported.
+        // Display 0 uses freeform (5) so the desktop product keeps windowed apps. A virtual
+        // display is already a host window, so the app fills it (fullscreen, 1) instead of
+        // drawing a second set of freeform decorations inside the display.
         try {
             Method m = ActivityOptions.class.getMethod("setLaunchWindowingMode", int.class);
-            m.invoke(opts, 5);
+            m.invoke(opts, displayId == 0 ? 5 : 1);
         } catch (ReflectiveOperationException | RuntimeException ignored) {
         }
         ctx.startActivity(intent, opts.toBundle());

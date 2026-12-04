@@ -36,7 +36,8 @@
 | `DISPLAY0_PENDING` | — | `{"ok":true,"alerts":[{"id":N,"package":"…","title":"…","timestamp_ms":N}]}` |
 | `DISPLAY0_DISMISS` | `id` | `{"ok":true,"removed":bool}` |
 | `CMD_POLL` | `max`（可选） | `{"ok":true,"commands":[{"id":N,"op":"…"}]}` |
-| `CMD_RESULT` | `id`,`ok`,`error`（可选） | `{"ok":true}` |
+| `CMD_RESULT` | `id`,`ok`,`error`（可选）,`window_id`/`display_id`（多窗口结果） | `{"ok":true}` |
+| `EVENT_POLL` | `wait_ms`（上限 50） | `{"ok":true,"events":[…]}`；详见 3.1 |
 | `APP_REPORT` | `package`,`label`,`activity`,`icon_png_b64` | `{"ok":true}` |
 | `APPS_CLEAR` | — | `{"ok":true}` |
 | `NOTIFY_POST` | `id`,`package`,`title`,`text` | `{"ok":true}` |
@@ -91,26 +92,25 @@
 
 ## 3.1 多窗口会话与帧流（[ADR-0022](../adr/0022-per-app-window-frame-transport.md)）
 
-多窗口模式（`openwsa run --window-mode multi`）下，每个应用窗口是一个宿主 Win32 窗口加客机一个**可信虚拟显示**。单窗口模式不涉及本节，帧仍走 gfxstream 直上屏。
+多窗口模式（`openwsa run --window-mode multi`）下，每个应用窗口是一个宿主 Win32 窗口加客机一块**可信虚拟显示**。单窗口模式不涉及本节，帧仍走 gfxstream 直上屏。实现位于宿主 `crates/launcher/src/vm/window.rs` 与客机 `WindowHost.java`／`WindowSession.java`／`InputInjector.java`。
 
-首发（M4）只启用单窗口（[ADR-0022](../adr/0022-per-app-window-frame-transport.md) 已接受，多窗口排到首发后）：本节是目标协议，`WindowHost` 与 `WINDOW_*` / `EVENT_POLL` / `FRAME_POLL` 尚未实现，宿主也没有 `--window-mode`。
+宿主 → 客机的即时事件沿用“客机发起”的既有模型：控制通道新增长轮询 `EVENT_POLL`，宿主一有事件立刻应答，避免 250 ms 的 `CMD_POLL` 节奏拖慢输入。数据通道同样由客机发起，宿主不能反向索要帧，因此**帧头与载荷都放在 `FRAME_POLL` 请求里**，宿主的应答只表示接收或背压；这与 `FS_WRITE` 的“头 + 载荷 → 应答”形状一致。
 
-宿主 → 客机的即时事件沿用"客机发起"的既有模型：控制通道新增长轮询 `EVENT_POLL`，宿主一有事件立刻应答，避免 250 ms 的 `CMD_POLL` 节奏拖慢输入。
+| `op` | 通道 | 方向 | 字段 | 应答 |
+|---|---|---|---|---|
+| `WINDOW_CREATE` | 控制 | 宿主命令 | `window_id`,`package`,`activity`（可空）,`width`,`height`,`dpi` | 客机 `CMD_RESULT` 带 `window_id`、`display_id`；失败 `error=trusted_display_denied` 等，宿主据此把应用起回 `Display 0` |
+| `WINDOW_RESIZE` | 控制 | 宿主命令 | `window_id`,`width`,`height`,`dpi` | `VirtualDisplay.resize` 并重建 `ImageReader` 后 `CMD_RESULT`（带 `window_id`） |
+| `WINDOW_CLOSE` | 控制 | 宿主命令 | `window_id` | 释放虚拟显示、`ImageReader` 与帧队列后 `CMD_RESULT`（带 `window_id`） |
+| `EVENT_POLL` | 控制 | 客机请求 | `wait_ms`（上限 50） | `{"ok":true,"events":[{"window_id":N,"kind":"pointer\|key\|wheel","…":…}]}`；无事件时等满 `wait_ms` 返回空数组；没有窗口时立即返回 |
+| `FRAME_POLL` | 数据 | 客机请求 | `window_id`,`seq`,`width`,`height`,`stride`,`rect`,`bytes` + `bytes` 字节载荷 | `{"ok":true,"accepted":bool}`；窗口不存在或帧参数非法时 `accepted=false` |
 
-| `op` | 通道 | 请求字段 | 应答 |
-|---|---|---|---|
-| `WINDOW_CREATE` | 控制（宿主命令） | `window_id`,`package`,`activity`（可空）,`width`,`height`,`dpi` | 执行后 `CMD_RESULT` 带 `display_id`；失败 `error=trusted_display_denied` 等，宿主据此把应用起回 `Display 0` |
-| `WINDOW_RESIZE` | 控制（宿主命令） | `window_id`,`width`,`height`,`dpi` | `VirtualDisplay.resize` 后 `CMD_RESULT` |
-| `WINDOW_CLOSE` | 控制（宿主命令） | `window_id` | 释放虚拟显示与帧队列后 `CMD_RESULT` |
-| `EVENT_POLL` | 控制（客机请求） | `wait_ms`（上限 50） | `{"ok":true,"events":[{"window_id":N,"kind":"pointer\|key\|wheel","…":…}]}`；无事件时等满 `wait_ms` 返回空数组 |
-| `FRAME_POLL` | 数据（客机请求） | `window_id`,`seq`,`wait_ms` | 有新帧：`{"ok":true,"seq":S,"bytes":N,"width":W,"height":H,"rect":[x,y,w,h],"stride":N}` + 紧随的载荷；无新帧：`{"ok":true,"bytes":0}`；宿主跟不上：同样返回 `bytes":0`，客机丢旧帧只留最新一帧 |
-
-- **像素格式**：`ImageReader` 的 `RGBA_8888`，字节序 R、G、B、A；宿主转成 32 位 DIB 直接贴。载荷只含 `rect` 覆盖的像素，行宽 `stride` 由客机给出。
-- **脏区**：代理按帧累积损坏矩形，能合并成一个矩形就合并，合并后面积超过整屏 60% 直接发整帧。全静态画面没有新帧，空载不占带宽。
-- **背压**：宿主呈现未完成时回 `bytes:0`，客机不重发同一帧；`seq` 单调递增，宿主丢掉跳号的旧帧。
-- **输入**：坐标是虚拟显示像素空间，`kind=pointer` 带 `action`（`down`/`move`/`up`）、`x`、`y`、`button`；`kind=key` 带 `keycode` 与 `down`；`kind=wheel` 带 `x`、`y`、`delta`。代理用 `INJECT_EVENTS` 带 `display_id` 注入。
-- **DPI 与缩放**：宿主窗口缩放时先只改窗口，攒到 100 ms 无变化或尺寸变化超过 10% 再发 `WINDOW_RESIZE`，避免拖动过程中反复重建虚拟显示。
-- **回退**：`WINDOW_CREATE` 失败、`FRAME_POLL` 连续 5 s 无帧、或代理断开，宿主把该应用起回 `Display 0`（现有 `DISPLAY0_ALERT` 机制不变）。
+- **像素格式**：`ImageReader` 的 `RGBA_8888`，内存字节序 R、G、B、A；宿主转成 32 位 DIB（B、G、R、A）直接 `StretchDIBits`。载荷只含 `rect` 覆盖的像素，行宽 `stride` 由客机给出（当前等于 `rect` 宽度 × 4）。
+- **首帧与脏区**：新建或 `WINDOW_RESIZE` 之后第一帧必为整帧；之后按帧累积损坏矩形，能合并成一个包围盒就合并，面积超过整屏 60% 直接发整帧。全静态画面没有新帧，空载不占带宽，也不发“空轮询”。
+- **背压**：宿主窗口不存在或参数非法时回 `accepted:false`，客机丢掉这一帧、等下一帧，不重发旧帧；`seq` 单调递增，宿主丢掉序号不增的旧帧。
+- **输入**：坐标是虚拟显示像素空间（当前 1:1 映射窗口客户区），`kind=pointer` 带 `action`（`down`/`move`/`up`）、`x`、`y`、`button`；`kind=key` 带 Android `keycode` 与 `down`；`kind=wheel` 带 `x`、`y`、Windows 滚轮 `delta`。代理用 `INJECT_EVENTS` + `InputEvent.setDisplayId` 注入；两者都是系统 API，平台签名的代理可反射调用（`ApplicationInfo.isAllowedToUseHiddenApis()` 对平台签名放行）。
+- **DPI 与缩放**：宿主窗口缩放后由 `WM_TIMER` 去抖 150 ms 再发 `WINDOW_RESIZE`；拖动过程中只改窗口，不重建虚拟显示。DPI 目前随窗口尺寸保持创建时的值。
+- **虚拟显示标志**：`VIRTUAL_DISPLAY_FLAG_TRUSTED | SUPPORTS_TOUCH | OWN_CONTENT_ONLY | OWN_FOCUS | STEAL_TOP_FOCUS_DISABLED`，不设 `PUBLIC`（避免 `AUTO_MIRROR` 触发 `CAPTURE_VIDEO_OUTPUT`，也避免镜像主屏）。`OWN_FOCUS` 让虚拟显示保持自己的焦点与触摸模式，主屏被触摸时不会把这里的输入焦点清掉；`STEAL_TOP_FOCUS_DISABLED` 让它只接收带 `display_id` 的定向事件，不抢主屏的 top focus。显示是私有的、owner 为代理 uid；代理持有 `INTERNAL_SYSTEM_WINDOW`，`ActivityTaskSupervisor.isCallerAllowedToLaunchOnDisplay` 因此允许把应用起在上面。
+- **关闭与回退**：用户关闭宿主窗口时，宿主先发 `WINDOW_CLOSE` 再发 `APP_STOP`，避免虚拟显示移除后任务被系统挪回 `Display 0`；`WINDOW_CREATE` 失败或 15 s 内一直没有首帧时，宿主关闭该窗口并把应用重新起回 `Display 0`（现有 `DISPLAY0_ALERT` 机制不变）。
 
 ## 4. 客机组件
 
@@ -131,7 +131,9 @@
 | `V4l2Sink` / `CameraStream` | `V4l2Sink.java`、`CameraStream.java`、`jni/agentbridge.c` | v4l2loopback 输出端：JNI 协商格式并整帧写入；`CameraStream` 驱动 `host` 拉流或 `test` 色条 |
 | `CameraTestReceiver` | `CameraTestReceiver.java` | 在客机 shell 里启停视频流的广播入口，受 `android.permission.DUMP` 保护，用法见类注释 |
 | `Provisioner` | `Provisioner.java` | 首次启动设置默认输入法、通知监听、无障碍、代理 |
-| `WindowHost` | `WindowHost.java` | 多窗口：可信虚拟显示、`ImageReader` 取帧、脏区合并与帧队列、输入注入（[ADR-0022](../adr/0022-per-app-window-frame-transport.md)） |
+| `WindowHost` | `WindowHost.java` | 多窗口会话表：`WINDOW_CREATE`／`RESIZE`／`CLOSE`、`EVENT_POLL` 分发（[ADR-0022](../adr/0022-per-app-window-frame-transport.md)） |
+| `WindowSession` | `WindowSession.java` | 一块可信虚拟显示、`ImageReader` 取帧、脏区合并、帧泵线程 |
+| `InputInjector` | `InputInjector.java` | 反射调用 `InputManager.injectInputEvent`，按 `display_id` 注入指针/滚轮/按键 |
 | `AgentReceiver` | `AgentReceiver.java` | `BOOT_COMPLETED` / 包变更广播入口 |
 | `Json` | `Json.java` | 基于 `org.json` 的收发辅助与转义 |
 
@@ -149,7 +151,10 @@
   `WRITE_SETTINGS` 是 `setSystemLocales` 路径上 `enforceWriteSettingsPermission` 的 app-op 要求，
   缺它表现为"时区生效、语言不生效"（第五批验收第 7、9 项）。
 - 系统应用安装到 `/system/priv-app/OpenWSAAgent/`，平台签名，`android:sharedUserId` 不设；
-  privileged 权限由 `privapp-permissions` 白名单放行。
+  privileged 权限由 `privapp-permissions` 白名单放行。多窗口的两项权限都按签名授予：`INJECT_EVENTS`
+  是 `signature`，`ADD_TRUSTED_DISPLAY` 是 `signature|role`，平台签名直接满足；白名单条目用于把
+  依赖写清楚。平台签名同时让代理豁免非 SDK 接口限制，`InputManager.injectInputEvent` 与
+  `InputEvent.setDisplayId` 才能用反射调用。
 - SELinux：集成时在设备树 `sepolicy/` 里为代理域开放 vsock socket 与剪贴板、设置写入所需的
   权限；开发期在镜像上 `setenforce 0` 验证功能。
 - 调试期可用 `pm install` 安装普通 APK，此时 `WRITE_SECURE_SETTINGS` 等受限，需用控制台
@@ -180,4 +185,4 @@ pwsh guest/agent/make-agent-disk.ps1        # 产物 guest/agent/build/openwsa-a
 7. 系统文件选择器能看到「OpenWSA 共享」，能浏览与读写 `--share` 授权的目录。
 8. `openwsa install <apk>` 经数据通道完成静默安装。
 9. 客机内 `settings get global http_proxy` 与宿主 `PROXY_INFO` 一致（宿主启用代理时）。
-10. 多窗口模式下应用窗口能拖拽缩放、键鼠可交互、关闭后虚拟显示释放；帧流 5 s 无帧时代理应把应用起回 `Display 0`。
+10. 多窗口模式下应用窗口能拖拽缩放、键鼠可交互、关闭后虚拟显示释放；建显失败或 15 s 内没有首帧时，宿主把应用起回 `Display 0` 并留下 `windows.log` 记录。

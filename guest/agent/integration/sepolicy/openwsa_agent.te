@@ -63,3 +63,16 @@ allow openwsa_agent device:dir r_dir_perms;
 # SAF proxy file descriptors are app-data fds served by the framework.
 allow openwsa_agent fuse:fd use;
 allow openwsa_agent app_fuse_file:file { read write getattr };
+
+# Multi-window (ADR-0022): the trusted virtual display is created through
+# DisplayManagerService (`display`) and input is injected through
+# InputManagerService (`input`). Both are app_api_service, so the lookup above
+# already covers them; the explicit finds record the dependency instead of
+# relying on app_api_service's membership staying unchanged.
+allow openwsa_agent display_service:service_manager find;
+allow openwsa_agent input_service:service_manager find;
+
+# ImageReader's BufferQueue is a normal app graphics path; app.te grants
+# gpu_device to appdomain (which this domain joins through app_domain()).
+# Keep it explicit for the same reason as the service finds above.
+allow openwsa_agent gpu_device:chr_file rw_file_perms;

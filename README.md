@@ -19,7 +19,7 @@ M0 与 M1 已完成。M1 在 Intel Arc B390 上验证了 gfxstream 的 Vulkan �
 | WHP 低开销路径 | 合成时钟/定时器与通知端口（doorbell）前移至首发前落地，消除 `no_timer_check` 绕法（[ADR-0020](docs/adr/0020-whp-enlightenment-schedule.md)） |
 | 内存 | 应用模式分层回收（运行期空闲页丢弃降工作集，后台空闲期气球充气还提交内存）；游戏模式固定配额并全量预映射（[ADR-0005](docs/adr/0005-memory-modes.md)） |
 | 内核 | 只内置启动必需的 virtio 驱动，不裁剪内核子系统；固定 android16-6.12；客机侧不做调频、空闲只走 HLT（[ADR-0010](docs/adr/0010-kernel-builtin-scope.md)、[ADR-0011](docs/adr/0011-guest-cpufreq-idle.md)、[ADR-0012](docs/adr/0012-kernel-pin-android16-6-12.md)） |
-| 多窗口 | 每窗口独立 scanout，画面不做编码回传；限制并发窗口数并兜底主屏系统弹窗（[ADR-0015](docs/adr/0015-multi-window-scanout.md)） |
+| 多窗口 | 单窗口默认 gfxstream 直上屏；`--window-mode multi` 下每个应用一个宿主窗口，客机可信虚拟显示 + `ImageReader` 帧回传 + `INJECT_EVENTS`，不依赖运行期新增 scanout（[ADR-0022](docs/adr/0022-per-app-window-frame-transport.md)） |
 | 输入法 | 宿主上屏提交桥（`WM_IME_COMPOSITION` / `WM_IME_CHAR` 经 vsock 提交）加按键直通，不做完整双向 TSF 桥（[ADR-0014](docs/adr/0014-ime-guest-side.md)） |
 | 文件共享 | 经 vsock 控制/数据双通道传输，结合 SAF 与用户态挂载路径，不移植 virtio-fs（[ADR-0013](docs/adr/0013-file-sharing-vsock.md)） |
 | VMM 沙箱 | 进程隔离加受限令牌，性能优先，首发前移除调试版 UCRT 依赖（[ADR-0017](docs/adr/0017-vmm-sandbox-performance.md)） |

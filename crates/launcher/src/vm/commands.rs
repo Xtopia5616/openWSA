@@ -4,18 +4,16 @@
 //! `openwsa install` / `openwsa status` 这类短命令通过它把操作排进 `BridgeState` 的命令队列，
 //! 客机代理用 `CMD_POLL` 取走执行并 `CMD_RESULT` 回报。
 //!
-//! 应用窗口的虚拟显示也在这里分配：`APP_LAUNCH` 没有显式 `display_id` 时，选一个未被占用的
-//! 非 0 显示（上限 `MAX_APP_WINDOWS`），必要时通过 crosvm 控制管道热插一路新显示
-//! （[ADR-0015](../../docs/adr/0015-multi-window-scanout.md)）。
+//! `APP_LAUNCH` 不带 `display_id` 时落在 `Display 0` 主窗口；只有显式 `--display` 才用别的屏。
+//! 多窗口模式下的 `--window` 走另一条路：建宿主窗口并排 `WINDOW_CREATE`，不再热插 scanout
+//! （[ADR-0022](../../docs/adr/0022-per-app-window-frame-transport.md)）。
 
 use std::fs;
 use std::io::BufRead;
 use std::io::BufReader;
 use std::io::Write;
 use std::os::windows::io::RawHandle;
-use std::path::Path;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -114,12 +112,38 @@ fn handle_command_request(line: &str, state: &Mutex<BridgeState>, env: &BridgeEn
             }
             let activity = bridge::extract_json_string(line, "activity").unwrap_or_default();
             let explicit_display = bridge::extract_json_u64(line, "display_id").map(|v| v as u32);
+            let want_window = bridge::extract_json_bool(line, "window").unwrap_or(false);
+            if want_window {
+                let Some(host) = env.windows.clone() else {
+                    return error_response("window_mode_single");
+                };
+                let window_id = match host.create(&package, &activity) {
+                    Ok(id) => id,
+                    Err(err) => return error_response(&format!("window_create:{err}")),
+                };
+                let id = {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.enqueue(HostCommand::WindowCreate {
+                        window_id,
+                        package: package.clone(),
+                        activity,
+                        width: host.width(),
+                        height: host.height(),
+                        dpi: host.dpi(),
+                    })
+                };
+                env.log_line(
+                    "commands.log",
+                    &format!("queue {id} WINDOW_CREATE window={window_id} {package}"),
+                );
+                return format!(
+                    "{{\"ok\":true,\"command_id\":{id},\"window_id\":{window_id},\"display_id\":0}}\n"
+                );
+            }
+            // 单窗口模式（以及多窗口模式下没带 --window 的启动）都落在 Display 0 的主窗口。
+            // 运行期新增 scanout 不再是应用窗口机制（ADR-0022），只有显式 --display 才用别的屏。
+            let display_id = explicit_display.unwrap_or(0);
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            let display_id = match resolve_display(&mut guard, env, &package, explicit_display) {
-                Ok(display) => display,
-                Err(err) => return error_response(&err),
-            };
-            guard.app_display.insert(package.clone(), display_id);
             let id = guard.enqueue(HostCommand::AppLaunch {
                 package,
                 activity,
@@ -137,7 +161,6 @@ fn handle_command_request(line: &str, state: &Mutex<BridgeState>, env: &BridgeEn
                 return error_response("missing_package");
             }
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.app_display.remove(&package);
             let id = guard.enqueue(HostCommand::AppStop {
                 package: package.clone(),
             });
@@ -353,142 +376,6 @@ fn canonical_apk_path(raw: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// 解析应用应该落在哪一路显示：显式指定优先，其次复用应用已有窗口，再按空闲显示分配。
-fn resolve_display(
-    state: &mut BridgeState,
-    env: &BridgeEnv,
-    package: &str,
-    explicit: Option<u32>,
-) -> Result<u32, String> {
-    let (Some(crosvm), Some(control_pipe)) = (env.crosvm.as_ref(), env.control_pipe.as_ref())
-    else {
-        return Err("no_vm_control".to_string());
-    };
-    if let Some(display) = explicit {
-        return Ok(display);
-    }
-    let used = list_display_ids(crosvm, control_pipe)?;
-    if let Some(display) = state.app_display.get(package).copied()
-        && display != 0
-        && used.contains(&display)
-    {
-        return Ok(display);
-    }
-    let display = (1..=bridge::MAX_APP_WINDOWS)
-        .find(|candidate| !used.contains(candidate))
-        .ok_or_else(|| "no_free_display".to_string())?;
-    add_display(
-        crosvm,
-        control_pipe,
-        env.window_width,
-        env.window_height,
-        env.window_dpi,
-    )?;
-    let after = list_display_ids(crosvm, control_pipe)?;
-    if !after.contains(&display) {
-        return Err(format!("display_add_failed:{display}"));
-    }
-    Ok(display)
-}
-
-fn crosvm_control(crosvm: &Path, args: &[String]) -> Result<String, String> {
-    let mut command = Command::new(crosvm);
-    command.args(args);
-    // crosvm.exe 依赖同目录下的 DLL 与 gfxstream 后端；不加 PATH 时
-    // 控制子命令会以 STATUS_DLL_NOT_FOUND 退出且 stderr 为空。
-    if let Some(new_path) = super::build_child_path(crosvm) {
-        command.env("PATH", new_path);
-    }
-    let output = command.output().map_err(|e| format!("crosvm_spawn:{e}"))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        Err(format!(
-            "crosvm_control_failed({}):{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
-}
-
-fn list_display_ids(crosvm: &Path, control_pipe: &str) -> Result<Vec<u32>, String> {
-    let output = crosvm_control(
-        crosvm,
-        &[
-            "gpu".to_string(),
-            "list-displays".to_string(),
-            control_pipe.to_string(),
-        ],
-    )?;
-    Ok(parse_display_ids(&output))
-}
-
-fn add_display(
-    crosvm: &Path,
-    control_pipe: &str,
-    width: u32,
-    height: u32,
-    dpi: u32,
-) -> Result<(), String> {
-    crosvm_control(
-        crosvm,
-        &[
-            "gpu".to_string(),
-            "add-displays".to_string(),
-            control_pipe.to_string(),
-            "--gpu-display".to_string(),
-            format!("mode=windowed[{width},{height}],dpi=[{dpi},{dpi}]"),
-        ],
-    )
-    .map(|_| ())
-}
-
-/// 从 `crosvm gpu list-displays` 的 JSON 输出里取出显示 id。
-pub fn parse_display_ids(json: &str) -> Vec<u32> {
-    let Some(pos) = json.find("\"displays\"") else {
-        return Vec::new();
-    };
-    let rest = &json[pos..];
-    let Some(open) = rest.find('{') else {
-        return Vec::new();
-    };
-    let body = &rest[open + 1..];
-    let mut ids = Vec::new();
-    let mut index = 0;
-    // `displays` 的值是 "id": {…} 的对象；只在顶层取键，值里的对象键忽略。
-    let mut depth = 0usize;
-    let bytes = body.as_bytes();
-    while index < bytes.len() {
-        match bytes[index] {
-            b'{' => {
-                depth += 1;
-                index += 1;
-            }
-            b'}' => {
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
-                index += 1;
-            }
-            b'"' => {
-                let start = index + 1;
-                let Some(end) = body[start..].find('"').map(|offset| start + offset) else {
-                    break;
-                };
-                if depth == 0
-                    && let Ok(id) = body[start..end].parse::<u32>()
-                {
-                    ids.push(id);
-                }
-                index = end + 1;
-            }
-            _ => index += 1,
-        }
-    }
-    ids
-}
-
 /// 向运行中的实例发送一条命令（每条连接一问一答）。
 pub fn send_request(pipe_name: &str, request: &str) -> Result<String, String> {
     let mut pipe = open_client_pipe(pipe_name, true, COMMAND_TIMEOUT, None)
@@ -514,29 +401,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn display_list_parsing_keeps_numeric_keys() {
-        let json = r#"{
-  "displays": {
-    "0": {
-      "mode": { "Windowed": [720, 1080] },
-      "hidden": false,
-      "refresh-rate": 60,
-      "dpi": [280, 280]
-    },
-    "1": {
-      "mode": { "Windowed": [480, 800] },
-      "hidden": false,
-      "refresh-rate": 60,
-      "dpi": [240, 240]
-    }
-  }
-}"#;
-        assert_eq!(parse_display_ids(json), vec![0, 1]);
+    fn app_launch_with_window_queues_window_create() {
+        use super::super::window::WindowHost;
+        let host = WindowHost::new(480, 800, 240, None, true);
+        let env = BridgeEnv::new(None, false, false, Some(host), None);
+        let state = Mutex::new(BridgeState::default());
+        let reply = handle_command_request(
+            "{\"op\":\"APP_LAUNCH\",\"package\":\"com.example\",\"activity\":\"\",\"window\":true}\n",
+            &state,
+            &env,
+        );
+        assert!(reply.contains("\"window_id\":"), "{reply}");
+        assert!(reply.contains("\"command_id\":"), "{reply}");
+        let guard = state.lock().unwrap();
+        assert!(matches!(
+            guard.commands.front().map(|(_, command)| command),
+            Some(HostCommand::WindowCreate { window_id: 1, .. })
+        ));
     }
 
     #[test]
-    fn display_list_parsing_handles_missing_section() {
-        assert!(parse_display_ids("displays updated").is_empty());
+    fn app_launch_with_window_rejects_single_window_mode() {
+        let env = BridgeEnv::for_tests(false);
+        let state = Mutex::new(BridgeState::default());
+        let reply = handle_command_request(
+            "{\"op\":\"APP_LAUNCH\",\"package\":\"com.example\",\"window\":true}\n",
+            &state,
+            &env,
+        );
+        assert!(reply.contains("window_mode_single"), "{reply}");
     }
 
     #[test]

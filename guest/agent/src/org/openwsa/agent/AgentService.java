@@ -27,10 +27,12 @@ public class AgentService extends Service {
     private ClipboardSync clipboard;
     private AppCatalog catalog;
     private Provisioner provisioner;
+    private WindowHost windowHost;
+    private Thread eventThread;
     private boolean reportedApps;
     private long lastStatusMs;
     private long lastProxyMs;
-    private boolean running;
+    private volatile boolean running;
 
     private final BroadcastReceiver packageReceiver = new BroadcastReceiver() {
         @Override
@@ -65,7 +67,8 @@ public class AgentService extends Service {
         thread = new HandlerThread("openwsa-agent");
         thread.start();
         handler = new Handler(thread.getLooper());
-        router = new CommandRouter(this);
+        windowHost = new WindowHost(this);
+        router = new CommandRouter(this, windowHost);
         clipboard = new ClipboardSync(this);
         catalog = new AppCatalog(this);
         provisioner = new Provisioner(this);
@@ -88,17 +91,46 @@ public class AgentService extends Service {
             handler.post(imeLoop);
             handler.post(clipLoop);
             handler.post(statusLoop);
+            startEventLoop();
         }
         return START_STICKY;
+    }
+
+    private void startEventLoop() {
+        eventThread = new Thread(() -> {
+            while (running) {
+                try {
+                    windowHost.pollEvents();
+                } catch (RuntimeException e) {
+                    Log.w(Agent.TAG, "event loop", e);
+                }
+                if (!windowHost.hasWindows()) {
+                    try {
+                        Thread.sleep(500);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                }
+            }
+        }, "openwsa-events");
+        eventThread.setDaemon(true);
+        eventThread.start();
     }
 
     @Override
     public void onDestroy() {
         running = false;
+        if (eventThread != null) {
+            eventThread.interrupt();
+        }
+        if (windowHost != null) {
+            windowHost.closeAll();
+        }
         unregisterReceiver(packageReceiver);
         thread.quitSafely();
         Agent.CONTROL.close();
         Agent.DATA.close();
+        Agent.EVENTS.close();
         super.onDestroy();
     }
 

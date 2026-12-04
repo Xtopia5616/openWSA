@@ -20,6 +20,7 @@ use crate::vm::SettingsConfig;
 use crate::vm::SnapshotConfig;
 use crate::vm::StopConfig;
 use crate::vm::TrayConfig;
+use crate::vm::WindowMode;
 
 pub enum Command {
     Doctor { strict: bool },
@@ -126,6 +127,14 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Command, ParseErr
             "--hugepages" => cfg.hugepages = true,
             "--trim-devices" => cfg.trim_devices = true,
             "--game-mode" => cfg.game_mode = true,
+            "--window-mode" => {
+                let raw = next_value(&mut args, "--window-mode")?;
+                cfg.window_mode =
+                    WindowMode::parse(&raw).ok_or_else(|| ParseError::InvalidValue {
+                        flag: "--window-mode".into(),
+                        reason: format!("支持 single / multi，收到 '{raw}'"),
+                    })?;
+            }
             "--fps" => {
                 let fps = parse_u32(&next_value(&mut args, "--fps")?, "--fps")?;
                 if !(30..=240).contains(&fps) {
@@ -280,6 +289,7 @@ fn parse_app(sub: &str, mut args: impl Iterator<Item = String>) -> Result<Comman
     let mut no_wait = false;
     let mut activity = String::new();
     let mut display_id = None;
+    let mut window = false;
     let mut directory = None;
     let mut positional: Option<String> = None;
     while let Some(arg) = args.next() {
@@ -297,6 +307,7 @@ fn parse_app(sub: &str, mut args: impl Iterator<Item = String>) -> Result<Comman
                     "--display",
                 )?);
             }
+            "--window" if sub == "launch" => window = true,
             "--dir" if sub == "shortcuts" => {
                 directory = Some(PathBuf::from(next_value(&mut args, "--dir")?));
             }
@@ -322,6 +333,7 @@ fn parse_app(sub: &str, mut args: impl Iterator<Item = String>) -> Result<Comman
             package: require("应用包名，例如 com.android.settings")?,
             activity,
             display_id,
+            window,
         },
         "kill" => AppAction::Kill {
             package: require("应用包名")?,
@@ -557,7 +569,8 @@ openwsa — OpenWSA 启动器
   openwsa balloon <MiB|stats>     动态调整气球内存大小或查询统计
   openwsa display <list|add|remove>  管理虚拟显示窗口（Display 0 保留系统弹窗兜底）
   openwsa apps                    列出客机已上报的可启动应用
-  openwsa launch <包名>           在独立窗口启动应用（--activity <类名> --display <ID>）
+  openwsa launch <包名>           在 Display 0 主窗口启动应用（--activity <类名> 指定 Activity，
+                                  --display <ID> 指定其它屏；--window 在多窗口模式下开宿主窗口）
   openwsa kill <包名>             停止应用
   openwsa install <APK 路径>      把宿主上的 APK 传入客机并安装
   openwsa status                  查看客机代理状态与最近命令结果
@@ -600,6 +613,8 @@ run 常用选项:
   --hugepages                     向内核建议大页映射（M5）
   --trim-devices                  裁剪冗余传统 PC 设备（--no-i8042，保留 Cuttlefish hvc）（M5）
   --game-mode                     游戏模式：固定内存、关闭气球回收、高优先级（M7）
+  --window-mode <模式>            single | multi（默认 single；multi 下每个应用一个宿主窗口，
+                                  帧经 vsock 回传，不依赖运行期新增 scanout）
   --fps <30..240>                 显示刷新率（默认 60）
   --keymap <toml>                 挂载并校验 gameDroid 键位映射配置（M7）
   --fair-mode                     强制启用键位公平模式校验（M7）
@@ -724,8 +739,27 @@ mod tests {
                 package: "com.android.settings".into(),
                 activity: ".Settings".into(),
                 display_id: Some(2),
+                window: false,
             }
         );
+    }
+
+    #[test]
+    fn launch_window_and_window_mode_parse() {
+        let Ok(Command::App(cfg)) = parse_args(&["launch", "com.android.settings", "--window"])
+        else {
+            panic!("expected App");
+        };
+        assert!(matches!(cfg.action, AppAction::Launch { window: true, .. }));
+
+        let Ok(Command::Run(run)) = parse_args(&["run", "--window-mode", "multi"]) else {
+            panic!("expected Run");
+        };
+        assert!(run.window_mode.is_multi());
+        assert!(matches!(
+            parse_args(&["run", "--window-mode", "quad"]),
+            Err(ParseError::InvalidValue { flag, .. }) if flag == "--window-mode"
+        ));
     }
 
     #[test]

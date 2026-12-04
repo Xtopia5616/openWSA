@@ -31,6 +31,11 @@
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.INTERNAL_SYSTEM_WINDOW" />
+    <!-- Multi-window: create a trusted virtual display per host window (no MediaProjection
+         consent) and inject pointer/key events into it. Both are platform-granted to the
+         platform-signed agent; the privapp allowlist records them for the image build. -->
+    <uses-permission android:name="android.permission.ADD_TRUSTED_DISPLAY" />
+    <uses-permission android:name="android.permission.INJECT_EVENTS" />
     <uses-permission android:name="android.permission.MANAGE_APP_OPS_MODES" />
     <uses-permission android:name="android.permission.MANAGE_NOTIFICATION_LISTENERS" />
     <!-- First-boot language and time zone from the host (Provisioner.applyRegion). -->

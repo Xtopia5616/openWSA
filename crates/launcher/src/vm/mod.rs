@@ -13,6 +13,7 @@ mod notify;
 mod pipe;
 mod shortcuts;
 pub mod tray;
+mod window;
 
 use std::env;
 use std::fs;
@@ -34,6 +35,7 @@ pub use apps::AppAction;
 pub use apps::AppConfig;
 pub use display::DisplayPreset;
 pub use display::GpuMode;
+pub use window::WindowMode;
 
 static CONTROL_STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
 
@@ -84,6 +86,8 @@ pub struct RunConfig {
     pub trim_devices: bool,
     pub hugepages: bool,
     pub game_mode: bool,
+    /// 单窗口（默认）或多窗口。多窗口下 `openwsa launch --window` 会为每个应用建宿主窗口。
+    pub window_mode: WindowMode,
     pub fps: u32,
     pub keymap: Option<PathBuf>,
     pub fair_mode: bool,
@@ -126,6 +130,7 @@ impl Default for RunConfig {
             trim_devices: false,
             hugepages: false,
             game_mode: false,
+            window_mode: WindowMode::Single,
             fps: 60,
             keymap: None,
             fair_mode: false,
@@ -646,16 +651,32 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
         )
     });
 
+    // 多窗口模式：应用窗口的帧走 vsock 数据通道回传，宿主窗口与 Win32 贴图都由
+    // `vm::window` 负责；单窗口模式不创建它，gfxstream 直上屏的路径一行不改。
+    let windows = cfg.window_mode.is_multi().then(|| {
+        window::WindowHost::new(
+            window::APP_WINDOW_WIDTH,
+            window::APP_WINDOW_HEIGHT,
+            window::APP_WINDOW_DPI,
+            Some(run_dir.clone()),
+            false,
+        )
+    });
+    if cfg.window_mode.is_multi() {
+        println!(
+            "openwsa：多窗口模式（应用窗口 {}x{} @ {} dpi，`openwsa launch <包名> --window`）",
+            window::APP_WINDOW_WIDTH,
+            window::APP_WINDOW_HEIGHT,
+            window::APP_WINDOW_DPI
+        );
+    }
+
     let host_bridge = {
         let env = bridge::BridgeEnv::new(
             Some(run_dir.clone()),
-            Some(crosvm.clone()),
-            Some(control_pipe.clone()),
-            width,
-            height,
-            effective_dpi,
             cfg.clipboard_enabled,
             cfg.host_proxy,
+            windows,
             notify::Notifier::new().map(Arc::new),
         );
         bridge::HostBridge::spawn(
@@ -777,10 +798,11 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
 
     if let Some(secs) = boot_seconds {
         let metrics = format!(
-            "boot_seconds={secs:.3}\nvmm_pid={vmm_pid}\ndisplay={}x{}@{effective_dpi}\ngpu={}\n",
+            "boot_seconds={secs:.3}\nvmm_pid={vmm_pid}\ndisplay={}x{}@{effective_dpi}\ngpu={}\nwindow_mode={}\n",
             width,
             height,
-            cfg.gpu.name()
+            cfg.gpu.name(),
+            cfg.window_mode.name()
         );
         let _ = fs::write(run_dir.join("boot-metrics.txt"), metrics);
     }

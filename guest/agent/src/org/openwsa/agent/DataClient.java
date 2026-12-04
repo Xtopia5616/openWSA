@@ -2,6 +2,7 @@ package org.openwsa.agent;
 
 import android.util.Log;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -109,6 +110,28 @@ final class DataClient {
         try {
             return call(new JSONObject().put("op", "DROP_READ").put("drop_id", dropId)
                     .put("offset", offset).put("len", len), null);
+        } catch (JSONException e) {
+            return new Reply(null, null);
+        }
+    }
+
+    /**
+     * Offers one captured frame (header + payload) to the host. The response's {@code accepted}
+     * says whether the host consumed it; a rejected frame is dropped, never resent.
+     */
+    Reply framePoll(long windowId, long seq, int width, int height, int stride, int x, int y,
+            int rectWidth, int rectHeight, byte[] payload) {
+        try {
+            JSONObject header = new JSONObject()
+                    .put("op", "FRAME_POLL")
+                    .put("window_id", windowId)
+                    .put("seq", seq)
+                    .put("width", width)
+                    .put("height", height)
+                    .put("stride", stride)
+                    .put("rect", new JSONArray().put(x).put(y).put(rectWidth).put(rectHeight))
+                    .put("bytes", payload.length);
+            return call(header, payload);
         } catch (JSONException e) {
             return new Reply(null, null);
         }

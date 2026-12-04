@@ -7,6 +7,8 @@ final class Agent {
     static final String TAG = "OpenWSA";
     static final ControlClient CONTROL = new ControlClient();
     static final DataClient DATA = new DataClient();
+    /** Dedicated long-poll connection for EVENT_POLL; must not block CMD_POLL/IME. */
+    static final ControlClient EVENTS = new ControlClient();
 
     static volatile boolean imeReady;
     static volatile boolean accessibilityReady;

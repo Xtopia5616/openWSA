@@ -1,0 +1,162 @@
+package org.openwsa.agent;
+
+import android.content.Context;
+import android.hardware.display.DisplayManager;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Guest-side window sessions: trusted virtual display per host window, frame queue and input
+ * injection. Protocol: docs/design/guest-agent.md section 3.1.
+ */
+final class WindowHost {
+    private static final String TAG = Agent.TAG;
+
+    private final Context ctx;
+    private final DisplayManager displayManager;
+    private final InputInjector input;
+    private final Map<Long, WindowSession> sessions = new HashMap<>();
+
+    WindowHost(Context ctx) {
+        this.ctx = ctx;
+        displayManager = ctx.getSystemService(DisplayManager.class);
+        InputInjector injector = null;
+        try {
+            injector = new InputInjector(ctx);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Log.w(TAG, "input injector unavailable", e);
+        }
+        input = injector;
+    }
+
+    /**
+     * Creates the virtual display for a host window and returns its display id.
+     *
+     * @throws IllegalStateException with {@code trusted_display_denied} when the platform
+     *     permission or a trusted display is missing.
+     */
+    synchronized int create(long windowId, String packageName, int width, int height, int dpi) {
+        WindowSession old = sessions.remove(windowId);
+        if (old != null) {
+            old.close();
+        }
+        WindowSession session = new WindowSession(ctx, displayManager, windowId,
+                packageName, width, height, dpi);
+        try {
+            int displayId = session.open();
+            sessions.put(windowId, session);
+            return displayId;
+        } catch (SecurityException e) {
+            Log.w(TAG, "trusted display denied", e);
+            session.close();
+            throw new IllegalStateException("trusted_display_denied");
+        } catch (RuntimeException e) {
+            session.close();
+            throw new IllegalStateException("display_create_failed:" + e);
+        }
+    }
+
+    synchronized void resize(long windowId, int width, int height, int dpi) {
+        WindowSession session = sessions.get(windowId);
+        if (session != null) {
+            session.resize(width, height, dpi);
+        }
+    }
+
+    synchronized void close(long windowId) {
+        WindowSession session = sessions.remove(windowId);
+        if (session != null) {
+            session.close();
+            Agent.log("info", "window " + windowId + " closed");
+        }
+    }
+
+    synchronized boolean hasWindows() {
+        return !sessions.isEmpty();
+    }
+
+    /** Long-polls the host for input events and dispatches them to the matching session. */
+    void pollEvents() {
+        boolean active;
+        synchronized (this) {
+            active = !sessions.isEmpty();
+        }
+        JSONObject request = new JSONObject();
+        try {
+            request.put("op", "EVENT_POLL").put("wait_ms", active ? 20 : 0);
+        } catch (JSONException ignored) {
+            return;
+        }
+        JSONObject response = Agent.EVENTS.call(request);
+        if (response == null) {
+            sleep(100);
+            return;
+        }
+        JSONArray events = response.optJSONArray("events");
+        if (events == null) {
+            return;
+        }
+        for (int i = 0; i < events.length(); i++) {
+            JSONObject event = events.optJSONObject(i);
+            if (event != null) {
+                dispatch(event);
+            }
+        }
+    }
+
+    private void dispatch(JSONObject event) {
+        if (input == null) {
+            return;
+        }
+        long windowId = event.optLong("window_id");
+        WindowSession session;
+        synchronized (this) {
+            session = sessions.get(windowId);
+        }
+        if (session == null) {
+            return;
+        }
+        String kind = event.optString("kind");
+        switch (kind) {
+            case "pointer":
+                input.pointer(session.displayId(), event.optString("action"),
+                        (float) event.optDouble("x"), (float) event.optDouble("y"));
+                break;
+            case "key":
+                input.key(session.displayId(), event.optInt("keycode"), event.optBoolean("down"));
+                break;
+            case "wheel":
+                input.wheel(session.displayId(), (float) event.optDouble("x"),
+                        (float) event.optDouble("y"), event.optInt("delta"));
+                break;
+            default:
+                break;
+        }
+    }
+
+    synchronized void closeAll() {
+        List<Long> ids = new ArrayList<>(sessions.keySet());
+        for (Long id : ids) {
+            WindowSession session = sessions.remove(id);
+            if (session != null) {
+                session.close();
+            }
+        }
+    }
+
+    private static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+    }
+}

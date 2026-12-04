@@ -22,20 +22,24 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use super::notify::Notifier;
 use super::pipe::open_client_pipe;
+use super::window::FrameHeader;
+use super::window::WindowHost;
 
 pub const VSOCK_CONTROL_PORT: u32 = 5000;
 pub const VSOCK_DATA_PORT: u32 = 5001;
-pub const MAX_APP_WINDOWS: u32 = 8;
 const MAX_COMMAND_RESULTS: usize = 64;
 
 const MAX_IME_QUEUE: usize = 256;
 const MAX_ALERT_QUEUE: usize = 64;
 const MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// 单帧脏区载荷上限（864x1920 RGBA 约 6.6 MiB，留余量）。
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const CF_UNICODETEXT: u32 = 13;
 const GMEM_MOVEABLE: u32 = 0x0002;
 const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
@@ -336,6 +340,24 @@ pub enum HostCommand {
     },
     LocationClear,
     Display0Focus,
+    /// 多窗口：在客机建一块可信虚拟显示并返回 `display_id`。
+    WindowCreate {
+        window_id: u64,
+        package: String,
+        activity: String,
+        width: u32,
+        height: u32,
+        dpi: u32,
+    },
+    WindowResize {
+        window_id: u64,
+        width: u32,
+        height: u32,
+        dpi: u32,
+    },
+    WindowClose {
+        window_id: u64,
+    },
 }
 
 impl HostCommand {
@@ -349,6 +371,9 @@ impl HostCommand {
             Self::LocationSet { .. } => "LOCATION_SET",
             Self::LocationClear => "LOCATION_CLEAR",
             Self::Display0Focus => "DISPLAY0_FOCUS",
+            Self::WindowCreate { .. } => "WINDOW_CREATE",
+            Self::WindowResize { .. } => "WINDOW_RESIZE",
+            Self::WindowClose { .. } => "WINDOW_CLOSE",
         }
     }
 
@@ -396,6 +421,29 @@ impl HostCommand {
             ),
             Self::LocationClear => format!("{{\"id\":{id},\"op\":\"LOCATION_CLEAR\"}}"),
             Self::Display0Focus => format!("{{\"id\":{id},\"op\":\"DISPLAY0_FOCUS\"}}"),
+            Self::WindowCreate {
+                window_id,
+                package,
+                activity,
+                width,
+                height,
+                dpi,
+            } => format!(
+                "{{\"id\":{id},\"op\":\"WINDOW_CREATE\",\"window_id\":{window_id},\"package\":{},\"activity\":{},\"width\":{width},\"height\":{height},\"dpi\":{dpi}}}",
+                json_escape(package),
+                json_escape(activity)
+            ),
+            Self::WindowResize {
+                window_id,
+                width,
+                height,
+                dpi,
+            } => format!(
+                "{{\"id\":{id},\"op\":\"WINDOW_RESIZE\",\"window_id\":{window_id},\"width\":{width},\"height\":{height},\"dpi\":{dpi}}}"
+            ),
+            Self::WindowClose { window_id } => {
+                format!("{{\"id\":{id},\"op\":\"WINDOW_CLOSE\",\"window_id\":{window_id}}}")
+            }
         }
     }
 }
@@ -447,42 +495,29 @@ const MAX_STAGED_DROPS: usize = 32;
 /// 涉及文件与显示分配的路径会被跳过或返回明确错误。
 pub struct BridgeEnv {
     pub run_dir: Option<PathBuf>,
-    pub crosvm: Option<PathBuf>,
-    pub control_pipe: Option<String>,
-    pub window_width: u32,
-    pub window_height: u32,
-    pub window_dpi: u32,
     pub clipboard_enabled: bool,
     /// 是否把宿主代理下发给客机；关闭时 `PROXY_INFO` 恒为 disabled。
     pub host_proxy: bool,
+    /// `--window-mode multi` 时为宿主窗口管理器；单窗口模式为 `None`。
+    pub windows: Option<Arc<WindowHost>>,
     pub notifier: Option<Arc<Notifier>>,
     pub staged_apk: Mutex<Option<PathBuf>>,
     pub staged_drops: Mutex<(u64, VecDeque<StagedDrop>)>,
 }
 
 impl BridgeEnv {
-    // 九个字段都是 `run` 里现成的独立值，包成中间结构只会多一层搬运。
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         run_dir: Option<PathBuf>,
-        crosvm: Option<PathBuf>,
-        control_pipe: Option<String>,
-        window_width: u32,
-        window_height: u32,
-        window_dpi: u32,
         clipboard_enabled: bool,
         host_proxy: bool,
+        windows: Option<Arc<WindowHost>>,
         notifier: Option<Arc<Notifier>>,
     ) -> Self {
         Self {
             run_dir,
-            crosvm,
-            control_pipe,
-            window_width,
-            window_height,
-            window_dpi,
             clipboard_enabled,
             host_proxy,
+            windows,
             notifier,
             staged_apk: Mutex::new(None),
             staged_drops: Mutex::new((0, VecDeque::new())),
@@ -512,17 +547,7 @@ impl BridgeEnv {
 
     #[cfg(test)]
     pub fn for_tests(clipboard_enabled: bool) -> Self {
-        Self::new(
-            None,
-            None,
-            None,
-            480,
-            800,
-            240,
-            clipboard_enabled,
-            false,
-            None,
-        )
+        Self::new(None, clipboard_enabled, false, None, None)
     }
 
     pub(super) fn log_line(&self, file: &str, line: &str) {
@@ -567,8 +592,6 @@ pub struct BridgeState {
     pub apps: BTreeMap<String, GuestApp>,
     pub notifications: BTreeMap<String, String>,
     pub status: GuestStatus,
-    /// 已经分配到某个窗口显示的应用，避免同一应用重复开窗。
-    pub app_display: BTreeMap<String, u32>,
 }
 
 impl BridgeState {
@@ -789,6 +812,38 @@ pub(super) fn extract_json_bool(line: &str, key: &str) -> Option<bool> {
     } else {
         None
     }
+}
+
+/// 解析数据通道 `FRAME_POLL` 请求头。
+pub(super) fn parse_frame_header(line: &str) -> Option<FrameHeader> {
+    let width = extract_json_u64(line, "width")?;
+    let height = extract_json_u64(line, "height")?;
+    let stride = extract_json_u64(line, "stride")?;
+    if width == 0 || height == 0 || stride == 0 {
+        return None;
+    }
+    Some(FrameHeader {
+        window_id: extract_json_u64(line, "window_id")?,
+        seq: extract_json_u64(line, "seq")?,
+        width: width as u32,
+        height: height as u32,
+        stride: stride as u32,
+        rect: parse_rect(line)?,
+    })
+}
+
+/// 解析 `FRAME_POLL` 头里的 `"rect":[x,y,w,h]`。
+pub(super) fn parse_rect(line: &str) -> Option<[u32; 4]> {
+    let key = "\"rect\"";
+    let pos = line.find(key)? + key.len();
+    let after = line[pos..].find(':')? + pos;
+    let open = line[after..].find('[')? + after;
+    let close = line[open..].find(']')? + open;
+    let values: Vec<u32> = line[open + 1..close]
+        .split(',')
+        .filter_map(|part| part.trim().parse().ok())
+        .collect();
+    (values.len() == 4).then(|| [values[0], values[1], values[2], values[3]])
 }
 
 /// 从 JSON 字符串提取 `"key":["a","b",...]` 里的字符串列表。
@@ -1309,15 +1364,43 @@ pub fn handle_control_request(line: &str, state: &Mutex<BridgeState>, env: &Brid
             let id = extract_json_u64(line, "id").unwrap_or(0);
             let ok = extract_json_bool(line, "ok").unwrap_or(false);
             let error = extract_json_string(line, "error").unwrap_or_default();
+            let window_id = extract_json_u64(line, "window_id");
+            let display_id = extract_json_u64(line, "display_id").map(|v| v as u32);
             state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .record_command_result(id, ok, error.clone());
+            if let (Some(host), Some(window_id)) = (&env.windows, window_id) {
+                host.on_command_result(window_id, ok, display_id, &error);
+            } else if let Some(host) = &env.windows
+                && let Some(window_id) = host.take_launch_window(id)
+            {
+                host.on_launch_result(window_id, ok, &error);
+            }
             env.log_line(
                 "commands.log",
                 &format!("result {id} ok={ok} error={error}"),
             );
             "{\"ok\":true}\n".to_string()
+        }
+        "EVENT_POLL" => {
+            let wait_ms = extract_json_u64(line, "wait_ms").unwrap_or(0).min(50);
+            let has_windows = env.windows.as_ref().is_some_and(|host| host.has_windows());
+            let deadline = Instant::now() + Duration::from_millis(wait_ms);
+            let mut events = Vec::new();
+            loop {
+                if let Some(host) = &env.windows {
+                    events = host.drain_events(64);
+                }
+                if !has_windows {
+                    break;
+                }
+                if !events.is_empty() || Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            format!("{{\"ok\":true,\"events\":[{}]}}\n", events.join(","))
         }
         "APP_REPORT" => {
             let package = extract_json_string(line, "package").unwrap_or_default();
@@ -1624,6 +1707,24 @@ fn handle_data_connection(
                     .min(MAX_CHUNK_BYTES);
                 write_drop_chunk(pipe, env, drop_id, offset, len)?;
             }
+            "FRAME_POLL" => {
+                let bytes = extract_json_u64(&header_line, "bytes").unwrap_or(0) as usize;
+                if bytes > MAX_FRAME_BYTES {
+                    pipe.write_all(b"{\"ok\":false,\"error\":\"frame_too_large\"}\n")?;
+                    pipe.flush()?;
+                    return Ok(());
+                }
+                let mut payload = vec![0u8; bytes];
+                if bytes > 0 {
+                    reader.read_exact(&mut payload)?;
+                }
+                let accepted = match (&env.windows, parse_frame_header(&header_line)) {
+                    (Some(host), Some(header)) => host.accept_frame(&header, &payload),
+                    _ => false,
+                };
+                let response = format!("{{\"ok\":true,\"accepted\":{accepted}}}\n");
+                pipe.write_all(response.as_bytes())?;
+            }
             _ => {
                 let resp = format!(
                     "{{\"ok\":false,\"error\":{}}}\n",
@@ -1805,6 +1906,7 @@ pub struct HostBridge {
     command_pipe: String,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
+    windows: Option<Arc<WindowHost>>,
 }
 
 impl HostBridge {
@@ -1820,6 +1922,9 @@ impl HostBridge {
         let control_pipe = format!(r"\\.\pipe\{host_guid}\vsock-{VSOCK_CONTROL_PORT}");
         let data_pipe = format!(r"\\.\pipe\{host_guid}\vsock-{VSOCK_DATA_PORT}");
         let state = Arc::new(Mutex::new(BridgeState::default()));
+        if let Some(windows) = &env.windows {
+            windows.attach_state(Arc::clone(&state));
+        }
         let env = Arc::new(env);
         let mut threads = Vec::new();
 
@@ -1970,11 +2075,15 @@ impl HostBridge {
             command_pipe,
             stop,
             threads,
+            windows: env.windows.clone(),
         }
     }
 
     pub fn shutdown(self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(windows) = &self.windows {
+            windows.close_all();
+        }
         wake_pipe_accept(&self.ime_pipe);
         wake_pipe_accept(&self.control_pipe);
         wake_pipe_accept(&self.data_pipe);
@@ -2058,6 +2167,40 @@ mod tests {
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "path={bad}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frame_header_parser_reads_geometry_and_rect() {
+        let header = parse_frame_header(
+            "{\"op\":\"FRAME_POLL\",\"window_id\":7,\"seq\":9,\"width\":480,\"height\":800,\"stride\":1920,\"rect\":[1,2,3,4],\"bytes\":12}\n",
+        )
+        .expect("header");
+        assert_eq!(header.window_id, 7);
+        assert_eq!(header.seq, 9);
+        assert_eq!(
+            (header.width, header.height, header.stride),
+            (480, 800, 1920)
+        );
+        assert_eq!(header.rect, [1, 2, 3, 4]);
+        assert!(parse_frame_header("{\"op\":\"FRAME_POLL\"}\n").is_none());
+        assert!(
+            parse_frame_header(
+                "{\"window_id\":1,\"seq\":1,\"width\":0,\"height\":1,\"stride\":4,\"rect\":[0,0,1,1]}\n"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn event_poll_returns_queued_window_input() {
+        let host = WindowHost::new(480, 800, 240, None, true);
+        let window_id = host.create("com.example", "").unwrap();
+        host.push_pointer(window_id, "down", 12, 34, 0);
+        let env = BridgeEnv::new(None, false, false, Some(host), None);
+        let state = Mutex::new(BridgeState::default());
+        let reply = handle_control_request("{\"op\":\"EVENT_POLL\",\"wait_ms\":0}\n", &state, &env);
+        assert!(reply.contains("\"kind\":\"pointer\""), "{reply}");
+        assert!(reply.contains("\"window_id\":1"), "{reply}");
     }
 
     #[test]
