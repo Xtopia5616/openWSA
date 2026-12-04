@@ -47,7 +47,7 @@ console:/ $ grep -c ueventd /odm/etc/fs_config_files
 
 结论：`PRODUCT_COPY_FILES` 里以 `$(TARGET_COPY_OUT_ODM)` 为目的地时，这条规则没有落到分区镜像里，而且不报错。构建期看不到，只能等开机。
 
-改法（已提交）：产品改为**自己拥有** `/vendor/etc/ueventd.rc`。`aosp17.sh stage` 把 AOSP 的 `device/google/cuttlefish/shared/config/ueventd.rc` 与本仓库的规则片段拼成一个文件，`openwsa_x86_64.mk` 把 `device_google_cuttlefish_shared_config_ueventd_rc` 从 `PRODUCT_PACKAGES` 里过滤掉，于是同一个路径只有一条规则；Cuttlefish 的 `/dev/hvc*`、`/dev/dri` 规则随 AOSP 文件原样保留，不存在手抄漂移。预检新增两条断言（模块已过滤、产物包含规则），构建结束后再断言 `vendor/etc/ueventd.rc` 真的带 `/dev/video10 0666`——上一次正是“规则在、文件不在”且无人报错。
+改法（已提交）：产品改为**自己拥有** `/vendor/etc/ueventd.rc`。`aosp17.sh stage` 把 AOSP 的 `device/google/cuttlefish/shared/config/ueventd.rc` 与本仓库的规则片段拼成一个文件，Cuttlefish 那个会装同一路径的模块由 `image/patches/device/google/cuttlefish/0001-*` 从 AOSP 的包列表里去掉（产品 mk 里的 `filter-out` 不生效：继承列表在 `product_config.mk` 里后合并；写到 `BoardConfig.mk` 又会撞 `PRODUCT_PACKAGES` 只读），于是同一个路径只有一条规则；Cuttlefish 的 `/dev/hvc*`、`/dev/dri` 规则随 AOSP 文件原样保留，不存在手抄漂移。预检新增断言（模块已从包列表消失、复制目的地是 vendor、暂存文件带规则），构建结束后再断言 `vendor/etc/ueventd.rc` 真的带 `/dev/video10 0666`——上一次正是“规则在、文件不在”且无人报错。
 
 这条改动随[会话 2](2026-12-04-remaining-build-plan.md)的构建生效；开机判据是 `/dev/video10` 为 `crw-rw-rw- system camera`、`CAMERA_STREAM … --es source test` 返回 `ok`，且 `/dev/hvc2` 等 Cuttlefish 节点的权限没有变化。
 
@@ -72,6 +72,8 @@ am_crash: [771,0,com.android.bluetooth,…,Native crash,Aborted,…] → am_sche
 ```
 
 也就是说：开机默认 `bluetooth_on=1`，Cuttlefish 的 GCE 客机服务又反复去读适配器，`AdapterService` 因此被 bind，HAL 初始化超时后整个进程 abort，system_server 再把它拉起来。开机 90 s 后再 `pm disable com.android.google.gce.gceservice` 并置 `bluetooth_on=0` 没有收敛，且随后控制通道也断了，所以“关掉 gce 的蓝牙查询 + 默认关闭”这条方案还需要在首次开机时验证。
+
+代码侧已经落了一步：把 `def_bluetooth_on` 覆盖成 `false`（`SettingsProvider` 的 overlay），新建 userdata 时 `Settings.Global.BLUETOOTH_ON` 就是 0，适配器不会被使能，APEX 与 `BOOTCLASSPATH` 都不动。剩下的问题是 GCE 的 `GceBluetoothChecker` 在适配器关闭时是否仍会 bind 服务——这要等下一轮全新 userdata 的开机日志才能回答，属于会话 2 的判据。
 
 可选方向（都留给下一轮，不在本地改）：
 
