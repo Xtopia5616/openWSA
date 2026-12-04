@@ -1,10 +1,15 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.openwsa.videotest">
 
-    <!-- 验收工具：在客机里用 MediaCodec 解一段 1080p H.264，报告选了哪个解码器、
-         帧数/尺寸/时间戳/首帧延迟/首帧 Y 平面 CRC。用 `openwsa install` 装进客机，
-         `openwsa launch org.openwsa.videotest` 启动；结果写进应用外部目录并打到
-         logcat（tag OpenWsaVideoTest）。 -->
+    <!-- 验收工具：在客机里用 MediaCodec 解 AVC/HEVC/VP9/AV1（AVC 为 1080p60 Annex-B，
+         其余为 720p30 MP4），逐个候选组件尝试并报告帧数/尺寸/时间戳/首帧延迟/首帧 CRC，
+         组件失败时回退系统软解并记 fallback=true。用 `openwsa install` 装进客机，
+         `openwsa launch org.openwsa.videotest` 启动；结果写进应用外部目录并打到 logcat
+         （tag OpenWsaVideoTest）。user 镜像没有 adb/logcat 回读，所以每个编码的结果同时
+         通过通知发出（title OpenWSAVideoTest，text 与结果行一致），宿主从 notifications.log
+         读取。 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <application android:label="OpenWSA Video Test" android:hasCode="true">
         <activity android:name=".VideoTestActivity" android:exported="true">
             <intent-filter>

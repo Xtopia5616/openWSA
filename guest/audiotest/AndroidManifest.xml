@@ -1,0 +1,22 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.openwsa.audiotest">
+
+    <!-- 验收工具：在客机里用 Java AudioTrack 播 1 s 440 Hz 正弦、用 AudioRecord 从 MIC
+         录 1 s，报告播放进度与录音幅度。客机音频设备由 crosvm 的 virtio-snd 提供，宿主
+         Windows 侧用默认音频设备；这里只走 Java AudioTrack/AudioRecord，不用 OpenSL/AAudio。
+         用 `openwsa install` 装进客机，`openwsa launch org.openwsa.audiotest` 启动；结果写进
+         应用外部目录并打到 logcat（tag OpenWsaAudioTest）。user 镜像没有 adb/logcat 回读，
+         所以结果同时通过通知发出（title OpenWsaAudioTest，text 与结果行一致），宿主从
+         notifications.log 读取。 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application android:label="OpenWSA Audio Test" android:hasCode="true">
+        <activity android:name=".AudioTestActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

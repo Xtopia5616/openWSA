@@ -1,10 +1,13 @@
-# Build the guest video decode acceptance APK (session 4).
+# Build the guest video decode acceptance APK (b12: AVC/HEVC/VP9/AV1).
 #
 #   pwsh guest/videotest/build-videotest.ps1
 #
 # Produces guest/videotest/build/openwsa-videotest.apk. Install it in the guest with
 # `openwsa install <apk>`; it is a normal debug-signed app (the agent installs it with
-# INSTALL_PACKAGES). The sample asset is the same hd60.h264 the host unit tests use.
+# INSTALL_PACKAGES). assets/hd60.h264 is the AVC sample the host unit tests use;
+# assets/hd30.{hevc,vp9,av1}.mp4 are 30-frame 1280x720 clips generated with ffmpeg.
+# Each result is also posted as a notification so the user image can be accepted
+# without adb/logcat.
 $ErrorActionPreference = 'Stop'
 
 $root = $PSScriptRoot
@@ -47,7 +50,7 @@ $aapt2 = Join-Path $buildTools 'aapt2.exe'
 $unsigned = Join-Path $out 'openwsa-videotest-unsigned.apk'
 & $aapt2 link -o $unsigned -I $androidJar --manifest (Join-Path $root 'AndroidManifest.xml') `
     -A (Join-Path $root 'assets') --min-sdk-version 35 --target-sdk-version 35 `
-    --version-code 1 --version-name 0.1.0
+    --version-code 2 --version-name 0.2.0
 if ($LASTEXITCODE -ne 0) { throw 'aapt2 link failed' }
 
 Write-Host '== java classes =='
