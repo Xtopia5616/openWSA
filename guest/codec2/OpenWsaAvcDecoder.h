@@ -25,9 +25,9 @@
 #include <SimpleC2Component.h>
 #include <util/C2InterfaceHelper.h>
 
-namespace android {
+#include "OpenWsaVideoChannel.h"
 
-class OpenWsaVideoChannel;
+namespace android {
 
 /**
  * c2.openwsa.avc.decoder：把 H.264 访问单元经 vsock 5002 交给宿主解码，
