@@ -17,17 +17,21 @@
 # gives device_as_webcam the same attribute for the same neverallow carve-out.
 #
 # That attribute also subtracts the domain from appdomain's generic app-data rules
-# in system/sepolicy/private/app.te, so the agent's own data directory has to be
-# granted back below; device_as_webcam does the same for system_app_data_file.
+# in system/sepolicy/private/app.te, and mlstrustedsubject.te neverallows any
+# mlstrustedsubject domain from touching app_data_file at all (batch 10 preflight:
+# three neverallow failures on the dir/file rules that used to be here). AOSP's
+# DeviceAsWebcam hits the same conflict and labels its data system_app_data_file,
+# which is itself mlstrustedobject; the agent's seapp_contexts entry does the same,
+# so these rules cover SharedPreferences (Provisioner) and its own files.
 type openwsa_agent, domain, coredomain, mlstrustedsubject;
 app_domain(openwsa_agent)
 net_domain(openwsa_agent)
 
-# The agent's seapp_contexts entry labels its data app_data_file. It writes
+# The agent's seapp_contexts entry labels its data system_app_data_file. It writes
 # SharedPreferences (Provisioner) and its own files, so it needs the create rights
 # that mlstrustedsubject removed from the generic appdomain block.
-allow openwsa_agent app_data_file:dir create_dir_perms;
-allow openwsa_agent app_data_file:file create_file_perms;
+allow openwsa_agent system_app_data_file:dir create_dir_perms;
+allow openwsa_agent system_app_data_file:file create_file_perms;
 
 # app_domain() alone does not grant service_manager lookups: the platform grants
 # `app_api_service` find to priv_app_all / platform_app_all explicitly, and a

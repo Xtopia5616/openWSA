@@ -492,10 +492,17 @@ class CameraStreamPolicyTests(unittest.TestCase):
         # carve-out in place, so the domain has to claim the MLS exemption.
         te = self.AGENT_TE.read_text(encoding="utf-8")
         self.assertRegex(te, r"(?m)^type openwsa_agent,[^;]*mlstrustedsubject")
-        # mlstrustedsubject also subtracts appdomain's generic app-data rules, so the
-        # agent's own data directory must be granted back (it writes SharedPreferences).
-        self.assertIn("allow openwsa_agent app_data_file:dir create_dir_perms;", te)
-        self.assertIn("allow openwsa_agent app_data_file:file create_file_perms;", te)
+        # mlstrustedsubject also subtracts appdomain's generic app-data rules, and
+        # private/mlstrustedsubject.te neverallows the domain from touching
+        # app_data_file at all (batch 10 preflight), so the agent's own data is
+        # labelled system_app_data_file — the same choice DeviceAsWebcam makes.
+        self.assertIn("allow openwsa_agent system_app_data_file:dir create_dir_perms;", te)
+        self.assertIn("allow openwsa_agent system_app_data_file:file create_file_perms;", te)
+        seapp = (
+            IMAGE_DIR.parent / "guest/agent/integration/sepolicy/seapp_contexts"
+        ).read_text(encoding="utf-8")
+        self.assertIn("type=system_app_data_file", seapp)
+        self.assertNotIn("type=app_data_file", seapp)
 
     def test_preflight_rejects_a_policy_without_the_mls_exemption(self) -> None:
         # A stale `stage --agent` would silently keep an old domain declaration; fail

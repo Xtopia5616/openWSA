@@ -122,8 +122,14 @@ avc: denied { write } for comm="g.openwsa.agent" name="video10" ...
 
 ```text
 type openwsa_agent, domain, coredomain, mlstrustedsubject;
-allow openwsa_agent app_data_file:dir create_dir_perms;
-allow openwsa_agent app_data_file:file create_file_perms;
+allow openwsa_agent system_app_data_file:dir create_dir_perms;
+allow openwsa_agent system_app_data_file:file create_file_perms;
 ```
 
 `system/sepolicy/private/app.te` 把 `mlstrustedsubject` 的域从 appdomain 的 `app_data_file` 通用规则里减掉了，不补这两行代理就写不了自己的 SharedPreferences；`device_as_webcam` 对 `system_app_data_file` 也是同样的补法。这一改只放松 MLS 级别检查，能碰到哪些类型仍由 allow 规则决定；`image/aosp17.sh preflight` 新增断言，暂存的 `openwsa_agent.te` 缺 `mlstrustedsubject` 或写 allow 时直接失败，`image/tests` 也加了对应用例。开机判据：`setenforce 1` 下 `CAMERA_STREAM … --es source test` 返回 `ok`，且 `dmesg` 无 `avc: denied … video10`。
+
+### 补正（2026-12-04，第十批预检）
+
+第一版把代理的数据目录继续标成 `app_data_file`，只加了上面两条 allow；预检的 `m system_ext_sepolicy.cil` 直接撞上三条 neverallow——`private/mlstrustedsubject.te` 禁止任何带该属性的域碰 `app_data_file`（目录与文件的读写、建删各一条），allow 规则再多也压不过 neverallow。这也解释了 `device_as_webcam` 为什么用 `system_app_data_file`：那个类型本身是 `mlstrustedobject`，不在 neverallow 的范围内。
+
+改法是把代理的 `seapp_contexts` 条目从 `type=app_data_file` 换成 `type=system_app_data_file`（其余字段不变，仍是 `user=_app isPrivApp=true seinfo=platform`），allow 跟着换类型。预检、`b10-build.sh` 与 `image/tests` 里对应的断言同步改成 `system_app_data_file`。开机时要一并看 `/data/data/org.openwsa.agent` 的标签与代理写 SharedPreferences 是否正常——数据目录的类型变了，这是新引入的变量。

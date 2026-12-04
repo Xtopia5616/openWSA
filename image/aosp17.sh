@@ -889,6 +889,11 @@ if [[ $product == "$openwsa_product" ]]; then
             die 'Staged openwsa_agent.te lacks mlstrustedsubject; MLS would deny the /dev/video10 write (batch 9 acceptance).'
         grep -Fq 'allow openwsa_agent video_device:chr_file rw_file_perms;' "$agent_sepolicy" ||
             die 'Staged openwsa_agent.te lacks the video_device write allow (rerun stage --agent).'
+        # mlstrustedsubject domains may not touch app_data_file (neverallow in
+        # private/mlstrustedsubject.te, hit in the batch 10 preflight), so the agent's
+        # data is labelled system_app_data_file and needs its own create rules.
+        grep -Fq 'allow openwsa_agent system_app_data_file:dir create_dir_perms;' "$agent_sepolicy" ||
+            die 'Staged openwsa_agent.te lacks the system_app_data_file create rules (rerun stage --agent).'
     fi
     # Language packs for the first-boot host language (LOCALE_INFO). The default stays en_US.
     product_locales=$(get_build_var PRODUCT_LOCALES)
