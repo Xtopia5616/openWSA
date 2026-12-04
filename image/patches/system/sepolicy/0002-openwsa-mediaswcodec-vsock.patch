@@ -1,0 +1,18 @@
+diff --git a/private/mediaswcodec.te b/private/mediaswcodec.te
+index d06d332..27e634b 100644
+--- a/private/mediaswcodec.te
++++ b/private/mediaswcodec.te
+@@ -15,6 +15,13 @@ hal_client_domain(mediaswcodec, hal_omx)
+ hal_client_domain(mediaswcodec, hal_allocator)
+ hal_client_domain(mediaswcodec, hal_graphics_allocator)
+ 
++# OpenWSA (ADR-0023): the built-in AVC decoder component forwards compressed access
++# units to the host decoder over vsock 5002. domain.te neverallows vsock use outside
++# the AVF domains; unconstrained_vsock_violators is the sanctioned exemption attribute
++# the other out-of-tree vsock clients use.
++typeattribute mediaswcodec unconstrained_vsock_violators;
++allow mediaswcodec self:vsock_socket { create connect read write getattr getopt setopt shutdown };
++
+ # get aac_drc_* properties
+ get_prop(mediaswcodec, aac_drc_prop)
+ 

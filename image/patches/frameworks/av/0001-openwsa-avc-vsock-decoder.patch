@@ -1,0 +1,63 @@
+diff --git a/media/codec2/vndk/C2Store.cpp b/media/codec2/vndk/C2Store.cpp
+index bd4b9356bf..0bc05f7be9 100644
+--- a/media/codec2/vndk/C2Store.cpp
++++ b/media/codec2/vndk/C2Store.cpp
+@@ -1284,6 +1284,8 @@ C2PlatformComponentStore::C2PlatformComponentStore()
+     emplace("libcodec2_soft_av1dec_dav1d.so");
+     emplace("libcodec2_soft_av1enc.so");
+     emplace("libcodec2_soft_avcdec.so");
++    // OpenWSA: our AVC decoder forwards to the host over vsock (ADR-0023).
++    emplace("libcodec2_soft_openwsa_avcdec.so");
+     emplace("libcodec2_soft_avcenc.so");
+     emplace("libcodec2_soft_flacdec.so");
+     emplace("libcodec2_soft_flacenc.so");
+diff --git a/media/libstagefright/data/media_codecs_sw.xml b/media/libstagefright/data/media_codecs_sw.xml
+index e422f9d28c..774065eb2b 100644
+--- a/media/libstagefright/data/media_codecs_sw.xml
++++ b/media/libstagefright/data/media_codecs_sw.xml
+@@ -172,6 +172,19 @@
+             <Feature name="dynamic-color-aspects" />
+             <Attribute name="software-codec" />
+         </MediaCodec>
++        <!-- OpenWSA: H.264 is decoded on the host (ADR-0023). The component sends
++             Annex-B access units over vsock 5002 and copies the NV12 frames back;
++             rank 512 makes apps pick it before the in-process software decoder. If
++             the host has no decoder the component fails to start with C2_NOT_FOUND
++             and the player's candidate list falls back to c2.android.avc.decoder. -->
++        <MediaCodec name="c2.openwsa.avc.decoder" type="video/avc" rank="512">
++            <Limit name="alignment" value="2x2" />
++            <Limit name="block-size" value="16x16" />
++            <Limit name="size" min="2x2" max="3840x2160" />
++            <Limit name="block-count" range="1-34560" />
++            <Limit name="blocks-per-second" range="1-2073600" />
++            <Limit name="bitrate" range="1-48000000" />
++        </MediaCodec>
+         <MediaCodec name="c2.android.hevc.decoder" type="video/hevc" variant="slow-cpu,!slow-cpu">
+             <Alias name="OMX.google.hevc.decoder" />
+             <Limit name="alignment" value="2x2" />
+diff --git a/media/module/codecserviceregistrant/Android.bp b/media/module/codecserviceregistrant/Android.bp
+index 263b626b9e..0461c3ed9f 100644
+--- a/media/module/codecserviceregistrant/Android.bp
++++ b/media/module/codecserviceregistrant/Android.bp
+@@ -24,6 +24,7 @@ cc_defaults {
+         "libcodec2_soft_av1dec_gav1",
+         "libcodec2_soft_av1enc",
+         "libcodec2_soft_avcdec",
++        "libcodec2_soft_openwsa_avcdec",
+         "libcodec2_soft_avcenc",
+         "libcodec2_soft_flacdec",
+         "libcodec2_soft_flacenc",
+diff --git a/services/mediacodec/seccomp_policy/mediaswcodec-x86_64.policy b/services/mediacodec/seccomp_policy/mediaswcodec-x86_64.policy
+index cfaed29d04..58257ae6f9 100644
+--- a/services/mediacodec/seccomp_policy/mediaswcodec-x86_64.policy
++++ b/services/mediacodec/seccomp_policy/mediaswcodec-x86_64.policy
+@@ -13,6 +13,9 @@
+ # limitations under the License.
+ 
+ read: 1
++socket: 1
++connect: 1
++poll: 1
+ prctl: 1
+ openat: 1
+ open: 1
