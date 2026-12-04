@@ -1283,7 +1283,7 @@ if [[ $product == "$openwsa_product" ]]; then
     [[ -f $product_build_prop ]] || die "build.prop missing: $product_build_prop"
     grep -Fq "ro.build.type=$build_variant" "$product_build_prop" ||
         die "build.prop ro.build.type is not $build_variant ($product_build_prop)"
-    product_partition_prop=$OUT_DIR/target/product/$product/product/build.prop
+    product_partition_prop=$OUT_DIR/target/product/$product/product/etc/build.prop
     [[ -f $product_partition_prop ]] ||
         die "product partition build.prop missing: $product_partition_prop"
     grep -Fq 'ro.openwsa.image.version=1.0.0' "$product_partition_prop" ||

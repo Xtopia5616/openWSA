@@ -827,7 +827,7 @@ class FreezeScopeTests(unittest.TestCase):
         # PRODUCT_PRODUCT_PROPERTIES land in the product partition's build.prop, not the
         # system one; a build-end check against system/build.prop aborts a good build
         # (2026-12-05, first b12 user build).
-        self.assertIn("product/build.prop", script)
+        self.assertIn("product/etc/build.prop", script)
         self.assertIn("product_partition_prop", script)
 
     def test_cloud_build_supports_two_variants_from_one_tree(self) -> None:
