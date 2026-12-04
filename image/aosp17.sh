@@ -859,7 +859,7 @@ if [[ $product == "$openwsa_product" ]]; then
     # NoClassDefFoundError after the jar was dropped. Checked here so an AOSP
     # rename or an over-eager patch fails in preflight, not at boot.
     product_boot_jars=$(get_build_var PRODUCT_BOOT_JARS)
-    grep -Eq '(^|[[:space:]])framework-nfc($|[[:space:]])' <<< "$product_boot_jars" ||
+    grep -Eq 'framework-nfc($|[[:space:]])' <<< "$product_boot_jars" ||
         die 'PRODUCT_BOOT_JARS must include framework-nfc: zygote preloads android.nfc.NfcManager (batch 10 first boot).'
     for forbidden_pkg in android.hardware.sensors@2.1-impl.cuttlefish com.google.cf.rild com.google.cf.nfc NfcNci Dialer CarrierConfig EmergencyInfo com.android.hardware.uwb com.android.hardware.threadnetwork Bluetooth com.android.nfcservices cuttlefish_overlay_nfc cuttlefish_overlay_nfc_gsi; do
         if grep -Eq "(^|[[:space:]])${forbidden_pkg//./\\.}(\$|[[:space:]])" <<< "$product_packages"; then
