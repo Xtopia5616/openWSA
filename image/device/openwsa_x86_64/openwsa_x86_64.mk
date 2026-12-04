@@ -139,17 +139,21 @@ $(call inherit-product-if-exists, device/openwsa/openwsa_x86_64/microg/microg-pr
 
 # The AOSP handheld baseline pulls in the NFC stack and the Bluetooth app. A desktop
 # product has neither radio: ADR-0018 keeps phone-only user-space services out of the
-# image. Bluetooth also crash-loops without a host HCI transport (crosvm only wires
-# the virtio-consoles to sinks), so every boot paid an ART abort plus a tombstone every
-# 25 s. Drop both apps after every inherit has been evaluated; the com.android.bt APEX
-# stays because framework-bluetooth.jar is on BOOTCLASSPATH.
+# image. Bluetooth also crash-loops without a host HCI transport (crosvm only wires the
+# virtio-consoles to sinks), so every boot paid an ART abort plus a tombstone every 25 s.
+#
+# This filter only sees packages added by this file: product_config.mk merges the
+# inherited lists after it (see BoardConfig.mk). NfcNci and Bluetooth come from APEXes
+# anyway; cuttlefish_overlay_nfc still ships, and the NFC round has to filter it in
+# BoardConfig.mk the same way the ueventd module is filtered there.
 PRODUCT_PACKAGES := $(filter-out NfcNci cuttlefish_overlay_nfc Bluetooth,$(PRODUCT_PACKAGES))
 
 # The camera DAC rule ships as /vendor/etc/ueventd.rc, which the Cuttlefish vendor image
 # otherwise installs through device_google_cuttlefish_shared_config_ueventd_rc. Two
 # rules for one output path fail the Soong graph, so the product owns the file (aosp17.sh
-# stage composes AOSP's copy with the rule in ueventd.rc) and this module is dropped.
-PRODUCT_PACKAGES := $(filter-out device_google_cuttlefish_shared_config_ueventd_rc,$(PRODUCT_PACKAGES))
+# stage composes AOSP's copy with the rule in ueventd.rc). That module is filtered in
+# BoardConfig.mk, not here: this file is evaluated before product_config.mk merges the
+# inherited package lists, so a filter here would not stick.
 
 # Keep release builds Soong-only when RELEASE_SOONG_ONLY_CUTTLEFISH is enabled.
 ifeq ($(TARGET_PRODUCT),openwsa_x86_64)

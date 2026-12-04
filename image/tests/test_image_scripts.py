@@ -505,9 +505,14 @@ class CameraStreamPolicyTests(unittest.TestCase):
             mk,
         )
         self.assertNotIn("$(TARGET_COPY_OUT_ODM)/etc/ueventd.rc", mk)
+        # The module filter has to live in BoardConfig.mk: product_config.mk merges the
+        # inherited lists after the product makefile is evaluated, so a filter there is a
+        # no-op (batch 9's preflight failed with the module still present).
+        self.assertNotIn("filter-out device_google_cuttlefish_shared_config_ueventd_rc", mk)
+        board = (IMAGE_DIR / "device/openwsa_x86_64/BoardConfig.mk").read_text(encoding="utf-8")
         self.assertIn(
-            "filter-out device_google_cuttlefish_shared_config_ueventd_rc",
-            mk,
+            "PRODUCT_PACKAGES := $(filter-out device_google_cuttlefish_shared_config_ueventd_rc,$(PRODUCT_PACKAGES))",
+            board,
         )
 
     def test_stage_composes_the_aosp_file_with_the_fragment(self) -> None:
