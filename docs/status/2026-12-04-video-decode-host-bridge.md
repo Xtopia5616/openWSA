@@ -30,6 +30,7 @@
 - `cargo clippy --offline --all-targets -- -D warnings` 通过。
 - **正确性对照**：`video probe tiny.h264 --out …` 落盘的 5 帧 NV12 与 `ffmpeg -i tiny.h264 -pix_fmt nv12 -f rawvideo` 的输出**逐字节一致**（5 帧各 6144 字节，差异 0）。
 - 1080p 的输出高度是 **1088**（NV12 对齐），客机组件要按 Codec2 的 `C2StreamPictureSizeInfo` 裁掉多出来的行。
+- **吞吐**：300 帧 1080p H.264（10 s，`bench1080.h264`）用 MF 软解 1.67 s（约 180 fps），0 丢帧。对照同一段码流的 ffmpeg：软解 0.22 s、`-hwaccel qsv` 1.45 s、`-hwaccel d3d11va` 0.80 s——**1080p H.264 上硬解的初始化开销比解码本身还大**。硬解的收益要到 4K/HEVC/AV1 或宿主同时跑别的负载时才显出来，因此"是否真的硬解"的验收要拿 4K/HEVC 样本，不能只看 1080p。
 
 ## 关键发现
 

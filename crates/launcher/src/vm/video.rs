@@ -481,6 +481,11 @@ impl MfVideoDecoder {
         // 有些解码器在真正有帧之前会先回一次 NEED_MORE_INPUT，多试几次再放弃。
         let mut idle = 0;
         loop {
+            // 队列满了就先停下，把已解出的帧交给客机；MFT 的剩余输出下一次继续取，
+            // 不然一次 drain 会把几百帧全推进来、按容量上限丢帧。
+            if self.frames.len() >= MAX_PENDING_FRAMES {
+                break;
+            }
             // SAFETY: 同步 MFT 的 ProcessOutput。
             let produced = unsafe { self.process_output()? };
             if produced {
