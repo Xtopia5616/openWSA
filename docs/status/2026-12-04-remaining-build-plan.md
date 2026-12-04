@@ -36,6 +36,8 @@
 
 两项返工都有明确的“之前错在哪、这次看什么”，判据互不重叠，可以合在同一轮里；任一失败也不影响另一项的结论。
 
+结果见[第九批验收](2026-12-04-image-batch-9-acceptance.md)：蓝牙那一项达标（`bluetooth_on=0`、`State: OFF`、711 s 内无崩溃、tombstones 为空）；摄像头 DAC 达标（`0666`、规则落在 `/vendor/etc/ueventd.rc`），但写入在 Enforcing 下被 MLS 的 `chr_file` 写约束挡住——代理带 app 类别 `s0:c39,c256,c512,c768`，节点是 `s0`，`eq l1 l2` 不成立，allow 规则在也不生效。这条按验收里给的方案 1（在代理的类型声明上加 `mlstrustedsubject`，与 AOSP 的 `device_as_webcam` 同一先例）随下一轮构建修，判据是 `setenforce 1` 下写节点成功且无对应 AVC。NFC 与未计费 Wi-Fi 上报仍未做。
+
 ## 会话 3：多窗口与摄像头加固（约 2 小时实例）
 
 这两项都要新权限或新组件，失败会直接表现为开机异常，因此单独一轮：
