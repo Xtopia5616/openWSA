@@ -1,0 +1,34 @@
+OpenWSA: give the guest agent write access to the v4l2loopback camera node.
+
+The platform-signed agent (org.openwsa.agent) writes frames into /dev/video10 and the
+v4l2 external camera provider reads them back. AOSP creates video nodes as
+0660 system:camera, and Android 9 dropped AID_CAMERA from the permission-to-AID map, so
+the agent cannot open the node with only the CAMERA permission (batch 5 acceptance,
+errno=13). ueventd scans its rule list in reverse, so a later rule for the same node
+wins.
+
+The rule lives in this file rather than in a PRODUCT_COPY_FILES entry: the vendor image
+already installs shared/config/ueventd.rc, and a second rule for the same destination
+fails the Soong graph with "multiple rules generate .../vendor/etc/ueventd.rc".
+Appending here keeps Cuttlefish's /dev/hvc* and /dev/dri permissions intact.
+
+SELinux still restricts writes to openwsa_agent through the neverallow carve-out in
+image/patches/system/sepolicy.
+
+diff --git a/shared/config/ueventd.rc b/shared/config/ueventd.rc
+index 4ab0539..09ee209 100644
+--- a/shared/config/ueventd.rc
++++ b/shared/config/ueventd.rc
+@@ -71,3 +71,12 @@
+ 
+ # v4l2loopback and virtio-media devices
+ /dev/video*   0660 system    camera
++
++# OpenWSA: the platform-signed guest agent writes frames into the v4l2loopback camera
++# node (/dev/video10); the v4l2 external camera provider reads them back. AOSP creates
++# video nodes as 0660 system:camera, and Android 9 dropped AID_CAMERA from the
++# permission-to-AID map, so the agent cannot open the node with only the CAMERA
++# permission (batch 5 acceptance, errno=13). SELinux still restricts writes to
++# openwsa_agent through the neverallow carve-out in image/patches/system/sepolicy.
++# ueventd scans its rule list in reverse, so this last rule wins over /dev/video*.
++/dev/video10    0666    system    camera

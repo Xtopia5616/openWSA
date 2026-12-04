@@ -324,7 +324,6 @@ stage_kernel() {
     local source_dir=$1 kernel_dist=$2 digitalis_dir=${3:-} agent_dir=${4:-} microg_dir=${5:-}
     local stage_root=$source_dir/$openwsa_device_dir
     local tmp_stage release kernel_sha256 gki_count vendor_count expected_count staged_count
-    local ueventd_base ueventd_merged
 
     [[ -d $kernel_dist ]] || die "Kernel dist directory missing: $kernel_dist"
     [[ -f $kernel_dist/bzImage ]] || die "Kernel dist has no bzImage: $kernel_dist"
@@ -362,20 +361,11 @@ stage_kernel() {
     mkdir -p -- "$tmp_stage/kernel/vendor_dlkm"
     cp -a -- "$script_dir/device/openwsa_x86_64/." "$tmp_stage/"
 
-    # /vendor/etc/ueventd.rc belongs to the Cuttlefish vendor image by default. This
-    # product takes that file over (image/patches/device/google/cuttlefish removes the
-    # module from Cuttlefish's package list; a PRODUCT_PACKAGES filter in the product
-    # makefile runs before product_config.mk merges the inherited lists and does not
-    # stick) so the camera's /dev/video10 DAC rule can follow Cuttlefish's `/dev/video*`
-    # rule in the one file ueventd imports. Compose AOSP's file with the fragment here so
-    # the two cannot drift apart; a second copy on /odm never reached the image (batch 8
-    # acceptance: /odm/etc/ueventd.rc absent, /dev/video10 still 0660).
-    ueventd_base=$source_dir/device/google/cuttlefish/shared/config/ueventd.rc
-    [[ -f $ueventd_base ]] ||
-        die "AOSP vendor ueventd.rc missing: $ueventd_base (device/google/cuttlefish not synced?)"
-    ueventd_merged=$(mktemp "${TMPDIR:-/tmp}/openwsa-ueventd.XXXXXX")
-    cat -- "$ueventd_base" "$tmp_stage/ueventd.rc" >"$ueventd_merged"
-    mv -- "$ueventd_merged" "$tmp_stage/ueventd.rc"
+    # The camera DAC rule is not copied into the image: it is appended to Cuttlefish's
+    # shared/config/ueventd.rc by image/patches/device/google/cuttlefish, so the one file
+    # the vendor image already installs carries it. A second PRODUCT_COPY_FILES rule for
+    # vendor/etc/ueventd.rc would give that path two rules and fail the Soong graph, and
+    # a copy addressed to /odm never reached the image at all (batch 8 acceptance).
 
     cp -- "$kernel_dist/bzImage" "$tmp_stage/kernel/kernel-6.12"
     shopt -s nullglob
@@ -867,19 +857,15 @@ if [[ $product == "$openwsa_product" ]]; then
             die "PRODUCT_PACKAGES must not include $forbidden_pkg (ADR-0018)."
         fi
     done
-    # The camera DAC rule owns /vendor/etc/ueventd.rc (aosp17.sh stage composes AOSP's file
-    # with the rule, and image/patches/device/google/cuttlefish drops the Cuttlefish module
-    # that would otherwise install the same path). Both halves are cheap to check here and
-    # expensive to discover after a boot: a leftover module is a Soong graph failure, and a
-    # wrong destination silently loses the rule (batch 8 shipped a 0660 /dev/video10).
-    if grep -Eq '(^|[[:space:]])device_google_cuttlefish_shared_config_ueventd_rc($|[[:space:]])' <<< "$product_packages"; then
-        die 'PRODUCT_PACKAGES must not include device_google_cuttlefish_shared_config_ueventd_rc: the product owns /vendor/etc/ueventd.rc.'
-    fi
-    grep -Fq -- 'device/openwsa/openwsa_x86_64/ueventd.rc:vendor/etc/ueventd.rc' <<< "$product_copy_files" ||
-        die 'PRODUCT_COPY_FILES must install the camera DAC rule to vendor/etc/ueventd.rc.'
+    # The camera DAC rule is patched into the vendor ueventd.rc that Cuttlefish installs.
+    # Check the patched source here: a rule that stops applying, or a file that never
+    # reaches the image, would otherwise only show up after boot as a 0660 /dev/video10
+    # (batch 8 shipped exactly that). The installed file is checked again after the build.
     grep -Eq '^/dev/video10[[:space:]]+0666[[:space:]]+system[[:space:]]+camera' \
-        "$source_dir/$openwsa_device_dir/ueventd.rc" ||
-        die 'The staged ueventd.rc must end with `/dev/video10 0666 system camera`.'
+        "$source_dir/device/google/cuttlefish/shared/config/ueventd.rc" ||
+        die 'Cuttlefish vendor ueventd.rc lacks the /dev/video10 0666 camera rule (image/patches/device/google/cuttlefish).'
+    grep -Eq '^/dev/hvc[0-9]+' "$source_dir/device/google/cuttlefish/shared/config/ueventd.rc" ||
+        die 'Cuttlefish vendor ueventd.rc lost its /dev/hvc* rules (image/patches/device/google/cuttlefish).'
     # Language packs for the first-boot host language (LOCALE_INFO). The default stays en_US.
     product_locales=$(get_build_var PRODUCT_LOCALES)
     [[ ${product_locales%% *} == en_US ]] ||

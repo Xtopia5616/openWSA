@@ -75,12 +75,11 @@ PRODUCT_COPY_FILES += \
 # allow it. SELinux still restricts video_device writes to openwsa_agent through the
 # neverallow carve-out in image/patches/system/sepolicy.
 #
-# The staged ueventd.rc is AOSP's Cuttlefish file with this product's rule appended
-# (`aosp17.sh stage` composes them), and it owns /vendor/etc/ueventd.rc: the Cuttlefish
-# prebuilt_etc module that normally installs that path is filtered out of
-# PRODUCT_PACKAGES below, because two rules for one output path fail the Soong graph.
-PRODUCT_COPY_FILES += \
-    device/openwsa/openwsa_x86_64/ueventd.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc
+# The camera DAC rule is appended to Cuttlefish's vendor ueventd.rc by
+# image/patches/device/google/cuttlefish/0001-*.patch. That file is the one the vendor
+# image already installs; a PRODUCT_COPY_FILES rule for the same destination would give
+# it two rules and fail the Soong graph, and a copy addressed to /odm never reached the
+# image at all (batch 8 acceptance: /odm/etc/ueventd.rc absent, /dev/video10 still 0660).
 
 # Language packs. The host's language is applied at first boot (LOCALE_INFO), which only
 # changes the UI if the framework carries that locale's resources. Product variables from the
@@ -143,18 +142,12 @@ $(call inherit-product-if-exists, device/openwsa/openwsa_x86_64/microg/microg-pr
 # virtio-consoles to sinks), so every boot paid an ART abort plus a tombstone every 25 s.
 #
 # This filter only sees packages added by this file: product_config.mk merges the
-# inherited lists after it (see BoardConfig.mk). NfcNci and Bluetooth come from APEXes
-# anyway; cuttlefish_overlay_nfc still ships, and the NFC round has to filter it in
-# BoardConfig.mk the same way the ueventd module is filtered there.
+# inherited lists after it, and PRODUCT_PACKAGES is read-only in BoardConfig.mk, so a
+# package that comes from an inherited makefile has to be removed by patching that list
+# (see image/patches/device/google/cuttlefish). NfcNci and Bluetooth come from APEXes
+# anyway, so this line is effectively a no-op; cuttlefish_overlay_nfc still ships and the
+# NFC round has to drop it with a patch.
 PRODUCT_PACKAGES := $(filter-out NfcNci cuttlefish_overlay_nfc Bluetooth,$(PRODUCT_PACKAGES))
-
-# The camera DAC rule ships as /vendor/etc/ueventd.rc, which the Cuttlefish vendor image
-# otherwise installs through device_google_cuttlefish_shared_config_ueventd_rc. Two
-# rules for one output path fail the Soong graph, so the product owns the file (aosp17.sh
-# stage composes AOSP's copy with the rule in ueventd.rc) and the module is removed by
-# image/patches/device/google/cuttlefish/0001-*.patch. It cannot be filtered here (the
-# inherited lists are merged after this file is evaluated) and PRODUCT_PACKAGES is
-# read-only in BoardConfig.mk, so patching the AOSP list is the only place that sticks.
 
 # Keep release builds Soong-only when RELEASE_SOONG_ONLY_CUTTLEFISH is enabled.
 ifeq ($(TARGET_PRODUCT),openwsa_x86_64)

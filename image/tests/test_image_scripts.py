@@ -486,43 +486,39 @@ class CameraStreamPolicyTests(unittest.TestCase):
 
     def test_node_mode_lets_the_agent_open_it_without_the_camera_group(self) -> None:
         # SELinux is not enough: the agent has no camera group, so /dev/video10 must
-        # be openable by uid in DAC too (acceptance item 10, errno=13).
-        rc = (IMAGE_DIR / "device/openwsa_x86_64/ueventd.rc").read_text(encoding="utf-8")
-        rules = [line.split() for line in rc.splitlines()
-                 if line.strip() and not line.lstrip().startswith("#")]
-        video = [rule for rule in rules if rule[0] == "/dev/video10"]
-        self.assertEqual(len(video), 1, rules)
-        self.assertEqual(video[0][1], "0666")
-
-    def test_product_owns_the_vendor_ueventd_file(self) -> None:
-        # Cuttlefish's vendor image also installs /vendor/etc/ueventd.rc; a second rule for
-        # that path fails the Soong graph, so the product copies AOSP's staged file with the
-        # rule appended and drops the Cuttlefish module. The rule must not go to /odm: batch
-        # 8 addressed it there and the built odm image never contained it.
-        mk = (IMAGE_DIR / "device/openwsa_x86_64/openwsa_x86_64.mk").read_text(encoding="utf-8")
-        self.assertIn(
-            "device/openwsa/openwsa_x86_64/ueventd.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc",
-            mk,
-        )
-        self.assertNotIn("$(TARGET_COPY_OUT_ODM)/etc/ueventd.rc", mk)
-        # The module is removed by patching the Cuttlefish package list: a filter in the
-        # product makefile runs before the inherited lists merge, and PRODUCT_PACKAGES is
-        # read-only in BoardConfig.mk (batch 9 tried both and both failed).
-        self.assertNotIn("filter-out device_google_cuttlefish_shared_config_ueventd_rc", mk)
-        board = (IMAGE_DIR / "device/openwsa_x86_64/BoardConfig.mk").read_text(encoding="utf-8")
-        self.assertNotIn("PRODUCT_PACKAGES :=", board)
+        # be openable by uid in DAC too (acceptance item 10, errno=13). The rule lives in
+        # the patch that appends it to Cuttlefish's vendor ueventd.rc.
         patch = (
-            IMAGE_DIR / "patches/device/google/cuttlefish/0001-openwsa-owns-vendor-ueventd.patch"
+            IMAGE_DIR / "patches/device/google/cuttlefish/0001-openwsa-camera-video-device.patch"
         ).read_text(encoding="utf-8")
-        self.assertIn("-    device_google_cuttlefish_shared_config_ueventd_rc \\", patch)
+        rules = [line.lstrip("+").split() for line in patch.splitlines()
+                 if line.lstrip("+").startswith("/dev/video10")]
+        self.assertEqual(len(rules), 1, rules)
+        self.assertEqual(rules[0][1], "0666")
 
-    def test_stage_composes_the_aosp_file_with_the_fragment(self) -> None:
-        # The staged ueventd.rc has to be AOSP's rules plus ours, composed at stage time so
-        # an upstream change cannot silently drop the /dev/hvc* or /dev/dri permissions.
+    def test_product_does_not_copy_a_second_ueventd_rc(self) -> None:
+        # Cuttlefish's vendor image installs /vendor/etc/ueventd.rc itself; a second rule
+        # for that path fails the Soong graph. The rule is appended to that file by
+        # image/patches/device/google/cuttlefish instead, and a copy addressed to /odm
+        # never reached the image (batch 8 acceptance).
+        mk = (IMAGE_DIR / "device/openwsa_x86_64/openwsa_x86_64.mk").read_text(encoding="utf-8")
+        self.assertNotIn("openwsa_x86_64/ueventd.rc:", mk)
+        self.assertNotIn("$(TARGET_COPY_OUT_ODM)/etc/ueventd.rc", mk)
+        patch = (
+            IMAGE_DIR / "patches/device/google/cuttlefish/0001-openwsa-camera-video-device.patch"
+        ).read_text(encoding="utf-8")
+        self.assertIn("a/shared/config/ueventd.rc", patch)
+        self.assertIn("+/dev/video10    0666    system    camera", patch)
+
+    def test_preflight_checks_the_patched_vendor_file_and_the_installed_one(self) -> None:
+        # The patch can stop applying, or the file can fail to reach the image; both were
+        # silent until after boot. Check the patched source in preflight and the installed
+        # file at the end of the build.
         script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
         self.assertIn("device/google/cuttlefish/shared/config/ueventd.rc", script)
-        self.assertIn('cat -- "$ueventd_base" "$tmp_stage/ueventd.rc" >"$ueventd_merged"', script)
+        self.assertIn("Cuttlefish vendor ueventd.rc lacks the /dev/video10 0666 camera rule", script)
         self.assertIn("vendor/etc/ueventd.rc in the product out lacks the /dev/video10", script)
+        self.assertNotIn("$tmp_stage/ueventd.rc", script)
 
 
 class CameraBridgeCmdlineTests(unittest.TestCase):
