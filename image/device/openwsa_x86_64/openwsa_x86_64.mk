@@ -151,9 +151,10 @@ PRODUCT_PACKAGES := $(filter-out NfcNci cuttlefish_overlay_nfc Bluetooth,$(PRODU
 # The camera DAC rule ships as /vendor/etc/ueventd.rc, which the Cuttlefish vendor image
 # otherwise installs through device_google_cuttlefish_shared_config_ueventd_rc. Two
 # rules for one output path fail the Soong graph, so the product owns the file (aosp17.sh
-# stage composes AOSP's copy with the rule in ueventd.rc). That module is filtered in
-# BoardConfig.mk, not here: this file is evaluated before product_config.mk merges the
-# inherited package lists, so a filter here would not stick.
+# stage composes AOSP's copy with the rule in ueventd.rc) and the module is removed by
+# image/patches/device/google/cuttlefish/0001-*.patch. It cannot be filtered here (the
+# inherited lists are merged after this file is evaluated) and PRODUCT_PACKAGES is
+# read-only in BoardConfig.mk, so patching the AOSP list is the only place that sticks.
 
 # Keep release builds Soong-only when RELEASE_SOONG_ONLY_CUTTLEFISH is enabled.
 ifeq ($(TARGET_PRODUCT),openwsa_x86_64)

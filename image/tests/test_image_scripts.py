@@ -505,15 +505,16 @@ class CameraStreamPolicyTests(unittest.TestCase):
             mk,
         )
         self.assertNotIn("$(TARGET_COPY_OUT_ODM)/etc/ueventd.rc", mk)
-        # The module filter has to live in BoardConfig.mk: product_config.mk merges the
-        # inherited lists after the product makefile is evaluated, so a filter there is a
-        # no-op (batch 9's preflight failed with the module still present).
+        # The module is removed by patching the Cuttlefish package list: a filter in the
+        # product makefile runs before the inherited lists merge, and PRODUCT_PACKAGES is
+        # read-only in BoardConfig.mk (batch 9 tried both and both failed).
         self.assertNotIn("filter-out device_google_cuttlefish_shared_config_ueventd_rc", mk)
         board = (IMAGE_DIR / "device/openwsa_x86_64/BoardConfig.mk").read_text(encoding="utf-8")
-        self.assertIn(
-            "PRODUCT_PACKAGES := $(filter-out device_google_cuttlefish_shared_config_ueventd_rc,$(PRODUCT_PACKAGES))",
-            board,
-        )
+        self.assertNotIn("PRODUCT_PACKAGES :=", board)
+        patch = (
+            IMAGE_DIR / "patches/device/google/cuttlefish/0001-openwsa-owns-vendor-ueventd.patch"
+        ).read_text(encoding="utf-8")
+        self.assertIn("-    device_google_cuttlefish_shared_config_ueventd_rc \\", patch)
 
     def test_stage_composes_the_aosp_file_with_the_fragment(self) -> None:
         # The staged ueventd.rc has to be AOSP's rules plus ours, composed at stage time so

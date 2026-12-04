@@ -1,0 +1,25 @@
+OpenWSA: the product owns /vendor/etc/ueventd.rc.
+
+`aosp17.sh stage` composes this Cuttlefish file
+(device/google/cuttlefish/shared/config/ueventd.rc) with the camera DAC rule and
+installs the result through PRODUCT_COPY_FILES. Installing the same path from here as
+well gives it two rules and fails the Soong graph with
+"multiple rules generate .../vendor/etc/ueventd.rc".
+
+The package cannot be dropped elsewhere: PRODUCT_PACKAGES in the product makefile is
+evaluated before product_config.mk merges the inherited lists, so a filter there is a
+no-op, and PRODUCT_PACKAGES is read-only in BoardConfig.mk. Patching the AOSP list is
+the place that sticks.
+
+diff --git a/shared/device.mk b/shared/device.mk
+index ae03410..efc7408 100644
+--- a/shared/device.mk
++++ b/shared/device.mk
+@@ -234,7 +234,6 @@ PRODUCT_PACKAGES += \
+     device_google_cuttlefish_shared_config_media_profiles \
+     device_google_cuttlefish_shared_config_media_profiles_vendor \
+     device_google_cuttlefish_shared_config_seriallogging_rc \
+-    device_google_cuttlefish_shared_config_ueventd_rc \
+     device_google_cuttlefish_shared_default_permissions_cuttlefish \
+     device_google_cuttlefish_shared_privapp_permissions_cuttlefish
+ 

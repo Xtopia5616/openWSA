@@ -86,12 +86,3 @@ OPENWSA_AGENT_SEPOLICY := device/openwsa/openwsa_x86_64/agent/sepolicy
 ifneq ($(wildcard $(OPENWSA_AGENT_SEPOLICY)/openwsa_agent.te),)
 SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS += $(OPENWSA_AGENT_SEPOLICY)
 endif
-
-# The camera DAC rule owns /vendor/etc/ueventd.rc (aosp17.sh stage composes AOSP's
-# Cuttlefish file with the rule), so the Cuttlefish prebuilt_etc module that normally
-# installs that path has to go. It cannot be filtered in openwsa_x86_64.mk: that file is
-# evaluated before product_config.mk merges the inherited PRODUCT_PACKAGES lists
-# (envsetup.mk includes product_config.mk at line 351 and board_config.mk at line 367),
-# so a `filter-out` there runs too early and the module comes back with the inherited
-# list. This runs on the merged list; checked with `get_build_var PRODUCT_PACKAGES`.
-PRODUCT_PACKAGES := $(filter-out device_google_cuttlefish_shared_config_ueventd_rc,$(PRODUCT_PACKAGES))
