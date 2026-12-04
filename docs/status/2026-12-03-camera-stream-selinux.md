@@ -46,6 +46,8 @@ allow device_as_webcam video_device:chr_file rw_file_perms;
 
 豁免只对 `openwsa_agent` 一个域生效，该域由 `seapp_contexts` 绑定到 `org.openwsa.agent`，而该应用是平台签名、`system/priv-app`、拥有 `CAMERA` 与定位默认授权。DAC 上 `/dev/video10` 仍是 `0660 system:camera`，代理靠 `CAMERA` 带来的 `camera` 组才能打开。除这一条外没有放松任何 neverallow。
 
+> 更正：这段 DAC 假设后来被第五批实测推翻，节点改为 `0666`；allow 之外还缺一条 MLS 豁免。见下文“选定方案 3”与“第九批补正”。
+
 ## 验收实测（2026-12-03，第四、五批镜像）
 
 上面的 DAC 假设不成立。[镜像验收](2026-12-03-image-batch-5-acceptance.md)实测：`/dev/video10` 为 `crw-rw---- system camera`，`CAMERA` 在代理包里是 `granted=true, flags=[ GRANTED_BY_DEFAULT]`，但代理进程的补充组是
@@ -102,3 +104,26 @@ m system_ext_sepolicy.cil
 
 - `v4l2loopback.exclusive_caps=1` 下，外接摄像头 provider 在代理打开写端后才把它当成采集设备；如果 Camera 应用看不到，先确认 `CAMERA_STREAM` 已启动、再重启相机 provider 或调整 provider 的枚举时机。
 - 代理的 `CAMERA` 默认授权来自 `default-permissions-openwsa-agent.xml`（第四批改动），全新 userdata 才会生效。
+
+## 第九批补正（2026-12-04）：allow 与 DAC 都通了，还差 MLS 豁免
+
+[第九批验收](2026-12-04-image-batch-9-acceptance.md)把 DAC 这一层修好之后，Enforcing 下写节点仍然失败：
+
+```text
+Broadcast completed: result=0, data="v4l2_open:v4l2 open /dev/video10 640x480 failed errno=13"
+avc: denied { write } for comm="g.openwsa.agent" name="video10" ...
+  scontext=u:r:openwsa_agent:s0:c39,c256,c512,c768 tcontext=u:object_r:video_device:s0
+  tclass=chr_file permissive=0
+```
+
+镜像里的 `allow openwsa_agent video_device:chr_file rw_file_perms;` 与 neverallow 豁免都在，挡住它的是平台 MLS 对 `chr_file` 写的约束：`(mlsconstrain (chr_file (write ...)) (or ... (eq l1 l2) ... (eq t1 mlstrustedsubject) ...))`。代理是应用进程，级别带 app 类别（`s0:c39,c256,c512,c768`），`/dev/video10` 是 `s0`，`eq l1 l2` 不成立。
+
+修法照 AOSP 给 `device_as_webcam` 的先例：域声明加 `mlstrustedsubject`，并把被它减掉的 app 数据目录权限补回。
+
+```text
+type openwsa_agent, domain, coredomain, mlstrustedsubject;
+allow openwsa_agent app_data_file:dir create_dir_perms;
+allow openwsa_agent app_data_file:file create_file_perms;
+```
+
+`system/sepolicy/private/app.te` 把 `mlstrustedsubject` 的域从 appdomain 的 `app_data_file` 通用规则里减掉了，不补这两行代理就写不了自己的 SharedPreferences；`device_as_webcam` 对 `system_app_data_file` 也是同样的补法。这一改只放松 MLS 级别检查，能碰到哪些类型仍由 allow 规则决定；`image/aosp17.sh preflight` 新增断言，暂存的 `openwsa_agent.te` 缺 `mlstrustedsubject` 或写 allow 时直接失败，`image/tests` 也加了对应用例。开机判据：`setenforce 1` 下 `CAMERA_STREAM … --es source test` 返回 `ok`，且 `dmesg` 无 `avc: denied … video10`。

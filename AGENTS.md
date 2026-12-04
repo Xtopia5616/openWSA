@@ -53,7 +53,7 @@ m services
 
 在参考机上启动镜像做验收时，客机命令通道是主要的瓶颈：
 
-1. **ttyS0 的命名管道归启动器所有。** `openwsa run` 启动后会连上 8250 串口做启动探测，`tools/m0/console.py` 同一个管道连不进去。要在客机里跑命令，用 `openwsa run --console-script <文件>`：启动完成后把追加到该文件的行写进 ttyS0（每条间隔 1.2 秒），客机输出落在 `<run_dir>/console-input.log`。需要一条不走 8250 的可靠通道时加 `--debug-shell`（virtio-console num=6 / `/dev/hvc5`），客机里 `su 0 sh -c 'setsid sh -c "exec sh </dev/hvc5 >/dev/hvc5 2>&1"' </dev/null` 之后用 `console.py pipeshell`。`--no-boot-probe` 现在不占用串口。
+1. **ttyS0 的命名管道归启动器所有。** `openwsa run` 启动后会连上 8250 串口做启动探测，`tools/m0/console.py` 同一个管道连不进去。要在客机里跑命令，用 `openwsa run --console-script <文件>`：启动完成后把追加到该文件的行写进 ttyS0（每条间隔 1.2 秒），客机输出落在 `<run_dir>/console-input.log`。需要一条不走 8250 的可靠通道时加 `--debug-shell`（virtio-console num=6 / `/dev/hvc5`），客机里 `su 0 sh -c 'setsid sh -c "exec sh </dev/hvc5 >/dev/hvc5 2>&1"' </dev/null` 之后用 `console.py pipeshell`。`--no-boot-probe` 现在不占用串口。把串口让给 `console.py` 后，这个管道只服务一个客户端，而且要尽早连：闲置太久（实测 35 分钟）客机串口输出会把管道写满，`console.py` 的写入直接阻塞；启动后 20 秒内连上即正常。`netshell` 的引导命令先 `setenforce 0`，与 SELinux 相关的判据要在通道里 `setenforce 1` 复测一次。
 2. **8250 输入侧没有流控。** 连续写两行（命令与结束标记）时后一行会整行丢；`console.py` 的 `run` 已改成把命令与结束标记合并成一行发送，并重发缺失的标记。
 3. **一次启动里别堆太多命令。** 实测连续十几条 `dumpsys`/`settings`/`pm` 之后，客机串口会整体静默（读线程仍在读、客机不再输出，`system_server` 与代理仍正常），此时重启实例继续。验收时把命令拆成小批，先取结论性输出再取细节。
 4. **窗口截图**：gfxstream 的窗口用 `CopyFromScreen`（先 `SetWindowPos(HWND_TOPMOST)`）比 `PrintWindow` 可靠；运行久了宿主侧抓图会超时，放在一次性进程里重试。

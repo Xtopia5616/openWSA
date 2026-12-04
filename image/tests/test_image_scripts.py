@@ -484,6 +484,26 @@ class CameraStreamPolicyTests(unittest.TestCase):
         self.assertIn("typeattribute openwsa_agent openwsa_camera_writer_domain;", te)
         self.assertIn("allow openwsa_agent video_device:chr_file rw_file_perms;", te)
 
+    def test_agent_domain_is_mls_trusted_for_the_camera_write(self) -> None:
+        # The allow rule alone is not enough: an app process carries app categories
+        # (s0:c39,...) while /dev/video10 is s0, and plat mls constrains chr_file write
+        # to "eq l1 l2" unless the source is mlstrustedsubject. Batch 9 acceptance
+        # measured errno=13 under Enforcing with both the allow and the neverallow
+        # carve-out in place, so the domain has to claim the MLS exemption.
+        te = self.AGENT_TE.read_text(encoding="utf-8")
+        self.assertRegex(te, r"(?m)^type openwsa_agent,[^;]*mlstrustedsubject")
+        # mlstrustedsubject also subtracts appdomain's generic app-data rules, so the
+        # agent's own data directory must be granted back (it writes SharedPreferences).
+        self.assertIn("allow openwsa_agent app_data_file:dir create_dir_perms;", te)
+        self.assertIn("allow openwsa_agent app_data_file:file create_file_perms;", te)
+
+    def test_preflight_rejects_a_policy_without_the_mls_exemption(self) -> None:
+        # A stale `stage --agent` would silently keep an old domain declaration; fail
+        # in preflight instead of after a full build (batch 9 acceptance).
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        self.assertIn("agent/sepolicy/openwsa_agent.te", script)
+        self.assertIn("Staged openwsa_agent.te lacks mlstrustedsubject", script)
+
     def test_node_mode_lets_the_agent_open_it_without_the_camera_group(self) -> None:
         # SELinux is not enough: the agent has no camera group, so /dev/video10 must
         # be openable by uid in DAC too (acceptance item 10, errno=13). The rule lives in

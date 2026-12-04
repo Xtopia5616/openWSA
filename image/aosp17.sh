@@ -866,6 +866,22 @@ if [[ $product == "$openwsa_product" ]]; then
         die 'Cuttlefish vendor ueventd.rc lacks the /dev/video10 0666 camera rule (image/patches/device/google/cuttlefish).'
     grep -Eq '^/dev/hvc[0-9]+' "$source_dir/device/google/cuttlefish/shared/config/ueventd.rc" ||
         die 'Cuttlefish vendor ueventd.rc lost its /dev/hvc* rules (image/patches/device/google/cuttlefish).'
+    # The camera write needs three things to line up, and batches 8 and 9 each lost one
+    # silently: the node mode (checked above), the neverallow carve-out plus allow rule,
+    # and an MLS exemption. An app process carries app categories (s0:c39,...) while the
+    # node is s0, so plat mls constrains chr_file write to "eq l1 l2" unless the domain is
+    # mlstrustedsubject; without it the write is denied under Enforcing even though the
+    # allow rule exists (batch 9 acceptance: errno=13). Check the staged policy, so a
+    # stale `stage --agent` fails here instead of after a build.
+    agent_sepolicy=$source_dir/$openwsa_device_dir/agent/sepolicy/openwsa_agent.te
+    if [[ -f $source_dir/$openwsa_device_dir/agent/openwsa-agent-prebuilts.mk || -f $agent_sepolicy ]]; then
+        [[ -f $agent_sepolicy ]] ||
+            die "Staged agent sepolicy is missing: $agent_sepolicy (rerun stage --agent)."
+        grep -Eq '^type[[:space:]]+openwsa_agent,[^;]*mlstrustedsubject' "$agent_sepolicy" ||
+            die 'Staged openwsa_agent.te lacks mlstrustedsubject; MLS would deny the /dev/video10 write (batch 9 acceptance).'
+        grep -Fq 'allow openwsa_agent video_device:chr_file rw_file_perms;' "$agent_sepolicy" ||
+            die 'Staged openwsa_agent.te lacks the video_device write allow (rerun stage --agent).'
+    fi
     # Language packs for the first-boot host language (LOCALE_INFO). The default stays en_US.
     product_locales=$(get_build_var PRODUCT_LOCALES)
     [[ ${product_locales%% *} == en_US ]] ||

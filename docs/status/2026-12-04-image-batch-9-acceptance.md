@@ -19,7 +19,7 @@
 
 | 检查 | 结果 | 证据 |
 |---|---|---|
-| 启动 | **通过**。`sys.boot_completed=1`，冷启动 **47.67 s**（第八批 31.0 s，差值见“顺带发现”） | `boot-metrics.txt` |
+| 启动 | **通过**。`sys.boot_completed=1`；首测 47.67 s 是宿主负载偏高的离群值，安静后同一镜像三轮全新 userdata 复测为 **28.87 / 29.30 / 26.81 s** | `boot-metrics.txt` |
 | 默认语区 | **通过**。`system_locales=zh-CN`，首启桌面为中文（“图库”“microG …”） | `shot-home.png`；`ro.product.locale` 仍是镜像默认 `en-US` |
 | 宿主代理默认不同步 | **通过**。`settings get global http_proxy` = `:0` | `probe-all.out` |
 | 联网 | **部分通过**。`eth0` 为 `ETHERNET`、`NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED…`，DNS 与 HTTP 出网可用；Google 的 204 探测在当前 DNS 下解析到被污染地址而失败，能力里没有 `VALIDATED` | `dumpsys connectivity`、`NetworkMonitor/100` |
@@ -78,21 +78,23 @@ allow device_as_webcam video_device:chr_file rw_file_perms;
 
 改法有两条：
 
-1. 照 AOSP 的做法，在 `guest/agent/integration/sepolicy/openwsa_agent.te` 的类型声明上加 `mlstrustedsubject`，其余不动。改动一行，和 neverallow 豁免是同一个先例；代价是这个域整体绕过 MLS 级别约束，实际能碰什么仍由 allow 规则限定。
+1. 照 AOSP 的做法，在 `guest/agent/integration/sepolicy/openwsa_agent.te` 的类型声明上加 `mlstrustedsubject`。改动小，和 neverallow 豁免是同一个先例；代价是这个域整体绕过 MLS 级别约束，实际能碰什么仍由 allow 规则限定。注意这个属性同时会把域从 `app.te` 里 appdomain 的 `app_data_file` 通用规则中减掉，代理自己的数据目录要补回来（`device_as_webcam` 也是这么做的）。
 2. 把写节点挪进独立服务域：init 拉起的小服务负责写帧，代理通过 binder/socket 送帧。安全面最小，但要多一个组件和一层 IPC。
 
 建议先走 1，把 2 留给摄像头方案 2 那一轮评估。
+
+2026-12-04 已按方案 1 改完：`openwsa_agent.te` 的类型声明加上 `mlstrustedsubject`，并把被减掉的 `app_data_file` 目录/文件创建权限补回；`image/aosp17.sh preflight` 增加“暂存策略缺 `mlstrustedsubject` 或缺写 allow 就失败”的断言，`image/tests` 增加对应用例。待下一轮构建验证。
 
 ## 顺带发现
 
 - **GCE 把蓝牙当开机依赖**。`def_bluetooth_on=false` 让适配器保持关闭，GCE 的检查从开机约 67 s 起记 `VIRTUAL_DEVICE_BOOT_PENDING: Bluetooth`，第 10 次后记 `VIRTUAL_DEVICE_BOOT_FAILED: Dependencies not ready after 10 checks: Bluetooth`，`GceBluetoothChecker` 仍每约 5 s 记一次 `Bluetooth disabled with name: OpenWSA x86_64`（711 s 内 145 条）。对直接 crosvm 启动只影响 GCE 自己的上报；将来若改用 Cuttlefish 的 `cvd` 托管，它的 boot status 会一直是 failed，届时要么让 GCE 跳过蓝牙检查，要么给它一个“已关闭”的答复。
 - **permissive 会掩盖 SELinux 判据**。`netshell` 引导命令里先 `setenforce 0`，所以通道里的 `camera stream start: ok` 只证明 DAC 与 IPC 通了；AVC 在 permissive 下仍以 `permissive=1` 记下来，正好是这次定位问题的入口。凡是与 SELinux 相关的验收项，都要在通道里 `setenforce 1` 再测一次。
 - **ttyS0 管道只服务一个客户端，且要早连**。`--no-boot-probe` 之后如果隔太久（本轮有一次隔了 35 分钟）才让 `console.py` 连，串口输出已把管道写满，`con.send` 直接阻塞；重启实例、启动后 20 s 内连上就正常。
-- **`ime_ready` 一直是 false**。13 分钟时 `openwsa status` 仍报 `ime_ready:false`（`accessibility`、`notification` 都是 true），但 `openwsa ime` 返回成功并投递了字符。第八批记录的是 true，待查是状态位上报条件变了还是本轮没触发。
-- **冷启动 47.67 s 比第八批 31.0 s 慢 16 s**。两轮都是全新 userdata，GCE 的蓝牙检查发生在 `boot_completed` 之后，不解释这段差值。本轮只测了一次，下一轮在同一宿主上连测三次再下结论。
+- **`ime_ready` 一直是 false**。13 分钟时 `openwsa status` 仍报 `ime_ready:false`（`accessibility`、`notification` 都是 true），但 `openwsa ime` 返回成功。代码里这个位只在 `ImeService.onCreate()` 置 true（`guest/agent/src/org/openwsa/agent/ImeService.java:22`），false 只说明输入法服务还没被创建；本轮没有让任何文本框取得焦点，不能按回归处理。`openwsa ime` 的成功只代表宿主侧把文本投递进了队列，不等于上屏。下一轮补一次“聚焦输入框 → `ime_ready` 变 true → 文本真的出现在光标处”的实测。
+- **冷启动 47.67 s 是离群值**。首测之后在安静宿主上用同一镜像、全新 userdata 连测三轮，`boot_seconds` 为 28.87 / 29.30 / 26.81 s，与第八批的 31.0 s 同量级。首测那轮同时在做 WSL 导出与磁盘写入，慢的 16 s 来自宿主负载，不是镜像回归。
 
 ## 下一步
 
-- 摄像头写入按上面方案 1（`mlstrustedsubject`，与 AOSP 的 `device_as_webcam` 一致）打补丁，随下一轮构建；判据是 `setenforce 1` 下 `CAMERA_STREAM … --es source test` 返回 `ok`，且 `dmesg` 无 `avc: denied … video10`。
+- 摄像头写入的 `mlstrustedsubject` 改动随下一轮构建生效；判据是 `setenforce 1` 下 `CAMERA_STREAM … --es source test` 返回 `ok`，且 `dmesg` 无 `avc: denied … video10`。
 - NFC 清理仍按[排期](2026-12-04-remaining-build-plan.md)留在会话 2/3。
-- 冷启动时间复测，并确认 `ime_ready` 的上报条件。
+- 补一次 IME 聚焦实测：文本框取得焦点后 `ime_ready` 应变 true，`openwsa ime` 的文本要真的上屏。

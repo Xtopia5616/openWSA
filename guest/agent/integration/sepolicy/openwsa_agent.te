@@ -8,9 +8,26 @@
 # (build/soong/fsgen treble_labeling_tests) requires its domain to be coredomain;
 # without the attribute the image build fails with "All platform apps must be
 # labeled with a coredomain type".
-type openwsa_agent, domain, coredomain;
+#
+# mlstrustedsubject is required for the camera node: an app process carries app
+# categories (e.g. s0:c39,c256,c512,c768) while /dev/video10 is s0, and platform
+# MLS constrains chr_file write to "eq l1 l2" unless the source is exempt. With
+# only an allow rule, writing the node is denied under Enforcing (batch 9
+# acceptance: errno=13 with "avc: denied { write } ... tclass=chr_file"). AOSP
+# gives device_as_webcam the same attribute for the same neverallow carve-out.
+#
+# That attribute also subtracts the domain from appdomain's generic app-data rules
+# in system/sepolicy/private/app.te, so the agent's own data directory has to be
+# granted back below; device_as_webcam does the same for system_app_data_file.
+type openwsa_agent, domain, coredomain, mlstrustedsubject;
 app_domain(openwsa_agent)
 net_domain(openwsa_agent)
+
+# The agent's seapp_contexts entry labels its data app_data_file. It writes
+# SharedPreferences (Provisioner) and its own files, so it needs the create rights
+# that mlstrustedsubject removed from the generic appdomain block.
+allow openwsa_agent app_data_file:dir create_dir_perms;
+allow openwsa_agent app_data_file:file create_file_perms;
 
 # app_domain() alone does not grant service_manager lookups: the platform grants
 # `app_api_service` find to priv_app_all / platform_app_all explicitly, and a
@@ -34,8 +51,10 @@ allow openwsa_agent self:vsock_socket { create connect read write getattr getopt
 # service. The same exception is applied to this agent by
 # image/patches/system/sepolicy/0001-openwsa-agent-video-device.patch, which adds
 # the public attribute and subtracts it from the neverallow; the typeattribute
-# below opts the agent into it. DAC access comes from the `camera` group the
-# CAMERA permission grants (ueventd: /dev/video* 0660 system camera).
+# below opts the agent into it. DAC is handled by the vendor ueventd.rc patch:
+# the node is 0666 because the agent is not in the `camera` group (Android 9
+# dropped AID_CAMERA from the permission-to-AID map). The MLS level mismatch is
+# handled by mlstrustedsubject on the domain, declared above.
 typeattribute openwsa_agent openwsa_camera_writer_domain;
 
 allow openwsa_agent video_device:chr_file rw_file_perms;
