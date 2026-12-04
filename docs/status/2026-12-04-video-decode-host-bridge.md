@@ -20,10 +20,10 @@
 [{"name":"Microsoft H264 Video Decoder MFT","hardware":false}]
 
 > openwsa video probe crates\launcher\tests\data\tiny.h264
-{"codec":"avc","hardware":false,"mft":"Microsoft H264 Video Decoder MFT","width":64,"height":64,"frames":5,"elapsed_ms":162,"dropped":0}
+{"codec":"avc","hardware":false,"mft":"Microsoft H264 Video Decoder MFT","width":64,"height":64,"frames":5,"elapsed_ms":143,"dropped":0}
 
 > openwsa video probe .artifacts\hd1080.h264   # 10 帧 1920×1080，实测用样本
-{"codec":"avc","hardware":false,"mft":"Microsoft H264 Video Decoder MFT","width":1920,"height":1088,"frames":10,"elapsed_ms":182,"dropped":0}
+{"codec":"avc","hardware":false,"mft":"Microsoft H264 Video Decoder MFT","width":1920,"height":1088,"frames":10,"elapsed_ms":478,"dropped":0}
 ```
 
 - `cargo test --offline`：**90 项通过**，其中 `vm::video` 五项——访问单元切分（5 帧切成 5 段、每段一个 `first_mb_in_slice=0`）、MFT 枚举非空、真实解码 5 帧到 NV12（校验 `stride×64×3/2` 与亮度方差）、经命名管道跑完整 `VIDEO_*` 协议。
