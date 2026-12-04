@@ -1,1 +1,1 @@
-user=_app isPrivApp=true seinfo=platform name=org.openwsa.agent domain=openwsa_agent type=system_app_data_file levelFrom=all
+user=_app isPrivApp=true seinfo=platform name=org.openwsa.agent domain=openwsa_agent type=app_data_file levelFrom=none

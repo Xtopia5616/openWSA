@@ -876,24 +876,28 @@ if [[ $product == "$openwsa_product" ]]; then
         die 'Cuttlefish vendor ueventd.rc lost its /dev/hvc* rules (image/patches/device/google/cuttlefish).'
     # The camera write needs three things to line up, and batches 8 and 9 each lost one
     # silently: the node mode (checked above), the neverallow carve-out plus allow rule,
-    # and an MLS exemption. An app process carries app categories (s0:c39,...) while the
-    # node is s0, so plat mls constrains chr_file write to "eq l1 l2" unless the domain is
-    # mlstrustedsubject; without it the write is denied under Enforcing even though the
-    # allow rule exists (batch 9 acceptance: errno=13). Check the staged policy, so a
-    # stale `stage --agent` fails here instead of after a build.
+    # and an MLS level match. An app process normally carries app categories (s0:c39,...)
+    # while the node is s0, and plat mls constrains chr_file write to "eq l1 l2", so the
+    # write is denied under Enforcing even with the allow rule (batch 9: errno=13). The
+    # agent's seapp_contexts runs it at levelFrom=none (s0) so the equality holds; the
+    # mlstrustedsubject exemption is *not* usable because private/mlstrustedsubject.te
+    # neverallows that domain from touching app_data_file at all (batch 10 preflight).
+    # Check the staged policy and seapp_contexts, so a stale `stage --agent` fails here
+    # instead of after a build.
     agent_sepolicy=$source_dir/$openwsa_device_dir/agent/sepolicy/openwsa_agent.te
+    agent_seapp=$source_dir/$openwsa_device_dir/agent/sepolicy/seapp_contexts
     if [[ -f $source_dir/$openwsa_device_dir/agent/openwsa-agent-prebuilts.mk || -f $agent_sepolicy ]]; then
         [[ -f $agent_sepolicy ]] ||
             die "Staged agent sepolicy is missing: $agent_sepolicy (rerun stage --agent)."
-        grep -Eq '^type[[:space:]]+openwsa_agent,[^;]*mlstrustedsubject' "$agent_sepolicy" ||
-            die 'Staged openwsa_agent.te lacks mlstrustedsubject; MLS would deny the /dev/video10 write (batch 9 acceptance).'
+        if grep -Eq '^type[[:space:]]+openwsa_agent,[^;]*mlstrustedsubject' "$agent_sepolicy"; then
+            die 'Staged openwsa_agent.te still carries mlstrustedsubject; private/mlstrustedsubject.te neverallows app_data_file access and the policy compile will fail.'
+        fi
         grep -Fq 'allow openwsa_agent video_device:chr_file rw_file_perms;' "$agent_sepolicy" ||
             die 'Staged openwsa_agent.te lacks the video_device write allow (rerun stage --agent).'
-        # mlstrustedsubject domains may not touch app_data_file (neverallow in
-        # private/mlstrustedsubject.te, hit in the batch 10 preflight), so the agent's
-        # data is labelled system_app_data_file and needs its own create rules.
-        grep -Fq 'allow openwsa_agent system_app_data_file:dir create_dir_perms;' "$agent_sepolicy" ||
-            die 'Staged openwsa_agent.te lacks the system_app_data_file create rules (rerun stage --agent).'
+        [[ -f $agent_seapp ]] ||
+            die "Staged agent seapp_contexts is missing: $agent_seapp (rerun stage --agent)."
+        grep -Eq '^user=_app.*name=org\.openwsa\.agent.*levelFrom=none' "$agent_seapp" ||
+            die 'Staged seapp_contexts must run the agent at levelFrom=none; otherwise MLS denies the /dev/video10 write (batch 9 acceptance).'
     fi
     # Language packs for the first-boot host language (LOCALE_INFO). The default stays en_US.
     product_locales=$(get_build_var PRODUCT_LOCALES)

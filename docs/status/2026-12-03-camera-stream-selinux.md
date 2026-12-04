@@ -128,8 +128,10 @@ allow openwsa_agent system_app_data_file:file create_file_perms;
 
 `system/sepolicy/private/app.te` 把 `mlstrustedsubject` 的域从 appdomain 的 `app_data_file` 通用规则里减掉了，不补这两行代理就写不了自己的 SharedPreferences；`device_as_webcam` 对 `system_app_data_file` 也是同样的补法。这一改只放松 MLS 级别检查，能碰到哪些类型仍由 allow 规则决定；`image/aosp17.sh preflight` 新增断言，暂存的 `openwsa_agent.te` 缺 `mlstrustedsubject` 或写 allow 时直接失败，`image/tests` 也加了对应用例。开机判据：`setenforce 1` 下 `CAMERA_STREAM … --es source test` 返回 `ok`，且 `dmesg` 无 `avc: denied … video10`。
 
-### 补正（2026-12-04，第十批预检）
+### 补正（2026-12-04，第十批预检与两次构建）
 
-第一版把代理的数据目录继续标成 `app_data_file`，只加了上面两条 allow；预检的 `m system_ext_sepolicy.cil` 直接撞上三条 neverallow——`private/mlstrustedsubject.te` 禁止任何带该属性的域碰 `app_data_file`（目录与文件的读写、建删各一条），allow 规则再多也压不过 neverallow。这也解释了 `device_as_webcam` 为什么用 `system_app_data_file`：那个类型本身是 `mlstrustedobject`，不在 neverallow 的范围内。
+第一版照 `device_as_webcam` 申请 MLS 豁免（域加 `mlstrustedsubject`，并把被减掉的 app 数据目录创建权限补回）。预检的 `m system_ext_sepolicy.cil` 直接撞上三条 neverallow：`private/mlstrustedsubject.te` 禁止任何带该属性的域访问 `app_data_file`（目录读查、目录写、文件创建各一条），allow 再多也压不过 neverallow。
 
-改法是把代理的 `seapp_contexts` 条目从 `type=app_data_file` 换成 `type=system_app_data_file`（其余字段不变，仍是 `user=_app isPrivApp=true seinfo=platform`），allow 跟着换类型。预检、`b10-build.sh` 与 `image/tests` 里对应的断言同步改成 `system_app_data_file`。开机时要一并看 `/data/data/org.openwsa.agent` 的标签与代理写 SharedPreferences 是否正常——数据目录的类型变了，这是新引入的变量。
+第二版改用 `device_as_webcam` 的数据类型 `system_app_data_file`。构建跑到 51% 被 `checkseapp` 拦下：`neverallow user=((?!system).)* type=system_app_data_file`——这个类型只允许 `user=system`（uid 1000）使用，代理是 `_app` uid，不满足。
+
+最终改法不申请豁免，而是让级别相等：`seapp_contexts` 把代理的 `levelFrom` 设成 `none`，进程与数据目录都在 `s0`，`/dev/video10` 也是 `s0`，`chr_file` 写的 `eq l1 l2` 自然成立。域属性与数据目录类型都回到普通 app（`type=app_data_file`，不要再写 `mlstrustedsubject`，也不要 `system_app_data_file`）。代价是代理不再带 app 类别：它读不到别的应用的数据（那些仍是 `s0:c…`），自己的数据目录仍由 DAC `0700` 与类型规则保护。`image/aosp17.sh` 预检现在要求暂存的 `openwsa_agent.te` 没有 `mlstrustedsubject`、`seapp_contexts` 是 `levelFrom=none`，`b10-build.sh` 与 `image/tests` 同步。
