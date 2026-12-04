@@ -442,6 +442,10 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(tags["def_stay_on_while_plugged_in"], "bool")
         self.assertEqual(root.find("bool[@name='def_stay_on_while_plugged_in']").text, "true")
         self.assertEqual(tags["def_screen_off_timeout"], "integer")
+        # Android 17 defaults this to true; with no HCI transport the adapter enable
+        # starts a droid.bluetooth abort loop every ~25 s.
+        self.assertEqual(tags["def_bluetooth_on"], "bool")
+        self.assertEqual(root.find("bool[@name='def_bluetooth_on']").text, "false")
 
     def test_preflight_overlay_paths_mirror_the_overlay_tree(self) -> None:
         # PRODUCT_PACKAGE_OVERLAYS maps overlay/<path> onto <source>/<path>, so a

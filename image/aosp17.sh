@@ -899,6 +899,7 @@ frameworks/base/core/res/res/values/config.xml bool config_canInternalDisplayHos
 frameworks/base/core/res/res/values/config.xml bool config_isDesktopModeSupported
 frameworks/base/packages/SettingsProvider/res/values/defaults.xml bool def_stay_on_while_plugged_in
 frameworks/base/packages/SettingsProvider/res/values/defaults.xml integer def_screen_off_timeout
+frameworks/base/packages/SettingsProvider/res/values/defaults.xml bool def_bluetooth_on
 OVERLAYS
     # A signature|privileged permission missing from the privapp allowlist crashes
     # system_server during systemReady (tested in the M3 agent bring-up). The agent's

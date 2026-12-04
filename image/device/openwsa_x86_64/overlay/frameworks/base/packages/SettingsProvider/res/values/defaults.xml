@@ -11,8 +11,18 @@
   ? 1 : 0` 写入，所以它是 bool，只能得到 1（BATTERY_PLUGGED_AC）。给同名资源写 integer
   不会报错，却是另一个资源，不起作用。
   def_screen_off_timeout 是 integer（毫秒）。
+
+  def_bluetooth_on：Android 17 的框架默认值是 **true**（frameworks/base/packages/
+  SettingsProvider/res/values/defaults.xml）。DatabaseHelper 把它写进
+  Settings.Global.BLUETOOTH_ON，BluetoothManagerService 在 onBootPhase 看到 1 就直接
+  启动适配器。这台桌面机没有 HCI 传输层，适配器启用后 droid.bluetooth 等 HAL 初始化
+  20 秒、判定失败并以 SIGABRT 结束，约每 25 秒一轮，每轮留一个 tombstone。应用本身来自
+  com.android.bt APEX（framework-bluetooth.jar 在 BOOTCLASSPATH 上），过滤
+  PRODUCT_PACKAGES 去不掉，所以关掉“开机自动启用”这个默认值，APEX 与类路径都保持原样。
+  只在新建 userdata 时生效；已有 userdata 需要 `settings put global bluetooth_on 0`。
 -->
 <resources>
     <bool name="def_stay_on_while_plugged_in">true</bool>
     <integer name="def_screen_off_timeout">1800000</integer>
+    <bool name="def_bluetooth_on">false</bool>
 </resources>
