@@ -9,8 +9,11 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Environment;
+import android.os.IBinder;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.util.Log;
+import android.view.Display;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -22,6 +25,12 @@ import java.lang.reflect.Method;
 
 /** Executes host commands delivered through CMD_POLL and reports results. */
 final class CommandRouter {
+    /**
+     * {@code Settings.Secure.DISPLAY_DENSITY_FORCED}, the same setting {@code wm density} writes.
+     * It is a hidden Settings field (not in the public SDK stubs), so name it as a literal.
+     */
+    private static final String DISPLAY_DENSITY_FORCED = "display_density_forced";
+
     private final Context ctx;
     private final ApkInstaller installer;
     private final LocationBridge location;
@@ -126,6 +135,9 @@ final class CommandRouter {
                 case "DISPLAY0_FOCUS":
                     error = focusDisplay0();
                     break;
+                case "DISPLAY_DENSITY":
+                    error = setDisplayDensity(cmd.optInt("density", 0));
+                    break;
                 default:
                     error = "unknown_op:" + op;
             }
@@ -209,6 +221,63 @@ final class CommandRouter {
         opts.setLaunchDisplayId(0);
         ctx.startActivity(home, opts.toBundle());
         return null;
+    }
+
+    /**
+     * Dynamic density for the main display, the same effect as {@code wm density <d>}:
+     * {@code Settings.Secure.DISPLAY_DENSITY_FORCED} is the saved value (WindowManagerService
+     * applies it at boot / display re-init), so persist it first and then apply it to the live
+     * display through {@code IWindowManager.setForcedDisplayDensityForUser} — exactly what
+     * {@code wm density} does (and it also writes the setting). {@code user} images have no
+     * serial shell and no {@code su}, so this command is the only DPI path there. The agent is
+     * platform-signed and hidden-API exempt (it reflectively injects input events already), and
+     * {@code WRITE_SECURE_SETTINGS} is both the privileged-granted permission here and the check
+     * WindowManagerService makes. Returns null on success, an error code otherwise.
+     */
+    private String setDisplayDensity(int density) {
+        if (density <= 0) {
+            return "invalid_density";
+        }
+        boolean saved = false;
+        try {
+            Settings.Secure.putInt(ctx.getContentResolver(), DISPLAY_DENSITY_FORCED, density);
+            saved = true;
+        } catch (RuntimeException e) {
+            Log.w(Agent.TAG, "cannot persist display density: " + e);
+        }
+        String liveError = applyDisplayDensityLive(density);
+        if (liveError == null) {
+            return null;
+        }
+        // The value is saved and takes effect on the next boot, but the current session did not
+        // change; say so instead of reporting a success the host cannot see.
+        return saved ? liveError + ":saved_until_reboot" : liveError;
+    }
+
+    private String applyDisplayDensityLive(int density) {
+        try {
+            Object binder = Class.forName("android.os.ServiceManager")
+                    .getMethod("getService", String.class).invoke(null, "window");
+            if (binder == null) {
+                return "display_density_no_window_service";
+            }
+            Object windowManager = Class.forName("android.view.IWindowManager$Stub")
+                    .getMethod("asInterface", IBinder.class).invoke(null, binder);
+            Method setDensity = Class.forName("android.view.IWindowManager")
+                    .getMethod("setForcedDisplayDensityForUser",
+                            int.class, int.class, int.class);
+            // UserHandle.USER_CURRENT (hidden constant; -2) resolves to the current user.
+            setDensity.invoke(windowManager, Display.DEFAULT_DISPLAY, density, -2);
+            Agent.log("info", "display density forced to " + density);
+            return null;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Throwable cause = e;
+            while (cause.getCause() != null && cause.getCause() != cause) {
+                cause = cause.getCause();
+            }
+            Log.w(Agent.TAG, "setForcedDisplayDensityForUser failed: " + e + " cause=" + cause);
+            return "display_density:" + cause;
+        }
     }
 
     private String receiveDroppedFile(long dropId, String rawName, long size) {
