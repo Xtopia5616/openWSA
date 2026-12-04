@@ -53,6 +53,8 @@
 
 开机判据：摄像头（Enforcing）通过；`pm list packages`、`/system/apex`、`cmd overlay list` 里无 NFC；`openwsa run --window-mode multi` + `openwsa launch <包名> --window` 出现一个显示应用画面的宿主窗口，输入能到客机，关窗后虚拟显示释放，权限被拒时回退 `Display 0`。
 
+结果见[第十批验收](2026-12-04-image-batch-10-acceptance.md)：摄像头在 Enforcing 下 `data="ok"`、代理 AVC 计数为 0、数据目录 `app_data_file:s0`；NFC 三处为空，镜像里只留 `framework-nfc` 与 `nfc_extras`；多窗口窗口建出可信显示（`display=2`）、画面可交互、缩放到 684×941、关窗释放。这一轮的实际成本比排期高：三处“只有开机才暴露”的问题（`mlstrustedsubject` 的 neverallow、`system_app_data_file` 只许 `system` uid、`framework-nfc` 被删导致 zygote 起不来）各花了一次构建，外加一次抢占式中断。
+
 ## 会话 4：视频硬解（2 小时，可能补一次）
 
 Codec2 → vsock/shmem → 宿主 MFT 是新组件，宿主后端要从零写，一轮收不干净属常态。单独排，不与会话 3 合并。
