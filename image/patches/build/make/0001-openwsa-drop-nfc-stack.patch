@@ -1,0 +1,77 @@
+diff --git a/core/android_soong_config_vars.mk b/core/android_soong_config_vars.mk
+index 3a7641c..e3069e9 100644
+--- a/core/android_soong_config_vars.mk
++++ b/core/android_soong_config_vars.mk
+@@ -229,10 +229,8 @@ else
+ $(call add_soong_config_var_value,ANDROID,include_nonpublic_framework_api,true)
+ endif
+ 
+-# Add nfc build flag to soong
+-ifneq ($(RELEASE_PACKAGE_NFC_STACK),NfcNci)
+-  $(call soong_config_set,bootclasspath,nfc_apex_bootclasspath_fragment,true)
+-endif
++# A desktop product ships no NFC stack, so the NFC APEX bootclasspath fragment
++# is never enabled (ADR-0018).
+ 
+ # Add uwb build flag to soong
+ $(call soong_config_set,bootclasspath,release_ranging_stack,$(RELEASE_RANGING_STACK))
+diff --git a/target/product/base_system.mk b/target/product/base_system.mk
+index e4bf5d5..19a760e 100644
+--- a/target/product/base_system.mk
++++ b/target/product/base_system.mk
+@@ -355,15 +355,8 @@ ifneq ($(PRODUCT_NO_DYNAMIC_SYSTEM_UPDATE),true)
+ 
+ endif
+ 
+-# Check if the build supports NFC apex or not
+-ifeq ($(RELEASE_PACKAGE_NFC_STACK),NfcNci)
+-    PRODUCT_PACKAGES += \
+-        framework-nfc \
+-        NfcNci
+-else
+-    PRODUCT_PACKAGES += \
+-        com.android.nfcservices
+-endif
++# A desktop product ships no NFC stack: neither the NfcNci app nor the
++# com.android.nfcservices APEX is part of the image (ADR-0018).
+ 
+ # Check if the build supports Profiling module
+ ifeq ($(RELEASE_PACKAGE_PROFILING_MODULE),true)
+diff --git a/target/product/default_art_config.mk b/target/product/default_art_config.mk
+index 7689dd0..3c0dae6 100644
+--- a/target/product/default_art_config.mk
++++ b/target/product/default_art_config.mk
+@@ -114,15 +114,8 @@ else
+ 
+ endif
+ 
+-# Check if the build supports NFC apex or not
+-ifeq ($(RELEASE_PACKAGE_NFC_STACK),NfcNci)
+-    PRODUCT_BOOT_JARS += \
+-        framework-nfc
+-else
+-    PRODUCT_APEX_BOOT_JARS += \
+-        com.android.nfcservices:framework-nfc
+-    $(call soong_config_set,bootclasspath,nfc_apex_bootclasspath_fragment,true)
+-endif
++# A desktop product ships no NFC stack, so framework-nfc is neither a boot jar
++# nor carried by an APEX bootclasspath fragment (ADR-0018).
+ 
+ # Check if build supports Profiling module.
+ ifeq ($(RELEASE_PACKAGE_PROFILING_MODULE),true)
+diff --git a/target/product/generic_system.mk b/target/product/generic_system.mk
+index 7ee2abc..a11222d 100644
+--- a/target/product/generic_system.mk
++++ b/target/product/generic_system.mk
+@@ -24,9 +24,8 @@ $(call inherit-product-if-exists, vendor/google/security/adb/vendor_key.mk)
+ # Enable updating of APEXes
+ $(call inherit-product, $(SRC_TARGET_DIR)/product/updatable_apex.mk)
+ 
+-# Shared java libs
+-PRODUCT_PACKAGES += \
+-    com.android.nfc_extras \
++# Shared java libs: a desktop product ships no NFC stack (ADR-0018), so the
++# nfc_extras shared library is not installed either.
+ 
+ # Applications
+ PRODUCT_PACKAGES += \

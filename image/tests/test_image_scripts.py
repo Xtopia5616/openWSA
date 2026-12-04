@@ -582,6 +582,39 @@ class DesktopAppPruningTests(unittest.TestCase):
         self.assertIn("Bluetooth", forbidden[0])
 
 
+class NfcRemovalTests(unittest.TestCase):
+    """ADR-0018: a desktop product ships no NFC stack (batch 10)."""
+
+    def test_makefile_patches_drop_every_nfc_module(self) -> None:
+        # build/make carries the APEX boot jar, the app/APEX selection and the
+        # nfc_extras library; the two Cuttlefish RROs arrive through shared/device.mk.
+        build_make = (
+            IMAGE_DIR / "patches/build/make/0001-openwsa-drop-nfc-stack.patch"
+        ).read_text(encoding="utf-8")
+        self.assertIn("a/target/product/base_system.mk", build_make)
+        self.assertIn("-        NfcNci", build_make)
+        self.assertIn("-        com.android.nfcservices", build_make)
+        self.assertIn("-    com.android.nfc_extras \\", build_make)
+        self.assertIn("nfc_apex_bootclasspath_fragment", build_make)
+        cuttlefish = (
+            IMAGE_DIR / "patches/device/google/cuttlefish/0002-openwsa-drop-nfc-stack.patch"
+        ).read_text(encoding="utf-8")
+        self.assertIn("-    cuttlefish_overlay_nfc \\", cuttlefish)
+        self.assertIn("-    cuttlefish_overlay_nfc_gsi \\", cuttlefish)
+
+    def test_preflight_forbids_every_nfc_module(self) -> None:
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        forbidden = [line for line in script.splitlines() if "for forbidden_pkg in" in line]
+        self.assertTrue(forbidden)
+        for name in (
+            "com.android.nfcservices",
+            "com.android.nfc_extras",
+            "cuttlefish_overlay_nfc",
+            "cuttlefish_overlay_nfc_gsi",
+        ):
+            self.assertIn(name, forbidden[0])
+
+
 class PreflightStaticChecksTests(unittest.TestCase):
     """Boot-time failures should surface in preflight (minutes), not after a rebuild."""
 

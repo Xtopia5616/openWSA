@@ -1,0 +1,13 @@
+diff --git a/shared/device.mk b/shared/device.mk
+index ae03410..91fa3da 100644
+--- a/shared/device.mk
++++ b/shared/device.mk
+@@ -195,8 +195,6 @@ PRODUCT_PACKAGES += \
+ PRODUCT_PACKAGES += \
+     cuttlefish_overlay_connectivity \
+     cuttlefish_overlay_frameworks_base_core \
+-    cuttlefish_overlay_nfc \
+-    cuttlefish_overlay_nfc_gsi \
+     cuttlefish_overlay_settings_provider \
+ 
+ #

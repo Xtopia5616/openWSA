@@ -143,10 +143,11 @@ $(call inherit-product-if-exists, device/openwsa/openwsa_x86_64/microg/microg-pr
 #
 # This filter only sees packages added by this file: product_config.mk merges the
 # inherited lists after it, and PRODUCT_PACKAGES is read-only in BoardConfig.mk, so a
-# package that comes from an inherited makefile has to be removed by patching that list
-# (see image/patches/device/google/cuttlefish). NfcNci and Bluetooth come from APEXes
-# anyway, so this line is effectively a no-op; cuttlefish_overlay_nfc still ships and the
-# NFC round has to drop it with a patch.
+# package that comes from an inherited makefile has to be removed by patching that list.
+# NfcNci and Bluetooth come from APEXes anyway, so this line is effectively a no-op:
+# the NFC stack is dropped by image/patches/build/make (APEX boot jar, app/APEX choice,
+# nfc_extras) and image/patches/device/google/cuttlefish (the two RROs), and Bluetooth
+# by defaulting the adapter off (def_bluetooth_on). Preflight re-checks all four names.
 PRODUCT_PACKAGES := $(filter-out NfcNci cuttlefish_overlay_nfc Bluetooth,$(PRODUCT_PACKAGES))
 
 # Keep release builds Soong-only when RELEASE_SOONG_ONLY_CUTTLEFISH is enabled.

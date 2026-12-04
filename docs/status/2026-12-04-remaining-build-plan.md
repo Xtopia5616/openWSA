@@ -43,7 +43,7 @@
 2026-12-04 定下的范围（`1+多窗口`）：
 
 - **摄像头复验**：第九批已把 DAC 与 `mlstrustedsubject` 都改了，这一轮只验证——`setenforce 1` 下 `CAMERA_STREAM … --es source test` 返回 `ok`，`dmesg` 无 `avc: denied … video10`。方案 2（`camera` 组辅助进程）不进这一轮。
-- **NFC 清理**：在树上把 `com.android.nfcservices` APEX、`NfcNci`、`nfc_extras`、`cuttlefish_overlay_nfc` 从模块列表里去掉；构建后断言产物里没有这些名字。
+- **NFC 清理**：在树上把 `com.android.nfcservices` APEX、`NfcNci`、`nfc_extras`、`cuttlefish_overlay_nfc` 从模块列表里去掉；构建后断言产物里没有这些名字。落地方式是两处 AOSP 列表 patch（`image/patches/build/make/0001-openwsa-drop-nfc-stack.patch` 去掉 `base_system.mk` 的 APEX 分支、`generic_system.mk` 的 `nfc_extras`、`default_art_config.mk` 的 boot jar 与 `nfc_apex_bootclasspath_fragment` 开关、`android_soong_config_vars.mk` 的同名开关；`image/patches/device/google/cuttlefish/0002-openwsa-drop-nfc-stack.patch` 去掉两个 RRO），预检把四个名字加进 `PRODUCT_PACKAGES` 的禁止表，构建末再由 `b10-build.sh` 扫产品产物。
 - **多窗口最小闭环**（[ADR-0022](../adr/0022-per-app-window-frame-transport.md)，只做一个额外窗口）：客机 `WindowHost` 用 `ADD_TRUSTED_DISPLAY` 建可信虚拟显示、`ImageReader` 取帧走数据通道、`INJECT_EVENTS` 注入输入；宿主加 `--window-mode multi` 与 `openwsa launch … --window`，每个应用一个宿主窗口，帧直接 blit；`WINDOW_CREATE` / `WINDOW_RESIZE` / `WINDOW_CLOSE`、`EVENT_POLL` 与 `FRAME_POLL` 按[客机代理协议](../design/guest-agent.md) 3.1 实现；建显失败或 15 s 内没有首帧时回退 `Display 0`。
 - **不进**：多应用/多窗口扩展、DPI 联动、`user` 变体、摄像头方案 2、GCE 蓝牙上报（接受 `VIRTUAL_DEVICE_BOOT_FAILED`，只影响 Cuttlefish 托管语义）。
 
