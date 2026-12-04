@@ -19,7 +19,7 @@ ADR-0010 决定不裁剪**内核模块**，但用户态的产品形态、VINTF �
 - `openwsa_x86_64` 设备树从手机形态切向桌面产品配置（启用 `PRODUCT_CHARACTERISTICS := desktop`、自由窗口 `android.software.freeform_window_management` 与桌面显示管理特性），与 ADR-0015 的多窗口方案对齐。
 - 将传感器等非核心硬件抽象替换为**客机内自包含的静态默认 HAL**（报告静止默认值），解除对 20 路 `virtio-console` 编号布局与宿主侧 `sensors-host.py` 守护进程的启动依赖；M6 需要真实定位或外设时再通过专用宿主通道接入。
 - 在用户态产品包与 VINTF 清单中移除电话、蜂窝基带、短信、智能卡等桌面无关的 HAL 与系统应用，缩短开机时间并降低常驻内存。2026-12-04 补充：蓝牙应用（`com.android.bluetooth`）一并移除——宿主没有 HCI 传输，蓝牙栈每次开机都会在 20 秒后以 `hci_hal_impl_android.cc: Can't start HAL` 中止并每 25 秒重试；`com.android.bt` APEX 保留，因为 `framework-bluetooth.jar` 在 `BOOTCLASSPATH` 上。
-- 去掉 Cuttlefish 将网卡改名为 `buried_eth0` 的初始化步骤，开机即原生启用网络；并通过虚拟 Wi-Fi 通路或框架层网络能力配置向应用报告未计费的 `TRANSPORT_WIFI`，同步支持接收宿主下发的 HTTP 代理与 DNS 配置。2026-12-04 修订：未计费 Wi-Fi 上报推迟到首发后（客机现在按 `ETHERNET&NOT_METERED` 上报）；宿主代理改为 `--host-proxy` 显式开启，默认不同步——客机只能经 slirp 的 `10.0.2.2` 到达宿主，代理不可达时全局 `http_proxy` 会让联机探测全部失败。
+- 去掉 Cuttlefish 将网卡改名为 `buried_eth0` 的初始化步骤，开机即原生启用网络；并通过虚拟 Wi-Fi 通路或框架层网络能力配置向应用报告未计费的 `TRANSPORT_WIFI`，同步支持接收宿主下发的 HTTP 代理与 DNS 配置。2026-12-04 修订：未计费 Wi-Fi 上报推迟到首发后（客机现在按 `ETHERNET&NOT_METERED` 上报）；宿主代理改为 `--host-proxy` 显式开启，默认不同步——客机只能经 slirp 的 `10.0.2.2` 到达宿主，代理不可达时全局 `http_proxy` 会让联机探测全部失败。2026-12-05 修订：未计费 Wi-Fi 上报改回本轮范围（见[剩余构建排期](../status/2026-12-04-remaining-build-plan.md)）；蓝牙功能第九批已达标，只余 GCE 的 `VIRTUAL_DEVICE_BOOT_FAILED`，接受现状、不在本轮实现。
 
 ## 后果
 

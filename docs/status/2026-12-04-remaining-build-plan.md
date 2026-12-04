@@ -2,6 +2,23 @@
 
 本文记录 2026-12-04 之后剩余的镜像构建安排，以及为“把问题尽量挪到编译期”新增的预检项。目标函数是**成本**（实例小时 + 流量），不是工时；因此排期的原则是每次构建装尽可能多、且每一项都有独立的验收判据。
 
+## 2026-12-05 范围修订
+
+下一次会话的范围改为三项，均要求在一次会话内收口：
+
+- **视频硬解收口**：第十一批镜像已构建完成。`c2.openwsa.avc.decoder` 能连上 vsock 5002 并完成 `VIDEO_CONFIGURE`，但一帧未出（`frames=0`），根因尚未坐实；修复后按首帧 CRC、首帧延迟与强制失败回退三项验收。
+- **窗口拖放端到端**：`0026-windows-gpu-display-drop-and-activate.patch` 已在 crosvm 窗口注册 `DragAcceptFiles` 与 `WM_DROPFILES`，启动器的 `file_drop` 处理与客机 `FILE_RECEIVE` 都已就绪，这一项只做端到端验证与补漏，不是从零实现。2026-12-05 已在本机验收通过（普通文件、中文/空格文件名、APK 安装），见[拖放验收](2026-12-05-window-drag-and-drop.md)。
+- **未计费 Wi-Fi 上报**：2026-12-05 决定从“完全去掉”改回本轮范围，按 [ADR-0018](../adr/0018-device-tree-desktop-and-hal.md) 的虚拟 Wi-Fi 通路或框架层能力上报实现；这一步需要改配置或框架，必须进一次镜像构建。
+
+**蓝牙不在本轮实现范围内**：功能本身已在第九批判定达标（`bluetooth_on=0`、`State: OFF`、711 s 内无崩溃、tombstones 为空）。剩余项只有 GCE 把蓝牙当开机依赖后报出的 `VIRTUAL_DEVICE_BOOT_FAILED`，只影响 Cuttlefish 托管语义，不影响桌面功能；本项只记录在案，不实现。
+
+### 镜像级改动清单（2026-12-05 核对）
+
+- **视频**：`guest/codec2/OpenWsaAvcDecoder.cpp` 的改动（init 时把默认 320×240 尺寸提示归零）尚未提交，也不在第十一批镜像里。只要 0 帧的根因落在客机侧，本轮就必须重新构建镜像；宿主侧 `video_ffmpeg.rs` 的修复不需要镜像。
+- **未计费 Wi-Fi 上报**：纯镜像级。无论走虚拟 Wi-Fi 还是框架能力上报，都要改设备配置或框架；选虚拟 Wi-Fi 时还要先确认当前镜像带 `mac80211_hwsim` 与 `wpa_supplicant`，否则内核模块与用户态组件也要一并进构建。
+- **窗口拖放**：镜像本身不需要改动——`FILE_RECEIVE` 已在第十一批镜像的代理里（代理预编译包 2026-12-04 14:31，早于镜像构建）。但 `--gpu 2d` 验收用的 `.artifacts/crosvm-build/release/crosvm.exe` 构建于 2026-12-02，二进制里没有 `file_drop`，不含 `0026`；`.artifacts/crosvm-gfx/release/crosvm.exe`（2026-12-03 03:34）含。2026-12-05 已从 `.artifacts/crosvm-src/crosvm` 重建 2D 版并完成端到端验收（见[拖放验收](2026-12-05-window-drag-and-drop.md)），本项收口。
+- 若 Wi-Fi 上报要改客机代理（例如 `PROXY_INFO` 的 `transport` 字段），代理预编译包必须重打后再构建，否则镜像里仍是旧代理。
+
 ## 成本结构
 
 一次构建的固定开销与装了几个功能基本无关：

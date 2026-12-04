@@ -54,6 +54,8 @@ OpenWSA 的 crosvm Windows 分支说明。源码在独立仓库，许可证 BSD-
 
 这些补丁用于 M0–M4 开发与验收，已全部由 CI 中的 `git apply --intent-to-add` 守护。
 
+改动 `gpu_display_win` 的补丁（尤其 `0025` 输入法桥与 `0026` 窗口拖放）合入后**必须重新构建 crosvm**再验收。2026-12-05 的“拖放不工作”就是验收用的 2D crosvm 还停在 `0026` 之前的二进制：窗口没有调用 `DragAcceptFiles`，`WM_DROPFILES` 不会产生，启动器与客机侧再完整也没有入口。重建后用 `findstr /C:"DragAcceptFiles" crosvm.exe` 之类的办法确认二进制里带上了补丁；验收记录见[窗口拖放端到端验收](../../docs/status/2026-12-05-window-drag-and-drop.md)。
+
 ### 待收敛项与已知工程限制
 
 1. **补丁集结构化收敛**：`0007`、`0008`、`0010`、`0013`–`0017`、`0020`、`0025` 共 10 个补丁叠加修改同一组 `gpu_display_win` 文件。后续可折叠为独立 fork 仓库上的主题提交栈，现已在 CI 中通过 `0001`–`0025` 的 `git apply --intent-to-add` 守护。
