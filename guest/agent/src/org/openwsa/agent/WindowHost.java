@@ -83,6 +83,11 @@ final class WindowHost {
         return !sessions.isEmpty();
     }
 
+    /** Whether input injection is available; reported with WINDOW_CREATE so the host can log it. */
+    synchronized boolean inputAvailable() {
+        return input != null;
+    }
+
     /** Long-polls the host for input events and dispatches them to the matching session. */
     void pollEvents() {
         boolean active;

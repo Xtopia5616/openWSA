@@ -64,6 +64,7 @@ final class CommandRouter {
         String error = null;
         long resultWindowId = 0;
         int resultDisplayId = 0;
+        boolean reportInput = false;
         try {
             switch (op) {
                 case "APP_LAUNCH":
@@ -75,6 +76,7 @@ final class CommandRouter {
                     resultDisplayId = windowHost.create(resultWindowId, cmd.optString("package"),
                             cmd.optInt("width", 480), cmd.optInt("height", 800),
                             cmd.optInt("dpi", 240));
+                    reportInput = true;
                     break;
                 case "WINDOW_RESIZE":
                     resultWindowId = cmd.optLong("window_id");
@@ -145,6 +147,11 @@ final class CommandRouter {
             }
             if (resultDisplayId > 0) {
                 res.put("display_id", resultDisplayId);
+            }
+            if (reportInput) {
+                // 输入注入不可用时窗口仍有画面，只会“点不动”；把状态带回宿主，
+                // 让 windows.log 里能看到原因，而不是只能翻客机 logcat。
+                res.put("input_ok", windowHost.inputAvailable());
             }
             Agent.CONTROL.call(res);
         } catch (JSONException ignored) {

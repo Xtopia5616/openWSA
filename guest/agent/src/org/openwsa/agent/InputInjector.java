@@ -67,14 +67,20 @@ final class InputInjector {
                 return;
         }
         // 触摸源的事件不按鼠标键位表达按下状态，buttonState 保持 0。
-        MotionEvent event = obtain(now, maskedAction, x, y, InputDevice.SOURCE_TOUCHSCREEN, 0, 0f);
+        MotionEvent event = obtain(now, maskedAction, x, y, InputDevice.SOURCE_TOUCHSCREEN, 0, 0f,
+                MotionEvent.TOOL_TYPE_FINGER);
         inject(displayId, event, true);
     }
 
     synchronized void wheel(int displayId, float x, float y, int delta) {
         long now = SystemClock.uptimeMillis();
-        MotionEvent event = obtain(now, MotionEvent.ACTION_SCROLL, x, y, InputDevice.SOURCE_MOUSE,
-                0, -delta / 120f);
+        // 滚轮由 InputDispatcher 投给光标下的窗口：这块显示上没有 hover 位置时直接丢弃
+        // SCROLL。先发一条 HOVER_MOVE 把光标放过去，再发滚轮。
+        MotionEvent hover = obtain(now, MotionEvent.ACTION_HOVER_MOVE, x, y,
+                InputDevice.SOURCE_MOUSE, 0, 0f, MotionEvent.TOOL_TYPE_MOUSE);
+        inject(displayId, hover, true);
+        MotionEvent event = obtain(now, MotionEvent.ACTION_SCROLL, x, y,
+                InputDevice.SOURCE_MOUSE, 0, -delta / 120f, MotionEvent.TOOL_TYPE_MOUSE);
         inject(displayId, event, true);
     }
 
@@ -86,10 +92,10 @@ final class InputInjector {
     }
 
     private MotionEvent obtain(long eventTime, int action, float x, float y, int source,
-            int buttonState, float vscroll) {
+            int buttonState, float vscroll, int toolType) {
         MotionEvent.PointerProperties properties = new MotionEvent.PointerProperties();
         properties.id = 0;
-        properties.toolType = MotionEvent.TOOL_TYPE_FINGER;
+        properties.toolType = toolType;
         MotionEvent.PointerCoords coords = new MotionEvent.PointerCoords();
         coords.x = x;
         coords.y = y;
@@ -100,8 +106,10 @@ final class InputInjector {
         }
         MotionEvent.PointerProperties[] propertiesArray = { properties };
         MotionEvent.PointerCoords[] coordsArray = { coords };
+        // 悬停事件没有按住动作，downTime 用事件时刻，避免传给系统一个 0。
+        long eventDownTime = downTime > 0 ? downTime : eventTime;
         // 公开重载把 displayId 固定为 0；随后用反射改成目标虚拟显示。
-        return MotionEvent.obtain(downTime, eventTime, action, 1, propertiesArray, coordsArray,
+        return MotionEvent.obtain(eventDownTime, eventTime, action, 1, propertiesArray, coordsArray,
                 0, buttonState, 1f, 1f, 0, 0, source, 0);
     }
 

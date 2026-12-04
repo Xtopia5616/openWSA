@@ -110,7 +110,8 @@
 - **输入**：坐标是虚拟显示像素空间（当前 1:1 映射窗口客户区），`kind=pointer` 带 `action`（`down`/`move`/`up`）、`x`、`y`、`button`；`kind=key` 带 Android `keycode` 与 `down`；`kind=wheel` 带 `x`、`y`、Windows 滚轮 `delta`。代理用 `INJECT_EVENTS` + `InputEvent.setDisplayId` 注入；两者都是系统 API，平台签名的代理可反射调用（`ApplicationInfo.isAllowedToUseHiddenApis()` 对平台签名放行）。
 - **DPI 与缩放**：宿主窗口缩放后由 `WM_TIMER` 去抖 150 ms 再发 `WINDOW_RESIZE`；拖动过程中只改窗口，不重建虚拟显示。DPI 目前随窗口尺寸保持创建时的值。
 - **虚拟显示标志**：`VIRTUAL_DISPLAY_FLAG_TRUSTED | SUPPORTS_TOUCH | OWN_CONTENT_ONLY | OWN_FOCUS | STEAL_TOP_FOCUS_DISABLED`，不设 `PUBLIC`（避免 `AUTO_MIRROR` 触发 `CAPTURE_VIDEO_OUTPUT`，也避免镜像主屏）。`OWN_FOCUS` 让虚拟显示保持自己的焦点与触摸模式，主屏被触摸时不会把这里的输入焦点清掉；`STEAL_TOP_FOCUS_DISABLED` 让它只接收带 `display_id` 的定向事件，不抢主屏的 top focus。显示是私有的、owner 为代理 uid；代理持有 `INTERNAL_SYSTEM_WINDOW`，`ActivityTaskSupervisor.isCallerAllowedToLaunchOnDisplay` 因此允许把应用起在上面。
-- **关闭与回退**：用户关闭宿主窗口时，宿主先发 `WINDOW_CLOSE` 再发 `APP_STOP`，避免虚拟显示移除后任务被系统挪回 `Display 0`；`WINDOW_CREATE` 失败或 15 s 内一直没有首帧时，宿主关闭该窗口并把应用重新起回 `Display 0`（现有 `DISPLAY0_ALERT` 机制不变）。
+- **输入可用性**：`WINDOW_CREATE` 的 `CMD_RESULT` 带 `input_ok`。为 `false` 时窗口仍有画面但事件注入不可用（`INJECT_EVENTS` 未授予或隐藏 API 反射失败），宿主在 `windows.log` 记一行，避免只能翻客机 `logcat` 才知道“点不动”的原因。
+- **关闭与回退**：用户关闭宿主窗口时，宿主先发 `APP_STOP` 再发 `WINDOW_CLOSE`，避免虚拟显示先移除、任务被系统挪回 `Display 0` 闪一下；建显命令 20 s 没有回结果、或 `APP_LAUNCH` 成功后 30 s 内一直没有首帧时，宿主关闭该窗口并把应用重新起回 `Display 0`（现有 `DISPLAY0_ALERT` 机制不变）。`WINDOW_RESIZE` / `WINDOW_CLOSE` 的失败结果也带 `window_id`，但只在建显尚未成功时才触发回退。
 
 ## 4. 客机组件
 
@@ -185,4 +186,4 @@ pwsh guest/agent/make-agent-disk.ps1        # 产物 guest/agent/build/openwsa-a
 7. 系统文件选择器能看到「OpenWSA 共享」，能浏览与读写 `--share` 授权的目录。
 8. `openwsa install <apk>` 经数据通道完成静默安装。
 9. 客机内 `settings get global http_proxy` 与宿主 `PROXY_INFO` 一致（宿主启用代理时）。
-10. 多窗口模式下应用窗口能拖拽缩放、键鼠可交互、关闭后虚拟显示释放；建显失败或 15 s 内没有首帧时，宿主把应用起回 `Display 0` 并留下 `windows.log` 记录。
+10. 多窗口模式下应用窗口能拖拽缩放、键鼠可交互、关闭后虚拟显示释放；建显命令没有回结果或启动后 30 s 内没有首帧时，宿主把应用起回 `Display 0` 并留下 `windows.log` 记录。

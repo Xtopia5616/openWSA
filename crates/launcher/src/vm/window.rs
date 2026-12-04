@@ -109,8 +109,11 @@ pub const APP_WINDOW_DPI: u32 = 240;
 
 /// 单条连接上排队等待 `EVENT_POLL` 取走的输入事件上限；超出时丢最旧的。
 const MAX_EVENTS: usize = 512;
-/// 建显成功但一直没有首帧的容忍时间；超过就按 ADR-0022 回退 `Display 0`。
-const NO_FRAME_FALLBACK: Duration = Duration::from_secs(15);
+/// 建显命令一直没回结果时的容忍时间：客机代理没起来或回包丢了，窗口会一直黑屏。
+const NO_ATTACH_FALLBACK: Duration = Duration::from_secs(20);
+/// 虚拟显示建好后一直没有首帧的容忍时间；超过就按 ADR-0022 回退 `Display 0`。
+/// 从 `APP_LAUNCH` 成功算起，给冷启动（dex2oat/TCG）留出时间，避免把“起得慢”当成帧流坏了。
+const NO_FRAME_FALLBACK: Duration = Duration::from_secs(30);
 /// 窗口缩放停止后多久才下发 `WINDOW_RESIZE`，避免拖动时反复重建虚拟显示。
 const RESIZE_DEBOUNCE_MS: u32 = 150;
 const RESIZE_TIMER_ID: usize = 1;
@@ -227,7 +230,12 @@ struct WindowShared {
     frame: Mutex<FrameStore>,
     pressed: AtomicBool,
     frames: AtomicU64,
+    /// 窗口在宿主建出来的时刻；连同 `attached_ms` 用来发现“建显命令没有回结果”。
+    created_ms: AtomicU64,
+    /// 客机回报建显成功的时刻。
     attached_ms: AtomicU64,
+    /// 客机回报 `APP_LAUNCH` 成功的时刻；首帧超时从这里起算。
+    launched_ms: AtomicU64,
     fallback_done: AtomicBool,
     client_width: AtomicU32,
     client_height: AtomicU32,
@@ -325,7 +333,9 @@ impl WindowHost {
             frame: Mutex::new(FrameStore::default()),
             pressed: AtomicBool::new(false),
             frames: AtomicU64::new(0),
+            created_ms: AtomicU64::new(now_ms()),
             attached_ms: AtomicU64::new(0),
+            launched_ms: AtomicU64::new(0),
             fallback_done: AtomicBool::new(false),
             client_width: AtomicU32::new(self.width),
             client_height: AtomicU32::new(self.height),
@@ -467,8 +477,21 @@ impl WindowHost {
                 }
             }
         } else {
+            // 只有建显失败才回退：`WINDOW_RESIZE` / `WINDOW_CLOSE` 的失败结果也带
+            // window_id，若一律当建显失败，拖一次窗口就会把窗口拆掉、应用踢回主屏。
             self.log(&format!("window {window_id} failed: {error}"));
-            self.fallback_to_display0(&shared);
+            if shared.display_id.load(Ordering::SeqCst) == 0 {
+                self.fallback_to_display0(&shared);
+            }
+        }
+    }
+
+    /// 客机回报输入注入是否可用；只记不可用的情况（画面在、点不动时唯一线索）。
+    pub fn note_input(&self, window_id: u64, available: bool) {
+        if !available {
+            self.log(&format!(
+                "window {window_id} input injection unavailable on the guest (INJECT_EVENTS or hidden API)"
+            ));
         }
     }
 
@@ -480,14 +503,16 @@ impl WindowHost {
             .remove(&command_id)
     }
 
-    /// `APP_LAUNCH` 失败：关掉这个空窗口并按 ADR-0022 回退 `Display 0`。
+    /// `APP_LAUNCH` 结果：成功时记下启动时刻（首帧超时从这里起算），失败时关掉这个空
+    /// 窗口并按 ADR-0022 回退 `Display 0`。
     pub fn on_launch_result(&self, window_id: u64, ok: bool, error: &str) {
-        if ok {
-            return;
-        }
         let Some(shared) = self.window(window_id) else {
             return;
         };
+        if ok {
+            shared.launched_ms.store(now_ms(), Ordering::SeqCst);
+            return;
+        }
         self.log(&format!(
             "window {window_id} launch failed: {error} package={}",
             shared.package
@@ -534,14 +559,14 @@ impl WindowHost {
             return;
         };
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.enqueue(HostCommand::WindowClose { window_id });
-        // 窗口被用户关掉时把应用也停掉，否则虚拟显示移除后任务会被系统挪回 Display 0，
-        // 表现为“关掉的窗口又出现在主窗口里”。建显还没成功就没有要停的实例。
+        // 先停应用再释放虚拟显示：反过来，显示一移除任务就被系统挪回 Display 0，
+        // 主窗口里会先闪一下那个应用再被 force-stop。建显还没成功就没有要停的实例。
         if shared.display_id.load(Ordering::SeqCst) > 0 {
             guard.enqueue(HostCommand::AppStop {
                 package: shared.package.clone(),
             });
         }
+        guard.enqueue(HostCommand::WindowClose { window_id });
     }
 
     /// 关掉所有宿主窗口（实例退出时由进程收尾，主要给测试与显式关闭用）。
@@ -623,14 +648,14 @@ impl WindowHost {
             .is_some();
         if let Some(state) = self.state() {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.enqueue(HostCommand::WindowClose {
-                window_id: shared.id,
-            });
             if shared.display_id.load(Ordering::SeqCst) > 0 {
                 guard.enqueue(HostCommand::AppStop {
                     package: shared.package.clone(),
                 });
             }
+            guard.enqueue(HostCommand::WindowClose {
+                window_id: shared.id,
+            });
             guard.enqueue(HostCommand::AppLaunch {
                 package: shared.package.clone(),
                 activity: shared.activity.clone(),
@@ -650,25 +675,40 @@ impl WindowHost {
 
     fn check_fallbacks(&self) {
         let now = now_ms();
-        let stale: Vec<Arc<WindowShared>> = self
+        let attach_limit = NO_ATTACH_FALLBACK.as_millis() as u64;
+        let frame_limit = NO_FRAME_FALLBACK.as_millis() as u64;
+        let stale: Vec<(Arc<WindowShared>, &'static str)> = self
             .windows
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .filter(|shared| {
+            .filter(|shared| !shared.fallback_done.load(Ordering::SeqCst))
+            .filter_map(|shared| {
+                let created = shared.created_ms.load(Ordering::SeqCst);
                 let attached = shared.attached_ms.load(Ordering::SeqCst);
-                attached > 0
-                    && shared.frames.load(Ordering::SeqCst) == 0
-                    && now.saturating_sub(attached) >= NO_FRAME_FALLBACK.as_millis() as u64
-                    && !shared.fallback_done.load(Ordering::SeqCst)
+                let launched = shared.launched_ms.load(Ordering::SeqCst);
+                let frames = shared.frames.load(Ordering::SeqCst);
+                if frames > 0 {
+                    return None;
+                }
+                if attached == 0 {
+                    // 建显命令没有任何回结果：客机代理没起来、或数据/控制回包丢了。
+                    (created > 0 && now.saturating_sub(created) >= attach_limit)
+                        .then_some((Arc::clone(shared), "no attach result"))
+                } else if launched > 0 {
+                    (now.saturating_sub(launched) >= frame_limit)
+                        .then_some((Arc::clone(shared), "no first frame"))
+                } else {
+                    // 显示建好了但 `APP_LAUNCH` 没有回结果：同样有界，给两倍时间。
+                    (now.saturating_sub(attached) >= frame_limit.saturating_mul(2))
+                        .then_some((Arc::clone(shared), "no launch result"))
+                }
             })
-            .cloned()
             .collect();
-        for shared in stale {
+        for (shared, reason) in stale {
             self.log(&format!(
-                "window {} received no frame in {} s",
-                shared.id,
-                NO_FRAME_FALLBACK.as_secs()
+                "window {} {reason}, falling back to display 0",
+                shared.id
             ));
             self.fallback_to_display0(&shared);
         }
@@ -1287,6 +1327,33 @@ mod tests {
             command,
             HostCommand::AppStop { package } if package == "com.example"
         )));
+    }
+
+    #[test]
+    fn failed_resize_does_not_tear_the_window_down() {
+        // WINDOW_RESIZE 的失败结果也带 window_id；它不能走建显失败的回退路径，
+        // 否则拖一次窗口就把窗口拆掉、应用被踢回主屏（多窗口验收第 5 步）。
+        let host = WindowHost::new(
+            APP_WINDOW_WIDTH,
+            APP_WINDOW_HEIGHT,
+            APP_WINDOW_DPI,
+            None,
+            true,
+        );
+        let state = Arc::new(Mutex::new(BridgeState::default()));
+        host.attach_state(Arc::clone(&state));
+        let id = host.create("com.example", "").unwrap();
+        host.on_command_result(id, true, Some(4), "");
+        host.on_command_result(id, false, None, "resize_failed");
+        assert!(host.has_windows(), "建显成功后的 resize 失败不应关窗");
+        let guard = state.lock().unwrap();
+        assert!(
+            !guard.commands.iter().any(|(_, command)| matches!(
+                command,
+                HostCommand::AppLaunch { display_id: 0, .. }
+            )),
+            "resize 失败不应该把应用起回 Display 0"
+        );
     }
 
     #[test]

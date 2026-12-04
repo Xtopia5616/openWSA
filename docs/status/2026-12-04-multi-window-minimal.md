@@ -9,7 +9,7 @@
 
 | 层 | 文件 | 内容 |
 |---|---|---|
-| 宿主窗口 | `crates/launcher/src/vm/window.rs`（新增） | Win32 窗口线程、DIBSection 贴图、输入事件队列、缩放去抖、15 s 无首帧回退 |
+| 宿主窗口 | `crates/launcher/src/vm/window.rs`（新增） | Win32 窗口线程、DIBSection 贴图、输入事件队列、缩放去抖、建显 20 s / 首帧 30 s 回退 |
 | 宿主桥接 | `crates/launcher/src/vm/bridge.rs` | `BridgeEnv.windows`、`EVENT_POLL`、数据通道 `FRAME_POLL`、`CMD_RESULT` 里的 `window_id`/`display_id`、`WINDOW_*` 命令 |
 | 命令入口 | `crates/launcher/src/vm/commands.rs` | `APP_LAUNCH` 带 `window:true` 时建宿主窗口并排 `WINDOW_CREATE` |
 | CLI | `crates/launcher/src/cli.rs`、`vm/apps.rs`、`vm/mod.rs` | `run --window-mode single\|multi`、`launch --window` |
@@ -69,22 +69,37 @@ ADR-0022 的影响面里列过 `WINDOW_INPUT`；[客机代理协议 3.1](../desi
 既有“客机发起连接”的传输模型不变。`WINDOW_CREATE` / `WINDOW_RESIZE` / `WINDOW_CLOSE` 仍是宿主
 命令，`WINDOW_INPUT` 不再单独实现。
 
-### 2.5 回退判据从 5 s 放宽到 15 s
+### 2.5 回退判据：建显 20 s、首帧 30 s（从启动成功起算）
 
-静态画面本来就不产帧，5 s 无帧会把“应用启动慢”和“帧流坏了”混在一起。实现只在“建显成功之后
-一直没有收到过首帧”时回退，容忍 15 s；收到过首帧的窗口不再因空闲被回退。回退动作是关宿主窗口、
-把应用重新起回 `Display 0`，并写 `windows.log`。
+静态画面本来就不产帧，5 s 无帧会把“应用启动慢”和“帧流坏了”混在一起。实现只在“`APP_LAUNCH`
+成功之后一直没有收到过首帧”时回退，容忍 30 s；收到过首帧的窗口不再因空闲被回退。另有两条有界
+兜底：建显命令 20 s 没有任何回结果（客机代理没起来或回包丢了）、显示建好但启动命令 60 s 没有
+回结果。回退动作是先停应用、再关宿主窗口，把应用起回 `Display 0`，并写 `windows.log`。
+
+### 2.6 审查后修掉的四处（本地已完成，待镜像验）
+
+多窗口代码提交后按 ADR-0022 做了一遍独立审查，改了四处会在开机验收里直接暴露的问题：
+
+1. **建显失败与 resize 失败分开**：`WINDOW_RESIZE` 的失败结果也带 `window_id`，此前一律按建显
+   失败处理，拖动窗口失败一次就会关窗并把应用踢回 `Display 0`。现在只有建显尚未成功时才回退。
+2. **关窗顺序**：改成先 `APP_STOP` 再 `WINDOW_CLOSE`；反过来的话显示一移除，任务先被系统挪回
+   `Display 0`，主窗口会闪一下那个应用再被 force-stop。
+3. **超限帧不再断连接**：`FRAME_POLL` 的 `bytes` 超过上限时，此前直接结束数据连接（相机拉流与
+   文件传输一起断），现在把载荷读掉并回 `accepted:false`，与背压同一条路径。
+4. **滚轮先发 hover**：`InputDispatcher` 把滚轮投给光标下的窗口，这块显示上没有 hover 位置时会
+   丢弃 `ACTION_SCROLL`；`InputInjector.wheel` 先发一条 `ACTION_HOVER_MOVE`（工具类型鼠标）再发
+   滚轮。另外 `WINDOW_CREATE` 的结果带 `input_ok`，注入不可用时宿主在 `windows.log` 记一行。
 
 ## 3. 本地验证
 
 | 项 | 结果 |
 |---|---|
-| `cargo test --workspace` | 84 passed（新增窗口/事件/帧头/命令路径/回退单测） |
+| `cargo test --workspace` | 85 passed（新增窗口/事件/帧头/命令路径/回退/失败 resize 单测） |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 通过 |
 | `cargo fmt --all -- --check` | 通过 |
 | `pwsh guest/agent/build-agent.ps1` | 通过，产物 `guest/agent/build/openwsa-agent.apk`（53,862 字节） |
 | APK badging | `native-code: 'x86_64'`，含 `ADD_TRUSTED_DISPLAY`、`INJECT_EVENTS` |
-| dex 字符串表 | 含 `WindowHost`、`WindowSession`、`InputInjector`、`EVENT_POLL`、`FRAME_POLL`、`WINDOW_CREATE` |
+| dex 字符串表 | 含 `WindowHost`、`WindowSession`、`InputInjector`、`EVENT_POLL`、`FRAME_POLL`、`WINDOW_CREATE`、`input_ok` |
 
 本地不能验证的部分：可信虚拟显示是否真的建出来、`ADD_TRUSTED_DISPLAY`/`INJECT_EVENTS` 是否被
 授予、隐藏 API 反射是否被放行、输入是否真的落到虚拟显示、`ImageReader` 是否持续产帧、与

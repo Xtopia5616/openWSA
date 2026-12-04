@@ -1366,12 +1366,16 @@ pub fn handle_control_request(line: &str, state: &Mutex<BridgeState>, env: &Brid
             let error = extract_json_string(line, "error").unwrap_or_default();
             let window_id = extract_json_u64(line, "window_id");
             let display_id = extract_json_u64(line, "display_id").map(|v| v as u32);
+            let input_ok = extract_json_bool(line, "input_ok");
             state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .record_command_result(id, ok, error.clone());
             if let (Some(host), Some(window_id)) = (&env.windows, window_id) {
                 host.on_command_result(window_id, ok, display_id, &error);
+                if let Some(input_ok) = input_ok {
+                    host.note_input(window_id, input_ok);
+                }
             } else if let Some(host) = &env.windows
                 && let Some(window_id) = host.take_launch_window(id)
             {
@@ -1710,20 +1714,23 @@ fn handle_data_connection(
             "FRAME_POLL" => {
                 let bytes = extract_json_u64(&header_line, "bytes").unwrap_or(0) as usize;
                 if bytes > MAX_FRAME_BYTES {
-                    pipe.write_all(b"{\"ok\":false,\"error\":\"frame_too_large\"}\n")?;
-                    pipe.flush()?;
-                    return Ok(());
+                    // 超限帧也要把载荷读掉：留在流里会被当成下一帧的帧头解析，整条数据
+                    // 通道（相机拉流、文件传输、窗口帧共用）就此报废。应答与背压同形。
+                    let mut sink = io::sink();
+                    io::copy(&mut (&mut reader).take(bytes as u64), &mut sink)?;
+                    pipe.write_all(b"{\"ok\":true,\"accepted\":false}\n")?;
+                } else {
+                    let mut payload = vec![0u8; bytes];
+                    if bytes > 0 {
+                        reader.read_exact(&mut payload)?;
+                    }
+                    let accepted = match (&env.windows, parse_frame_header(&header_line)) {
+                        (Some(host), Some(header)) => host.accept_frame(&header, &payload),
+                        _ => false,
+                    };
+                    let response = format!("{{\"ok\":true,\"accepted\":{accepted}}}\n");
+                    pipe.write_all(response.as_bytes())?;
                 }
-                let mut payload = vec![0u8; bytes];
-                if bytes > 0 {
-                    reader.read_exact(&mut payload)?;
-                }
-                let accepted = match (&env.windows, parse_frame_header(&header_line)) {
-                    (Some(host), Some(header)) => host.accept_frame(&header, &payload),
-                    _ => false,
-                };
-                let response = format!("{{\"ok\":true,\"accepted\":{accepted}}}\n");
-                pipe.write_all(response.as_bytes())?;
             }
             _ => {
                 let resp = format!(
