@@ -21,6 +21,11 @@
 #   # ninja continues from the existing out/.
 set -euo pipefail
 
+# Print a terminal marker on any failure, the same one the per-batch scripts print. A
+# preflight failure otherwise leaves the log ending in an Error line with nothing a
+# watcher can match, and the fetch-dist wait would sit there until its timeout.
+trap 'echo "===== ABORTED $(date -Is) ====="' ERR
+
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$root"
 
