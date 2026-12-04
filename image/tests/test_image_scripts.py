@@ -824,6 +824,11 @@ class FreezeScopeTests(unittest.TestCase):
         script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
         self.assertIn("ro.openwsa.image.version=1.0.0", script)
         self.assertIn("PRODUCT_PRODUCT_PROPERTIES is missing ro.openwsa.image.version", script)
+        # PRODUCT_PRODUCT_PROPERTIES land in the product partition's build.prop, not the
+        # system one; a build-end check against system/build.prop aborts a good build
+        # (2026-12-05, first b12 user build).
+        self.assertIn("product/build.prop", script)
+        self.assertIn("product_partition_prop", script)
 
     def test_cloud_build_supports_two_variants_from_one_tree(self) -> None:
         script = (IMAGE_DIR.parent / "tools/cloud/build-image.sh").read_text(encoding="utf-8")

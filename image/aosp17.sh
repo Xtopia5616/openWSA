@@ -1276,13 +1276,18 @@ if [[ $product == "$openwsa_product" ]]; then
     done
     # Freeze identity (ADR-0025): build.prop must name the variant and the image version,
     # otherwise the two variants are indistinguishable after the build and the agent's
-    # STATUS_REPORT cannot identify the image.
+    # STATUS_REPORT cannot identify the image. ro.build.type lives in the system
+    # build.prop; PRODUCT_PRODUCT_PROPERTIES (ro.openwsa.image.version) land in the
+    # product partition's build.prop, so check that file for the version.
     product_build_prop=$OUT_DIR/target/product/$product/system/build.prop
     [[ -f $product_build_prop ]] || die "build.prop missing: $product_build_prop"
     grep -Fq "ro.build.type=$build_variant" "$product_build_prop" ||
         die "build.prop ro.build.type is not $build_variant ($product_build_prop)"
-    grep -Fq 'ro.openwsa.image.version=1.0.0' "$product_build_prop" ||
-        die "build.prop has no ro.openwsa.image.version=1.0.0 ($product_build_prop)"
+    product_partition_prop=$OUT_DIR/target/product/$product/product/build.prop
+    [[ -f $product_partition_prop ]] ||
+        die "product partition build.prop missing: $product_partition_prop"
+    grep -Fq 'ro.openwsa.image.version=1.0.0' "$product_partition_prop" ||
+        die "product build.prop has no ro.openwsa.image.version=1.0.0 ($product_partition_prop)"
     # The WebView provider list only takes effect when it is baked into framework-res.apk;
     # shipped as a runtime RRO it is a silent no-op (see preflight, ADR-0025).
     framework_res=$OUT_DIR/target/product/$product/system/framework/framework-res.apk
