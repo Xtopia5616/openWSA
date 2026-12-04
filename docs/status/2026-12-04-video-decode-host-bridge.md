@@ -9,7 +9,7 @@
 | `crates/launcher/src/vm/video.rs` | MFT 枚举（硬件优先，退软件）、同步/异步 MFT 两条路径、NV12 取出（`IMF2DBuffer2` 对齐行宽优先）、Annex-B 访问单元切分、`VIDEO_*` 协议、`probe_file` |
 | `crates/launcher/src/vm/bridge.rs` | `HostBridge` 新增 `\\.\pipe\<guid>\vsock-5002` 服务端，连接线程交给 `video::handle_video_connection` |
 | `crates/launcher/src/cli.rs`、`vm/mod.rs` | `openwsa video list`、`openwsa video probe <文件> [--codec avc\|hevc] [--out <目录>]` |
-| `crates/launcher/tests/data/` | `tiny.h264`（5 帧 64×64，baseline，keyint=1）、`tiny30.h264`（30 帧 64×64）、`hd1080.h264`（10 帧 1920×1080），都由本机 ffmpeg 生成，命令写在测试注释里 |
+| `crates/launcher/tests/data/tiny.h264` | 5 帧 64×64、baseline、keyint=1，由本机 ffmpeg 生成；30 帧与 1080p 的样本只用于本文的实测，没有进仓库 |
 
 `VIDEO_*` 的操作与语义写进了[客机代理协议](../design/guest-agent.md) 3.2：`VIDEO_CONFIGURE` / `VIDEO_SUBMIT`（行头后跟二进制载荷）/ `VIDEO_POLL` / `VIDEO_FLUSH` / `VIDEO_DRAIN` / `VIDEO_CLOSE` / `VIDEO_STATS`。
 
@@ -22,11 +22,11 @@
 > openwsa video probe crates\launcher\tests\data\tiny.h264
 {"codec":"avc","hardware":false,"mft":"Microsoft H264 Video Decoder MFT","width":64,"height":64,"frames":5,"elapsed_ms":162,"dropped":0}
 
-> openwsa video probe crates\launcher\tests\data\hd1080.h264
+> openwsa video probe .artifacts\hd1080.h264   # 10 帧 1920×1080，实测用样本
 {"codec":"avc","hardware":false,"mft":"Microsoft H264 Video Decoder MFT","width":1920,"height":1088,"frames":10,"elapsed_ms":182,"dropped":0}
 ```
 
-- `cargo test --offline`：**90 项通过**，其中 `vm::video` 四项——访问单元切分（5 帧切成 5 段、每段一个 `first_mb_in_slice=0`）、MFT 枚举非空、真实解码 5 帧到 NV12（校验 `stride×64×3/2` 与亮度方差）、经命名管道跑完整 `VIDEO_*` 协议。
+- `cargo test --offline`：**90 项通过**，其中 `vm::video` 五项——访问单元切分（5 帧切成 5 段、每段一个 `first_mb_in_slice=0`）、MFT 枚举非空、真实解码 5 帧到 NV12（校验 `stride×64×3/2` 与亮度方差）、经命名管道跑完整 `VIDEO_*` 协议。
 - `cargo clippy --offline --all-targets -- -D warnings` 通过。
 - **正确性对照**：`video probe tiny.h264 --out …` 落盘的 5 帧 NV12 与 `ffmpeg -i tiny.h264 -pix_fmt nv12 -f rawvideo` 的输出**逐字节一致**（5 帧各 6144 字节，差异 0）。
 - 1080p 的输出高度是 **1088**（NV12 对齐），客机组件要按 Codec2 的 `C2StreamPictureSizeInfo` 裁掉多出来的行。
