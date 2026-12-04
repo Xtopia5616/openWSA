@@ -340,6 +340,10 @@ pub enum HostCommand {
     },
     LocationClear,
     Display0Focus,
+    /// 动态设置客机主屏密度（`Settings.Secure.DISPLAY_DENSITY_FORCED`，等价 `wm density`）。
+    DisplayDensity {
+        density: u32,
+    },
     /// 多窗口：在客机建一块可信虚拟显示并返回 `display_id`。
     WindowCreate {
         window_id: u64,
@@ -371,6 +375,7 @@ impl HostCommand {
             Self::LocationSet { .. } => "LOCATION_SET",
             Self::LocationClear => "LOCATION_CLEAR",
             Self::Display0Focus => "DISPLAY0_FOCUS",
+            Self::DisplayDensity { .. } => "DISPLAY_DENSITY",
             Self::WindowCreate { .. } => "WINDOW_CREATE",
             Self::WindowResize { .. } => "WINDOW_RESIZE",
             Self::WindowClose { .. } => "WINDOW_CLOSE",
@@ -421,6 +426,9 @@ impl HostCommand {
             ),
             Self::LocationClear => format!("{{\"id\":{id},\"op\":\"LOCATION_CLEAR\"}}"),
             Self::Display0Focus => format!("{{\"id\":{id},\"op\":\"DISPLAY0_FOCUS\"}}"),
+            Self::DisplayDensity { density } => {
+                format!("{{\"id\":{id},\"op\":\"DISPLAY_DENSITY\",\"density\":{density}}}")
+            }
             Self::WindowCreate {
                 window_id,
                 package,
@@ -467,6 +475,12 @@ pub struct GuestStatus {
     pub notification: bool,
     pub display_count: u32,
     pub native_bridge: String,
+    /// `ro.openwsa.image.version`（缺失时为空串）。
+    pub image_version: String,
+    /// `ro.build.type`（`user`/`userdebug`）。
+    pub build_type: String,
+    /// 可用解码组件名，筛选 `c2.openwsa.*`（MediaCodecList）。
+    pub decoders: Vec<String>,
     pub updated_ms: u64,
 }
 
@@ -1493,17 +1507,29 @@ pub fn handle_control_request(line: &str, state: &Mutex<BridgeState>, env: &Brid
                 notification: extract_json_bool(line, "notification").unwrap_or(false),
                 display_count: extract_json_u64(line, "display_count").unwrap_or(0) as u32,
                 native_bridge: extract_json_string(line, "native_bridge").unwrap_or_default(),
+                image_version: extract_json_string(line, "image_version").unwrap_or_default(),
+                build_type: extract_json_string(line, "build_type").unwrap_or_default(),
+                decoders: extract_json_string_array(line, "decoders"),
                 updated_ms: now_ms(),
             };
             state.lock().unwrap_or_else(|e| e.into_inner()).status = status.clone();
+            let decoders = status
+                .decoders
+                .iter()
+                .map(|d| json_escape(d))
+                .collect::<Vec<_>>()
+                .join(",");
             let json = format!(
-                "{{\"boot_completed\":{},\"ime_ready\":{},\"accessibility\":{},\"notification\":{},\"display_count\":{},\"native_bridge\":{},\"updated_ms\":{}}}",
+                "{{\"boot_completed\":{},\"ime_ready\":{},\"accessibility\":{},\"notification\":{},\"display_count\":{},\"native_bridge\":{},\"image_version\":{},\"build_type\":{},\"decoders\":[{}],\"updated_ms\":{}}}",
                 status.boot_completed,
                 status.ime_ready,
                 status.accessibility,
                 status.notification,
                 status.display_count,
                 json_escape(&status.native_bridge),
+                json_escape(&status.image_version),
+                json_escape(&status.build_type),
+                decoders,
                 status.updated_ms
             );
             if let Some(dir) = &env.run_dir {

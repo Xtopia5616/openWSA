@@ -1,4 +1,10 @@
-//! 原生 Rust `ttyS0` 串口控制台管理：日志落盘、启动完成探测与动态 DPI 下发。
+//! 原生 Rust `ttyS0` 串口控制台管理：日志落盘、`console` shell 探测与启动探测写入口。
+//!
+//! 开机判定以客机代理的 `STATUS_REPORT.boot_completed` 为主（见 `mod::wait_for_boot`）；
+//! 串口只作为 **userdebug/eng** 镜像的回退通道。`user` 构建里 `ro.debuggable=0`，init 不会
+//! 启动 `console` 服务（`on property:ro.debuggable=1` 才 `start console`），8250 输入没有 shell
+//! 读取、也回显不出来，所以这里先观察串口上有没有 `console:/ $` / `console:/ #` 提示符，
+//! 出现才说明串口 shell 可用，`mod::wait_for_boot` 才会写 `getprop sys.boot_completed` 探测。
 
 use std::fs::OpenOptions;
 use std::io;
@@ -18,8 +24,14 @@ use super::pipe::open_client_pipe;
 
 const BOOT_MARKER_SUBSTR: &str = "init: processing action (sys.boot_completed=1)";
 
+/// userdebug/eng 镜像里 init 才启动 ttyS0 上的 `console` shell，提示符形如
+/// `console:/ $`（shell 用户）或 `console:/ #`（root，`su 0` 后）。串口日志里提示符常与
+/// 内核行连在一起（提示符没有换行），所以按子串匹配而不是整行匹配。
+const CONSOLE_SHELL_PROMPTS: [&str; 2] = ["console:/ $", "console:/ #"];
+
 pub struct ConsoleHandle {
     booted: Arc<AtomicBool>,
+    shell_seen: Arc<AtomicBool>,
     reader_thread: Option<JoinHandle<()>>,
     writer: Option<std::fs::File>,
 }
@@ -55,7 +67,9 @@ impl ConsoleHandle {
         };
 
         let booted = Arc::new(AtomicBool::new(false));
+        let shell_seen = Arc::new(AtomicBool::new(false));
         let reader_booted = Arc::clone(&booted);
+        let reader_shell = Arc::clone(&shell_seen);
         let reader_stop = Arc::clone(&stop);
 
         let reader_thread = thread::Builder::new()
@@ -88,11 +102,18 @@ impl ConsoleHandle {
                             line_acc.push_str(&chunk);
                             while let Some(pos) = line_acc.find('\n') {
                                 let line: String = line_acc.drain(..=pos).collect();
-                                if line_matches_boot(&line, &token) {
+                                let saw_shell = note_shell(&line, &reader_shell);
+                                if (saw_shell || reader_shell.load(Ordering::SeqCst))
+                                    && line_matches_boot(&line, &token)
+                                {
                                     reader_booted.store(true, Ordering::SeqCst);
                                 }
                             }
-                            if line_matches_boot(&line_acc, &token) {
+                            // 提示符没有换行，可能停在累加缓冲里；启动标记同理。
+                            let shell_in_acc = note_shell(&line_acc, &reader_shell);
+                            if (shell_in_acc || reader_shell.load(Ordering::SeqCst))
+                                && line_matches_boot(&line_acc, &token)
+                            {
                                 reader_booted.store(true, Ordering::SeqCst);
                             }
                             if line_acc.len() > 8192 {
@@ -106,61 +127,34 @@ impl ConsoleHandle {
 
         Ok(Self {
             booted,
+            shell_seen,
             reader_thread: Some(reader_thread),
             writer: Some(writer),
         })
     }
 
-    /// 轮询客机 `sys.boot_completed=1`，返回自 `started` 起经过的启动秒数。
-    pub fn wait_for_boot(
-        &mut self,
-        started: Instant,
-        timeout: Duration,
-        token: &str,
-        stop: &AtomicBool,
-    ) -> io::Result<f64> {
-        let probe_cmd = build_boot_probe_command(token);
-        let deadline = Instant::now() + timeout;
-        let mut next_probe = Instant::now() + Duration::from_secs(2);
-
-        while !self.booted.load(Ordering::SeqCst) {
-            if stop.load(Ordering::Relaxed) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "收到停止信号，终止等待客机启动",
-                ));
-            }
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "等待 sys.boot_completed=1 超时（{:.0}s）",
-                        timeout.as_secs_f64()
-                    ),
-                ));
-            }
-            if Instant::now() >= next_probe {
-                if let Some(writer) = self.writer.as_mut() {
-                    let _ = writer.write_all(probe_cmd.as_bytes());
-                    let _ = writer.flush();
-                }
-                next_probe = Instant::now() + Duration::from_millis(600);
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-
-        Ok(started.elapsed().as_secs_f64())
+    /// 串口上是否出现过 `console` shell 提示符（即 userdebug/eng 镜像的 ttyS0 shell 可用）。
+    /// `user` 镜像不会启动 `console` 服务，该值恒为 false，因此宿主不会往串口写 getprop。
+    pub fn shell_seen(&self) -> bool {
+        self.shell_seen.load(Ordering::SeqCst)
     }
 
-    /// 通过 `ttyS0` 动态设置客机显示密度（无需启动前重写 `initrd.img`）。
-    pub fn apply_dynamic_dpi(&mut self, dpi: u32) -> io::Result<()> {
+    /// 串口上是否已经看到 `sys.boot_completed=1`（`console` shell 执行探测命令的输出或
+    /// init 的启动标记）。只有 `shell_seen()` 之后才会置位。
+    pub fn booted(&self) -> bool {
+        self.booted.load(Ordering::SeqCst)
+    }
+
+    /// 往 ttyS0 写一行 `getprop sys.boot_completed` 探测（回退通道；调用方须先确认
+    /// `shell_seen()`，否则 user 镜像上没人读这行）。
+    pub fn send_boot_probe(&mut self, token: &str) -> io::Result<()> {
         let Some(writer) = self.writer.as_mut() else {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "console writer 已关闭",
             ));
         };
-        writeln!(writer, "\nsu 0 wm density {dpi}")?;
+        writer.write_all(build_boot_probe_command(token).as_bytes())?;
         writer.flush()
     }
 
@@ -177,6 +171,16 @@ impl ConsoleHandle {
             Some(writer) => writer.try_clone().map(Some),
             None => Ok(None),
         }
+    }
+}
+
+/// 记录一行（或缓冲尾部）里出现的 console shell 提示符，返回本行是否出现。
+fn note_shell(line: &str, shell_seen: &AtomicBool) -> bool {
+    if line_matches_console_shell(line) {
+        shell_seen.store(true, Ordering::SeqCst);
+        true
+    } else {
+        false
     }
 }
 
@@ -242,6 +246,13 @@ pub fn line_matches_boot(line: &str, token: &str) -> bool {
     trimmed.starts_with(token) && !trimmed.contains("\"\"") && !trimmed.contains("echo ")
 }
 
+/// 该行（或行尾缓冲）里是否出现 userdebug console shell 的提示符。
+pub fn line_matches_console_shell(line: &str) -> bool {
+    CONSOLE_SHELL_PROMPTS
+        .iter()
+        .any(|prompt| line.contains(prompt))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,5 +267,23 @@ mod tests {
             "[   17.42] init: processing action (sys.boot_completed=1) from (/system/etc/init/hw/init.rc:1237)",
             token
         ));
+    }
+
+    #[test]
+    fn console_prompt_marks_the_serial_shell_as_available() {
+        // 提示符通常没有换行，后面跟着内核日志或命令回显。
+        assert!(line_matches_console_shell(
+            "console:/ $ [    4.101241] init: starting service 'boringssl_self_test64'..."
+        ));
+        assert!(line_matches_console_shell("console:/ # "));
+        assert!(line_matches_console_shell(
+            "\r\nconsole:/ $ [ \"$(getprop sys.boot_completed)\" = 1 ] && echo OWBOOT1\"\"8ee1926"
+        ));
+        // user 镜像只有内核/init 日志，没有 console 服务，也就没有提示符。
+        assert!(!line_matches_console_shell(
+            "[   12.34] init: processing action (sys.boot_completed=1) from (/system/etc/init/hw/init.rc:1237)"
+        ));
+        assert!(!line_matches_console_shell("console:/\r\n"));
+        assert!(!line_matches_console_shell(""));
     }
 }

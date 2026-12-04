@@ -784,43 +784,80 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
     // 连上以后外部工具（`tools/m0/console.py`）就连不进来，验收时没法在客机里跑命令。
     // 跳过探测时把串口整个让出去，启动探测与命令下发由外部工具完成。
     let mut console_handle = if cfg.boot_probe {
-        Some(
-            console::ConsoleHandle::connect(
-                &console_pipe,
-                run_dir.join("console-input.log"),
-                boot_token.clone(),
-                Duration::from_secs(60),
-                Arc::clone(&stop_flag),
-            )
-            .map_err(|e| format!("连接串口控制台失败：{e}"))?,
-        )
+        match console::ConsoleHandle::connect(
+            &console_pipe,
+            run_dir.join("console-input.log"),
+            boot_token.clone(),
+            Duration::from_secs(60),
+            Arc::clone(&stop_flag),
+        ) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                // 串口只是 userdebug 回退通道（user 镜像没有 console shell）；连不上不该妨碍
+                // 以客机代理为准的开机判定，--console-script 之类的串口功能降级为不可用。
+                eprintln!("openwsa：连接串口控制台失败（{err}），继续以客机代理判定启动");
+                None
+            }
+        }
     } else {
         None
     };
 
     let mut boot_seconds: Option<f64> = None;
-    if let Some(handle) = console_handle.as_mut() {
-        let secs = handle
-            .wait_for_boot(
-                started,
-                Duration::from_secs(cfg.timeout_secs),
-                &boot_token,
-                &stop_flag,
-            )
-            .map_err(|e| {
-                let _ = stop_via_pipe(&crosvm, &control_pipe);
-                format!("{e}")
-            })?;
-        boot_seconds = Some(secs);
-        println!("客机启动完成：{secs:.2}s");
+    let mut boot_source = "";
+    if cfg.boot_probe {
+        // 开机判定以客机代理为准：轮询 bridge 落盘的最近一次 STATUS_REPORT（guest-status.json）。
+        // 串口 getprop 只在串口上出现 userdebug/eng 的 console shell 提示符时才作为回退，
+        // `user` 镜像（ro.debuggable=0）没有 console 服务，不会走串口探测。
+        let boot = wait_for_boot(
+            &run_dir,
+            console_handle.as_mut(),
+            started,
+            Duration::from_secs(cfg.timeout_secs),
+            &boot_token,
+            &stop_flag,
+        )
+        .inspect_err(|_| {
+            let _ = stop_via_pipe(&crosvm, &control_pipe);
+        })?;
+        boot_seconds = Some(boot.seconds);
+        boot_source = boot.source.name();
+        println!(
+            "客机启动完成：{:.2}s（{}）",
+            boot.seconds,
+            boot.source.describe(&boot.build_type)
+        );
+        // 镜像身份（ADR-0025）：冻结版镜像在 STATUS_REPORT 里上报 `ro.openwsa.image.version`、
+        // `ro.build.type` 与 `c2.openwsa.*` 解码组件；启动时打印一份，验收时不用再翻日志。
+        if let Ok(status) = commands::query_status(&command_pipe) {
+            if !status.image_version.is_empty() {
+                println!("客机镜像版本：{}", status.image_version);
+            }
+            if !status.build_type.is_empty() {
+                println!("客机构建类型：{}", status.build_type);
+            }
+            if !status.decoders.is_empty() {
+                println!("客机解码组件：{}", status.decoders.join(", "));
+            }
+        }
         if cfg.dpi.is_some() || cfg.auto_dpi || cfg.preset != DisplayPreset::Legacy {
-            let _ = handle.apply_dynamic_dpi(effective_dpi);
+            // DPI 走代理命令通道：写 Settings.Secure.DISPLAY_DENSITY_FORCED（与 wm density 等价）。
+            // user 镜像没有串口 shell 也没有 su，这里不再有串口回退。
+            match commands::apply_display_density(
+                &command_pipe,
+                effective_dpi,
+                Duration::from_secs(15),
+                &stop_flag,
+            ) {
+                Ok(()) => println!("openwsa：客机显示密度已设为 {effective_dpi} dpi"),
+                Err(err) => eprintln!("openwsa：动态 DPI 下发失败：{err}"),
+            }
         }
     }
 
     if let Some(secs) = boot_seconds {
         let metrics = format!(
-            "boot_seconds={secs:.3}\nvmm_pid={vmm_pid}\ndisplay={}x{}@{effective_dpi}\ngpu={}\nwindow_mode={}\n",
+            "boot_seconds={secs:.3}\nboot_source={boot_source}\nvmm_pid={vmm_pid}\ndisplay={}x{}@{effective_dpi}\ngpu={}\nwindow_mode={}\n",
             width,
             height,
             cfg.gpu.name(),
@@ -910,6 +947,174 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
         let _ = handle.join();
     }
     Ok(final_exit)
+}
+
+/// 轮询客机代理 `STATUS_REPORT` 落盘文件的间隔（`guest-status.json`）。
+const BOOT_STATUS_POLL: Duration = Duration::from_millis(250);
+/// 串口回退时写 `getprop sys.boot_completed` 探测的间隔（8250 输入侧会丢行，宁慢勿密）。
+const BOOT_SERIAL_PROBE: Duration = Duration::from_millis(600);
+/// 串口先看到启动标记时，再给代理一点时间，避免把来源误记成串口回退。
+const SERIAL_BOOT_GRACE: Duration = Duration::from_millis(1000);
+
+/// 开机判定来自客机代理还是串口回退。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BootSource {
+    /// 客机代理 `STATUS_REPORT.boot_completed`（user 与 userdebug 都可用，主判定）。
+    AgentStatusReport,
+    /// 串口 `getprop sys.boot_completed`（仅 userdebug/eng：串口上有 `console` shell 提示符）。
+    SerialConsoleFallback,
+}
+
+impl BootSource {
+    fn name(self) -> &'static str {
+        match self {
+            Self::AgentStatusReport => "agent",
+            Self::SerialConsoleFallback => "serial",
+        }
+    }
+
+    fn describe(self, build_type: &str) -> String {
+        match self {
+            Self::AgentStatusReport if build_type.is_empty() => {
+                "客机代理 STATUS_REPORT".to_string()
+            }
+            Self::AgentStatusReport => {
+                format!("客机代理 STATUS_REPORT，build_type={build_type}")
+            }
+            Self::SerialConsoleFallback => "串口 getprop 回退（userdebug console）".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct BootOutcome {
+    seconds: f64,
+    source: BootSource,
+    /// 代理上报的 `ro.build.type`（串口回退时通常也已经拿到；未知时为空串）。
+    build_type: String,
+}
+
+/// 读 bridge 落盘的最近一次 `STATUS_REPORT`：返回 `(boot_completed, build_type)`。
+/// 文件还没出现（代理未连接）或正在被写时返回 `None`，下一轮再试。
+fn read_guest_status(run_dir: &Path) -> Option<(bool, String)> {
+    let text = fs::read_to_string(run_dir.join("guest-status.json")).ok()?;
+    Some((
+        bridge::extract_json_bool(&text, "boot_completed").unwrap_or(false),
+        bridge::extract_json_string(&text, "build_type").unwrap_or_default(),
+    ))
+}
+
+/// 等客机启动完成：优先客机代理的 `STATUS_REPORT.boot_completed`，串口只作 userdebug 回退。
+///
+/// 串口回退的启用条件不是镜像变体标志（media 目录里没有变体元数据），而是 ttyS0 上是否
+/// 真的出现了 `console` shell 提示符：`user` 构建 `ro.debuggable=0`，init 不启动 console
+/// 服务，串口上没有 shell、写了 getprop 也没人执行，因此不会误用回退通道。
+fn wait_for_boot(
+    run_dir: &Path,
+    mut console: Option<&mut console::ConsoleHandle>,
+    started: Instant,
+    timeout: Duration,
+    token: &str,
+    stop: &AtomicBool,
+) -> Result<BootOutcome, String> {
+    let deadline = Instant::now() + timeout;
+    let mut next_status_poll = Instant::now();
+    let mut next_serial_probe = Instant::now();
+    let mut agent_reported = false;
+    let mut agent_build_type = String::new();
+    let mut serial_shell_seen = false;
+    let mut serial_probe_written = false;
+    let mut serial_boot_at: Option<Instant> = None;
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err("收到停止信号，终止等待客机启动".to_string());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(boot_timeout_message(
+                timeout,
+                agent_reported,
+                &agent_build_type,
+                serial_shell_seen,
+                serial_probe_written,
+            ));
+        }
+
+        if now >= next_status_poll {
+            next_status_poll = now + BOOT_STATUS_POLL;
+            if let Some((booted, build_type)) = read_guest_status(run_dir) {
+                agent_reported = true;
+                if !build_type.is_empty() {
+                    agent_build_type = build_type;
+                }
+                if booted {
+                    return Ok(BootOutcome {
+                        seconds: started.elapsed().as_secs_f64(),
+                        source: BootSource::AgentStatusReport,
+                        build_type: agent_build_type,
+                    });
+                }
+            }
+        }
+
+        if let Some(handle) = console.as_deref_mut() {
+            serial_shell_seen |= handle.shell_seen();
+            if serial_boot_at.is_none() && handle.booted() {
+                serial_boot_at = Some(Instant::now());
+            }
+            if serial_shell_seen && now >= next_serial_probe {
+                let _ = handle.send_boot_probe(token);
+                serial_probe_written = true;
+                next_serial_probe = now + BOOT_SERIAL_PROBE;
+            }
+        }
+
+        // 串口先看到 boot_completed 时留一点宽限：正常情况下代理会在同一时刻上报，
+        // 优先记成代理判定，串口仅作为代理不工作时真正兜底的来源。
+        if let Some(at) = serial_boot_at
+            && at.elapsed() >= SERIAL_BOOT_GRACE
+        {
+            return Ok(BootOutcome {
+                seconds: started.elapsed().as_secs_f64(),
+                source: BootSource::SerialConsoleFallback,
+                build_type: agent_build_type,
+            });
+        }
+
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// 启动等待超时的错误信息：说清代理是否上报过、串口回退是否可用，方便直接定位
+/// `user` 镜像里代理没起来还是代理正常但系统卡在启动。
+fn boot_timeout_message(
+    timeout: Duration,
+    agent_reported: bool,
+    build_type: &str,
+    serial_shell_seen: bool,
+    serial_probe_written: bool,
+) -> String {
+    let mut message = format!("等待客机启动完成超时（{:.0}s）：", timeout.as_secs_f64());
+    if agent_reported {
+        message.push_str("客机代理已上报 STATUS_REPORT，但 boot_completed 一直为 false");
+        if !build_type.is_empty() {
+            message.push_str(&format!("（build_type={build_type}）"));
+        }
+    } else {
+        message.push_str("没有收到客机代理的 STATUS_REPORT（代理未连接或服务没起来）");
+    }
+    if serial_shell_seen && serial_probe_written {
+        message.push_str("；串口回退探测也没有看到 sys.boot_completed=1");
+    } else if serial_shell_seen {
+        message.push_str("；串口 console shell 已出现但还没写出探测");
+    } else {
+        message.push_str(
+            "；串口上没有出现 console shell（user 构建符合预期：user 镜像没有串口 shell 和 su，\
+             开机判定只能由代理完成）",
+        );
+    }
+    message
 }
 
 fn wait_child_with_timeout(
@@ -1385,5 +1590,112 @@ mod tests {
 
         let verbose = build_kernel_cmdline(raw, false);
         assert!(verbose.contains("console=ttyS0 earlycon=uart8250,io,0x3f8"));
+    }
+
+    fn temp_run_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openwsa-boot-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn boot_wait_prefers_the_agent_status_report() {
+        let dir = temp_run_dir("agent");
+        let status_path = dir.join("guest-status.json");
+        let writer = thread::spawn(move || {
+            // 模拟代理：先报 boot_completed=false（此时镜像身份已可见），再报 true。
+            thread::sleep(Duration::from_millis(100));
+            fs::write(
+                &status_path,
+                "{\"boot_completed\":false,\"build_type\":\"userdebug\"}",
+            )
+            .unwrap();
+            thread::sleep(Duration::from_millis(200));
+            fs::write(
+                &status_path,
+                "{\"boot_completed\":true,\"build_type\":\"userdebug\"}",
+            )
+            .unwrap();
+        });
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        let outcome = wait_for_boot(
+            &dir,
+            None,
+            started,
+            Duration::from_secs(5),
+            "OWBOOTtest",
+            &stop,
+        )
+        .unwrap();
+        writer.join().unwrap();
+        assert_eq!(outcome.source, BootSource::AgentStatusReport);
+        assert_eq!(outcome.build_type, "userdebug");
+        assert!(outcome.seconds < 5.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn boot_wait_times_out_with_a_clear_error() {
+        let dir = temp_run_dir("timeout");
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        let err = wait_for_boot(
+            &dir,
+            None,
+            started,
+            Duration::from_millis(300),
+            "OWBOOTtest",
+            &stop,
+        )
+        .unwrap_err();
+        assert!(err.contains("等待客机启动完成超时"), "{err}");
+        assert!(err.contains("STATUS_REPORT"), "{err}");
+        assert!(err.contains("user 构建"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn boot_wait_aborts_on_the_stop_signal() {
+        let dir = temp_run_dir("stop");
+        let stop = AtomicBool::new(true);
+        let started = Instant::now();
+        let err = wait_for_boot(
+            &dir,
+            None,
+            started,
+            Duration::from_secs(5),
+            "OWBOOTtest",
+            &stop,
+        )
+        .unwrap_err();
+        assert!(err.contains("停止信号"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn boot_timeout_message_describes_both_channels() {
+        let agent_missing = boot_timeout_message(Duration::from_secs(120), false, "", false, false);
+        assert!(
+            agent_missing.contains("没有收到客机代理"),
+            "{agent_missing}"
+        );
+        assert!(agent_missing.contains("console shell"), "{agent_missing}");
+
+        // userdebug 上串口 shell 出现过、也写了探测，但系统卡在启动。
+        let serial_stuck =
+            boot_timeout_message(Duration::from_secs(120), true, "userdebug", true, true);
+        assert!(
+            serial_stuck.contains("build_type=userdebug"),
+            "{serial_stuck}"
+        );
+        assert!(serial_stuck.contains("串口回退探测"), "{serial_stuck}");
     }
 }

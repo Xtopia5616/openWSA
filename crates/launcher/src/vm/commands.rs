@@ -21,7 +21,9 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
+use std::time::Instant;
 
+use super::apps;
 use super::bridge;
 use super::bridge::BridgeEnv;
 use super::bridge::BridgeState;
@@ -226,14 +228,24 @@ fn handle_command_request(line: &str, state: &Mutex<BridgeState>, env: &BridgeEn
                 })
                 .collect();
             let status = &guard.status;
+            // 镜像身份（ADR-0025）：`user`/`userdebug` 两个变体在 `openwsa status` 里要能分辨，
+            // 解码组件是否进镜像也由这里核对；agent.log 由 bridge 落盘同一份字段。
+            let decoders: Vec<String> = status
+                .decoders
+                .iter()
+                .map(|name| bridge::json_escape(name))
+                .collect();
             format!(
-                "{{\"ok\":true,\"status\":{{\"boot_completed\":{},\"ime_ready\":{},\"accessibility\":{},\"notification\":{},\"display_count\":{},\"native_bridge\":{},\"updated_ms\":{}}},\"commands\":[{}],\"apps\":{},\"notifications\":{}}}\n",
+                "{{\"ok\":true,\"status\":{{\"boot_completed\":{},\"ime_ready\":{},\"accessibility\":{},\"notification\":{},\"display_count\":{},\"native_bridge\":{},\"image_version\":{},\"build_type\":{},\"decoders\":[{}],\"updated_ms\":{}}},\"commands\":[{}],\"apps\":{},\"notifications\":{}}}\n",
                 status.boot_completed,
                 status.ime_ready,
                 status.accessibility,
                 status.notification,
                 status.display_count,
                 bridge::json_escape(&status.native_bridge),
+                bridge::json_escape(&status.image_version),
+                bridge::json_escape(&status.build_type),
+                decoders.join(","),
                 status.updated_ms,
                 commands.join(","),
                 guard.apps.len(),
@@ -259,6 +271,22 @@ fn handle_command_request(line: &str, state: &Mutex<BridgeState>, env: &BridgeEn
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             let id = guard.enqueue(HostCommand::Display0Focus);
             env.log_line("commands.log", &format!("queue {id} DISPLAY0_FOCUS"));
+            format!("{{\"ok\":true,\"command_id\":{id}}}\n")
+        }
+        "DISPLAY_DENSITY" => {
+            // 动态 DPI：`user` 镜像没有串口 shell 也没有 su，所以由代理写
+            // Settings.Secure.DISPLAY_DENSITY_FORCED（与 `wm density` 同一条设置）。
+            let raw = bridge::extract_json_u64(line, "density").unwrap_or(0);
+            if !(72..=1000).contains(&raw) {
+                return error_response("invalid_density");
+            }
+            let density = raw as u32;
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let id = guard.enqueue(HostCommand::DisplayDensity { density });
+            env.log_line(
+                "commands.log",
+                &format!("queue {id} DISPLAY_DENSITY {density}"),
+            );
             format!("{{\"ok\":true,\"command_id\":{id}}}\n")
         }
         "LOCATION_SET" => {
@@ -396,6 +424,94 @@ pub fn send_request(pipe_name: &str, request: &str) -> Result<String, String> {
     Ok(response)
 }
 
+/// 客机代理最近一次 `STATUS_REPORT` 里宿主关心的部分（`STATUS` 应答的 `status` 对象）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GuestStatusView {
+    pub updated_ms: u64,
+    pub boot_completed: bool,
+    pub image_version: String,
+    pub build_type: String,
+    pub decoders: Vec<String>,
+}
+
+/// 解析 `STATUS` 应答里的 `status` 对象；字段缺失按缺省值处理（老代理不报镜像身份）。
+pub fn parse_status_response(reply: &str) -> GuestStatusView {
+    GuestStatusView {
+        updated_ms: bridge::extract_json_u64(reply, "updated_ms").unwrap_or(0),
+        boot_completed: bridge::extract_json_bool(reply, "boot_completed").unwrap_or(false),
+        image_version: bridge::extract_json_string(reply, "image_version").unwrap_or_default(),
+        build_type: bridge::extract_json_string(reply, "build_type").unwrap_or_default(),
+        decoders: bridge::extract_json_string_array(reply, "decoders"),
+    }
+}
+
+/// 请求一次 `STATUS`（`openwsa status` 与 `openwsa run` 的启动等待共用）。
+pub fn query_status(pipe_name: &str) -> Result<GuestStatusView, String> {
+    let reply = send_request(pipe_name, "{\"op\":\"STATUS\"}")?;
+    Ok(parse_status_response(&reply))
+}
+
+/// `DISPLAY_DENSITY` 命令请求；字段见 `docs/design/guest-agent.md` 2.1。
+pub fn display_density_request(density: u32) -> String {
+    format!("{{\"op\":\"DISPLAY_DENSITY\",\"density\":{density}}}")
+}
+
+/// 命令结果轮询间隔（客机 `CMD_POLL` 是 250 ms，所以不必更密）。
+const COMMAND_RESULT_POLL: Duration = Duration::from_millis(100);
+
+/// 轮询 `STATUS` 等某条宿主命令的 `CMD_RESULT`；成功返回 `Ok(())`，失败返回客机给的
+/// `error`（或超时/停止信息）。
+pub fn wait_for_command_result(
+    pipe_name: &str,
+    command_id: u64,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err("收到停止信号，终止等待命令结果".to_string());
+        }
+        let reply = send_request(pipe_name, "{\"op\":\"STATUS\"}")?;
+        if let Some((ok, error)) = apps::find_result(&reply, command_id) {
+            return if ok {
+                Ok(())
+            } else if error.is_empty() {
+                Err(format!("命令 {command_id} 执行失败（客机没有给出 error）"))
+            } else {
+                Err(error)
+            };
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "等待客机代理执行命令 {command_id} 超时（{:.0}s）",
+                timeout.as_secs_f64()
+            ));
+        }
+        thread::sleep(COMMAND_RESULT_POLL);
+    }
+}
+
+/// 通过命令通道让客机代理设置显示密度（写 `Settings.Secure.DISPLAY_DENSITY_FORCED`，
+/// 与 `wm density` 等价），并等 `CMD_RESULT` 确认。
+///
+/// `user` 镜像没有串口 console shell、也没有 `su`，这条代理路径是唯一的 DPI 通道。
+pub fn apply_display_density(
+    pipe_name: &str,
+    density: u32,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let reply = send_request(pipe_name, &display_density_request(density))?;
+    if bridge::extract_json_bool(&reply, "ok") == Some(false) {
+        return Err(bridge::extract_json_string(&reply, "error")
+            .unwrap_or_else(|| reply.trim().to_string()));
+    }
+    let id = bridge::extract_json_u64(&reply, "command_id")
+        .ok_or_else(|| format!("DISPLAY_DENSITY 应答缺少 command_id：{}", reply.trim()))?;
+    wait_for_command_result(pipe_name, id, timeout, stop)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,6 +569,118 @@ mod tests {
         });
         let response = send_request(&pipe_name, "{\"op\":\"PING\"}").unwrap();
         assert!(response.contains("\"echo\":\"pong\""));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn status_response_parses_image_identity() {
+        let reply = r#"{"ok":true,"status":{"boot_completed":true,"ime_ready":true,"accessibility":false,"notification":false,"display_count":1,"native_bridge":"0","image_version":"1.0.0","build_type":"userdebug","decoders":["c2.openwsa.avc.decoder","c2.openwsa.hevc.decoder"],"updated_ms":42},"commands":[],"apps":0,"notifications":0}"#;
+        let status = parse_status_response(reply);
+        assert!(status.boot_completed);
+        assert_eq!(status.image_version, "1.0.0");
+        assert_eq!(status.build_type, "userdebug");
+        assert_eq!(
+            status.decoders,
+            vec![
+                "c2.openwsa.avc.decoder".to_string(),
+                "c2.openwsa.hevc.decoder".to_string()
+            ]
+        );
+        assert_eq!(status.updated_ms, 42);
+
+        // 老代理不上报镜像身份：按缺省值处理，不能让启动等待误判。
+        let old = parse_status_response(r#"{"ok":true,"status":{"boot_completed":false}}"#);
+        assert!(!old.boot_completed);
+        assert!(old.image_version.is_empty());
+        assert!(old.build_type.is_empty());
+        assert!(old.decoders.is_empty());
+        assert_eq!(old.updated_ms, 0);
+    }
+
+    #[test]
+    fn status_command_renders_image_identity() {
+        let env = BridgeEnv::for_tests(false);
+        let state = Mutex::new(BridgeState::default());
+        {
+            let mut guard = state.lock().unwrap();
+            guard.status.boot_completed = true;
+            guard.status.image_version = "1.0.0".to_string();
+            guard.status.build_type = "user".to_string();
+            guard.status.decoders = vec!["c2.openwsa.avc.decoder".to_string()];
+        }
+        let reply = handle_command_request("{\"op\":\"STATUS\"}\n", &state, &env);
+        assert!(reply.contains("\"image_version\":\"1.0.0\""), "{reply}");
+        assert!(reply.contains("\"build_type\":\"user\""), "{reply}");
+        assert!(
+            reply.contains("\"decoders\":[\"c2.openwsa.avc.decoder\"]"),
+            "{reply}"
+        );
+        let parsed = parse_status_response(&reply);
+        assert!(parsed.boot_completed);
+        assert_eq!(parsed.build_type, "user");
+        assert_eq!(parsed.decoders, vec!["c2.openwsa.avc.decoder".to_string()]);
+    }
+
+    #[test]
+    fn display_density_command_is_queued_and_validated() {
+        let env = BridgeEnv::for_tests(false);
+        let state = Mutex::new(BridgeState::default());
+        let reply = handle_command_request(
+            "{\"op\":\"DISPLAY_DENSITY\",\"density\":320}\n",
+            &state,
+            &env,
+        );
+        assert!(reply.contains("\"command_id\":"), "{reply}");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(
+                guard.commands.front().map(|(_, command)| command),
+                Some(&HostCommand::DisplayDensity { density: 320 })
+            );
+        }
+        for bad in [
+            "{\"op\":\"DISPLAY_DENSITY\",\"density\":0}\n",
+            "{\"op\":\"DISPLAY_DENSITY\",\"density\":5000}\n",
+            "{\"op\":\"DISPLAY_DENSITY\"}\n",
+        ] {
+            let reply = handle_command_request(bad, &state, &env);
+            assert!(
+                reply.contains("invalid_density"),
+                "request={bad} reply={reply}"
+            );
+        }
+        assert_eq!(
+            display_density_request(192),
+            "{\"op\":\"DISPLAY_DENSITY\",\"density\":192}"
+        );
+    }
+
+    #[test]
+    fn display_density_waits_for_the_guest_command_result() {
+        let pipe_name = format!(r"\\.\pipe\openwsa-cmd-dpi-test-{}", std::process::id());
+        let name = pipe_name.clone();
+        let server = std::thread::spawn(move || {
+            use std::os::windows::io::AsRawHandle;
+            let replies = [
+                "{\"ok\":true,\"command_id\":7}\n",
+                "{\"ok\":true,\"status\":{\"boot_completed\":true,\"image_version\":\"\",\"build_type\":\"userdebug\",\"decoders\":[],\"updated_ms\":9},\"commands\":[{\"id\":7,\"ok\":true,\"error\":\"\",\"timestamp_ms\":9}],\"apps\":0,\"notifications\":0}\n",
+            ];
+            for reply in replies {
+                let mut pipe = bridge::create_pipe_server(&name, false).unwrap();
+                bridge::accept_pipe_client(pipe.as_raw_handle()).unwrap();
+                let mut reader = BufReader::new(pipe.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(
+                    line.contains("DISPLAY_DENSITY") || line.contains("STATUS"),
+                    "{line}"
+                );
+                pipe.write_all(reply.as_bytes()).unwrap();
+                pipe.flush().unwrap();
+            }
+        });
+        let stop = AtomicBool::new(false);
+        apply_display_density(&pipe_name, 320, Duration::from_secs(2), &stop).unwrap();
         server.join().unwrap();
     }
 }
