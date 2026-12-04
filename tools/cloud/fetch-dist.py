@@ -48,10 +48,15 @@ def load_ecs():
 
 
 def ssh(host: str, key: str, command: str, timeout: int = 60) -> subprocess.CompletedProcess:
+    # The build log carries UTF-8 Chinese; on Windows the default locale codec (GBK)
+    # raises UnicodeDecodeError while the build is still writing, and the caller then
+    # parses a None segment. Decode explicitly and never fail on a split character.
     return subprocess.run(
         ["ssh", "-i", key, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, command],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
     )
 
@@ -65,7 +70,7 @@ def scp(host: str, key: str, remote: str, local: pathlib.Path) -> None:
 
 def tail_log(host: str, key: str, log: str, size: int = 6000) -> str:
     result = ssh(host, key, f"tail -c {size} {log} 2>/dev/null", timeout=45)
-    return result.stdout
+    return result.stdout or ""
 
 
 def log_state(text: str) -> str:
