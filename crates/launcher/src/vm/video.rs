@@ -91,6 +91,11 @@ impl Decoder {
         accel: HwAccel,
         size_hint: Option<(u32, u32)>,
     ) -> Result<Self, String> {
+        // 验收用的强制失败开关（会话 4 D.5）：置上之后 VIDEO_CONFIGURE 一定失败，
+        // 客机组件返回 C2_NOT_FOUND，应用应当落到系统软解。只在调试/验收时使用。
+        if std::env::var_os("OPENWSA_VIDEO_FORCE_FAIL").is_some() {
+            return Err("OPENWSA_VIDEO_FORCE_FAIL 已设置：模拟宿主没有可用解码器".to_string());
+        }
         match backend {
             VideoBackend::Mf => Ok(Self::Mf(MfVideoDecoder::create(codec)?)),
             VideoBackend::Ffmpeg => {
@@ -993,6 +998,8 @@ fn first_mb_zero(nal: &[u8]) -> bool {
 pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io::Result<()> {
     let mut reader = BufReader::new(pipe.try_clone()?);
     let mut decoder: Option<Decoder> = None;
+    let mut submit_count = 0u32;
+    let mut polled_first_frame = false;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
@@ -1009,12 +1016,26 @@ pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io:
                 let backend = extract_json_string(&line, "backend")
                     .and_then(|value| VideoBackend::parse(&value))
                     .unwrap_or(VideoBackend::Auto);
-                let accel = extract_json_string(&line, "hwaccel")
+                // 客机不带 hwaccel 时按 auto；验收可以用 OPENWSA_VIDEO_HWACCEL 强制
+                // qsv/d3d11va/none，不必重编镜像就能对照两条后端。
+                let accel = std::env::var("OPENWSA_VIDEO_HWACCEL")
+                    .ok()
                     .and_then(|value| HwAccel::parse(&value))
+                    .or_else(|| {
+                        extract_json_string(&line, "hwaccel")
+                            .and_then(|value| HwAccel::parse(&value))
+                    })
                     .unwrap_or(HwAccel::Auto);
                 let width = extract_json_u64(&line, "width").unwrap_or(0) as u32;
                 let height = extract_json_u64(&line, "height").unwrap_or(0) as u32;
-                let size_hint = (width > 0 && height > 0).then_some((width, height));
+                // 宽高只是提示：客机 Codec2 组件在 init 时通常还没拿到真实尺寸，
+                // 会带自己接口的默认 320×240 过来。若按它起 ffmpeg 的 rawvideo
+                // 读线程，1080p 帧会按 320×240 切，第一帧就 short read
+                //（"failed to fill whole buffer"，2026-12-05 实测）。320×240 视为
+                // “没有提示”，交给 SPS 解析；真正的 320×240 码流也由 SPS 得到。
+                let hint_is_component_default = width == 320 && height == 240;
+                let size_hint = (width > 0 && height > 0 && !hint_is_component_default)
+                    .then_some((width, height));
                 match Decoder::create(codec, backend, accel, size_hint) {
                     Ok(new_decoder) => {
                         let backend_name = new_decoder.backend_name();
@@ -1059,7 +1080,15 @@ pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io:
                     continue;
                 };
                 match active.submit(&payload, pts_us) {
-                    Ok(()) => write_json(pipe, "{\"ok\":true}")?,
+                    Ok(()) => {
+                        // 前三次提交的尺寸足以判断客机送来的是访问单元还是整块输入缓冲
+                        // （Codec2 的线性块容量可能是 max-input-size），逐帧记录会淹没日志。
+                        if submit_count < 3 {
+                            submit_count += 1;
+                            env.log_line("video.log", &format!("submit #{submit_count} size={size}"));
+                        }
+                        write_json(pipe, "{\"ok\":true}")?
+                    }
                     Err(err) => {
                         env.log_line("video.log", &format!("submit failed: {err}"));
                         write_json(
@@ -1077,6 +1106,19 @@ pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io:
                 };
                 match active.poll(wait_ms.min(200)) {
                     Ok(Some(frame)) => {
+                        if !polled_first_frame {
+                            polled_first_frame = true;
+                            env.log_line(
+                                "video.log",
+                                &format!(
+                                    "first frame {}x{} stride={} bytes={}",
+                                    frame.width,
+                                    frame.height,
+                                    frame.stride,
+                                    frame.data.len()
+                                ),
+                            );
+                        }
                         if frame.data.len() > MAX_FRAME_BYTES {
                             write_json(pipe, "{\"ok\":false,\"error\":\"frame_too_large\"}")?;
                             continue;

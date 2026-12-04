@@ -49,13 +49,8 @@ constexpr size_t kMinInputBufferSize = 2 * 1024 * 1024;
 constexpr uint32_t kDefaultOutputDelay = 0;
 constexpr uint32_t kMaxOutputDelay = 34;
 constexpr uint32_t kMaxDimension = 4096;
-// 等宿主出一帧的上限。ffmpeg 后端在送进第一帧后通常几毫秒内出帧；留到 1 秒
-// 是为了覆盖宿主进程刚启动时的初始化。超过就先把工作项挂着，等下一次输入或
-// drain 再收，而不是把组件线程一直占住。
-constexpr int kFrameWaitMs = 1000;
-// 第一帧要等 ffmpeg 进程从启动到解出画面（约 0.3–0.5 s），预算放宽到 3 s。
-constexpr int kFirstFrameWaitMs = 3000;
-constexpr int kPollSliceMs = 20;
+constexpr uint32_t kDefaultWidth = 1920;
+constexpr uint32_t kDefaultHeight = 1080;
 
 inline uint32_t align128(uint32_t value) {
     return (value + 127u) & ~127u;
@@ -88,7 +83,8 @@ public:
                          .build());
 
         addParameter(DefineParam(mSize, C2_PARAMKEY_PICTURE_SIZE)
-                         .withDefault(new C2StreamPictureSizeInfo::output(0u, 320, 240))
+                         .withDefault(new C2StreamPictureSizeInfo::output(
+                                 0u, kDefaultWidth, kDefaultHeight))
                          .withFields({
                                  C2F(mSize, width).inRange(2, kMaxDimension, 2),
                                  C2F(mSize, height).inRange(2, kMaxDimension, 2),
@@ -97,7 +93,9 @@ public:
                          .build());
 
         addParameter(DefineParam(mMaxSize, C2_PARAMKEY_MAX_PICTURE_SIZE)
-                         .withDefault(new C2StreamMaxPictureSizeTuning::output(0u, 320, 240))
+                         .withDefault(
+                                 new C2StreamMaxPictureSizeTuning::output(0u, kMaxDimension,
+                                                                          kMaxDimension))
                          .withFields({
                                  C2F(mMaxSize, width).inRange(2, kMaxDimension, 2),
                                  C2F(mMaxSize, height).inRange(2, kMaxDimension, 2),
@@ -360,6 +358,14 @@ c2_status_t OpenWsaAvcDec::onInit() {
         const std::shared_ptr<C2StreamPictureSizeInfo::output> size = mIntf->getSize_l();
         width = size->width;
         height = size->height;
+    }
+    // Codec2 的 picture-size 参数在 configure 之后才由客户端对齐，init 时往往还是
+    // 组件默认的 320×240。协议里的宽高只是提示，交给宿主自己从 SPS 取；带错提示
+    // 会让宿主的 rawvideo 读线程按错误尺寸切帧（2026-12-05 实测第一帧就 short read）。
+    // 只在客户端已经给出非默认尺寸时才传，其余情况按 0×0 让宿主解析 SPS。
+    if (width <= 320 && height <= 240) {
+        width = 0;
+        height = 0;
     }
     std::string backend;
     std::string error;
@@ -699,24 +705,24 @@ void OpenWsaAvcDec::process(const std::unique_ptr<C2Work>& work,
     mCsd.clear();
     mPending.push_back({frameIndex, ptsUs});
 
-    // 每送一帧就尝试收回一帧：Codec2 的输出与输入一一对应，应用常常是
-    // “送一帧、取一帧”，把工作项长时间挂着会让它等不到输出。第一帧还要
-    // 覆盖宿主 ffmpeg 进程的启动时间，因此预算更宽。
-    const int waitBudgetMs = mFramesDelivered == 0 ? kFirstFrameWaitMs : kFrameWaitMs;
-    for (int waited = 0; waited < waitBudgetMs; waited += kPollSliceMs) {
-        OpenWsaFrame frame;
-        const int result = mChannel->poll(kPollSliceMs, &frame, &error);
-        if (result < 0) {
-            failChannel(error);
-            work->result = C2_CORRUPTED;
-            work->workletsProcessed = 1u;
-            work->input.buffers.clear();
-            return;
-        }
-        if (result > 0) {
-            deliverFrame(frame, pool, work);
-            break;
-        }
+    // 这里不能长时间阻塞等帧：ffmpeg/qsv 要先攒够输入才会吐帧，每帧等 1–3 秒
+    // 会把输入节流成“一帧数秒”——实测 60 帧的片源 10 秒只送进 3 个访问单元，
+    // 宿主的输入永远凑不满，画面一帧都不出。这里只等一小段（合计 ≤30 ms），
+    // 既让输入保持流动，又能把已经就绪的帧及时取走，避免宿主 12 帧队列溢出。
+    OpenWsaFrame frame;
+    int result = 0;
+    for (int attempt = 0; attempt < 4 && result == 0; ++attempt) {
+        result = mChannel->poll(attempt == 0 ? 0 : 10, &frame, &error);
+    }
+    if (result < 0) {
+        failChannel(error);
+        work->result = C2_CORRUPTED;
+        work->workletsProcessed = 1u;
+        work->input.buffers.clear();
+        return;
+    }
+    if (result > 0) {
+        deliverFrame(frame, pool, work);
     }
     work->input.buffers.clear();
 }

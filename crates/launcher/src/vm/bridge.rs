@@ -1532,14 +1532,21 @@ fn handle_data_connection(
     roots: &[SharedRoot],
     env: &BridgeEnv,
 ) -> io::Result<()> {
+    env.log_line("data.log", "connection open");
     let mut reader = BufReader::new(pipe.try_clone()?);
     loop {
         let mut header_line = String::new();
         let n = reader.read_line(&mut header_line)?;
         if n == 0 {
+            env.log_line("data.log", "connection closed by guest");
             return Ok(());
         }
         let op = extract_json_string(&header_line, "op").unwrap_or_default();
+        // FRAME_POLL 在多窗口下是 30 fps 的热路径，不逐帧记录；其余请求很少，记下来
+        // 才能在“装 APK 卡住”这类问题里区分是客机没发、还是宿主没回。
+        if op != "FRAME_POLL" {
+            env.log_line("data.log", &format!("op {op} {}", header_line.trim()));
+        }
         let path_arg = extract_json_string(&header_line, "path").unwrap_or_default();
         match op.as_str() {
             "FS_ROOTS" => {
