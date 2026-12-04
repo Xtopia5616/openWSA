@@ -1180,13 +1180,15 @@ if [[ $product == "$openwsa_product" ]]; then
     # The decoder only works if the library really is inside the media.swcodec APEX
     # and the APEX's own media_codecs.xml declares it: a runtime_libs entry that
     # packaged nothing, or an XML entry that landed in the wrong file, both build
-    # cleanly. Check the built APEX instead of the inputs (ADR-0023).
-    swcodec_apex=$OUT_DIR/target/product/$product/system/apex/com.android.media.swcodec.apex
-    [[ -f $swcodec_apex ]] || die "media.swcodec APEX not found: $swcodec_apex"
-    unzip -l -- "$swcodec_apex" | grep -q 'lib64/libcodec2_soft_openwsa_avcdec\.so' ||
-        die 'media.swcodec APEX does not contain lib64/libcodec2_soft_openwsa_avcdec.so'
-    unzip -p -- "$swcodec_apex" etc/media_codecs.xml | grep -Fq 'c2.openwsa.avc.decoder' ||
-        die 'media.swcodec APEX media_codecs.xml does not declare c2.openwsa.avc.decoder'
+    # cleanly. The APEX is a compressed payload (apex_payload.img), so inspect the
+    # staged image.apex tree that gets packed instead of trying to unzip the APEX.
+    swcodec_tree=$(find "$OUT_DIR/soong/.intermediates/frameworks/av/apex/com.android.media.swcodec" \
+        -maxdepth 3 -type d -name image.apex 2>/dev/null | head -1)
+    [[ -n $swcodec_tree ]] || die 'media.swcodec image.apex staging tree not found under out/soong/.intermediates.'
+    [[ -f $swcodec_tree/lib64/libcodec2_soft_openwsa_avcdec.so ]] ||
+        die "media.swcodec APEX does not contain lib64/libcodec2_soft_openwsa_avcdec.so ($swcodec_tree)"
+    grep -Fq 'c2.openwsa.avc.decoder' "$swcodec_tree/etc/media_codecs.xml" ||
+        die "media.swcodec APEX media_codecs.xml does not declare c2.openwsa.avc.decoder ($swcodec_tree)"
 fi
 
 (

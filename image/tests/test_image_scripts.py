@@ -771,10 +771,13 @@ class Codec2IntegrationTests(unittest.TestCase):
             for needle in needles:
                 self.assertIn(needle, patch, f"{rel} is missing {needle}")
 
-    def test_build_unpacks_the_swcodec_apex(self) -> None:
+    def test_build_checks_the_staged_apex_tree(self) -> None:
+        # media.swcodec 是压缩 APEX（apex_payload.img），不能直接 unzip 看内容；
+        # 构建末检查 Soong 暂存的 image.apex 目录，也就是真正被打包的那棵树。
         script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
-        self.assertIn("com.android.media.swcodec.apex", script)
-        self.assertIn("lib64/libcodec2_soft_openwsa_avcdec", script)
+        self.assertIn("com.android.media.swcodec", script)
+        self.assertIn("image.apex", script)
+        self.assertIn("lib64/libcodec2_soft_openwsa_avcdec.so", script)
         self.assertIn("etc/media_codecs.xml", script)
 
 
