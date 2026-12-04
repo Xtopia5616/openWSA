@@ -115,7 +115,7 @@
 
 ### 3.2 视频解码通道（[ADR-0023](../adr/0023-guest-codec2-vsock-host-decode.md)）
 
-客机自建的 Codec2 组件（`c2.openwsa.avc.decoder`）在初始化时连宿主 vsock **5002**（命名管道 `\\.\pipe\<host-guid>\vsock-5002`），一个组件实例一条连接。通道是"客机请求、宿主应答"，帧由客机用 `VIDEO_POLL` 主动取，宿主不能反向推送。实现位于宿主 `crates/launcher/src/vm/video.rs`，客机组件见 `.work/session-4.md`。
+客机自建的 Codec2 组件（`c2.openwsa.avc.decoder`）在初始化时连宿主 vsock **5002**（命名管道 `\\.\pipe\<host-guid>\vsock-5002`），一个组件实例一条连接。通道是"客机请求、宿主应答"，帧由客机用 `VIDEO_POLL` 主动取，宿主不能反向推送。实现位于宿主 `crates/launcher/src/vm/video.rs`，客机组件见 `guest/codec2/`（`OpenWsaAvcDecoder.cpp` 与 `OpenWsaVideoChannel.cpp`）。
 
 | `op` | 字段 | 应答 |
 |---|---|---|
