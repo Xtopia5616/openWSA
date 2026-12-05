@@ -85,7 +85,21 @@ HEVC 第一次真正走宿主组件解出帧，首帧 CRC 与系统软解基线�
 1. **只出 8 帧**：12 个槽位正好被填满，宿主侧 12 帧队列 + 4 帧读线程通道填满后，`VIDEO_SUBMIT` 阻塞在写 ffmpeg 的 stdin 上；客机在 submit 返回前无法 poll，于是"输入不流动 → 不解码 → 不出帧 → 不还输入缓冲"再次互等（8 = 12 - 5 + 1，正好是槽位数减解码器首帧延迟）。修法：宿主把 submit 改成非阻塞（自己排队，写管道间隙继续 poll 并回帧），或让组件在 submit 期间也能 poll。
 2. **`monotonic=false`**：§六的显示序/提交序错位，HEVC 带 B 帧必然踩到。
 
-**APEX 交付不可行**：`apksigner verify --print-certs` 显示这个 APEX 的签名证书是 `CN=com.android.media.swcodec, OU=Android, O=Android`（不是平台 testkey），payload 的 vbmeta 也由同一把构建期生成的密钥签（`avbtool info_image` 的 `Public key (sha1): 7d3d3fc4…`、`Prop: apex.key -> com.android.media.swcodec`）。`apexd` 的更新校验要求新 APEX 与已装的同钥（`apex_file.cpp` 的 `GetBundledPublicKey` 校验 payload、`apexd.cpp:965` 用 `ApexFileRepository::GetPublicKey(manifest.name())` 比对），AOSP 公开的 testkey 里没有这一把。所以本地重打包的 APEX 装不上；能装的只有同一把私钥签的包，而私钥在构建机上。
+**APEX 重打包可行，钥匙就在 AOSP 源码树里**：`frameworks/av/apex/` 下有 `com.android.media.swcodec.pk8` + `com.android.media.swcodec.x509.pem`（容器签名，证书 SHA-256 `f7314f40…` 与镜像里那把完全一致）和 `com.android.media.swcodec.pem`（RSA 私钥，其 AVB 公钥 `7d3d3fc4…` 与 payload vbmeta 一致）。先前"私钥随构建机一起丢了"的判断是错的：这些是按模块名生成、但**提交在源码树里**的测试密钥。
 
-结论：**组件修复成立且已验证；交付要么重出镜像（改动已在仓库），要么在 userdebug 上用这条 bind-mount 路径做实验**。`user` 变体没有 shell 也没有 root，不适用。
+重打包步骤（脚本在 `.work/apex-repack/`）：
+
+1. 从 b12 的 sparse `super.img` 解出 system 的 EROFS，取 `com.android.media.swcodec.apex`；
+2. 在 payload 的 ext4 里用 debugfs 换掉 `lib64/libcodec2_soft_openwsa_hevcdec.so`（保留 uid/gid 1000、0644 与 `security.selinux`）；
+3. 版本号要在**两处**一起改：zip 里的 `apex_manifest.pb` 和 payload 里的 `/apex_manifest.pb`（apexd 会比对，二者不一致就报 `Manifest inside filesystem does not match manifest outside it`）；
+4. `avbtool add_hashtree_footer` 用 `com.android.media.swcodec.pem`、沿用原 salt 与 `apex.key`、`--fec_num_roots 0 --do_not_generate_fec` 重签 payload；
+5. 重新打 zip：`resources.arsc` 必须 stored（targetSdk≥30 的硬要求）、payload 放在 4096 对齐的偏移（apexd 用 dm-linear 映射它）、整个文件大小用 zip 注释补到 4096 整数倍（注释在 v3 摘要覆盖范围内，必须在签名前加）；
+6. `apksigner` 用第 1 步的 `.pk8/.x509.pem` 签，签名证书与已装 APEX 相同，`apexd` 的 `GetPublicKey` 比对通过。
+
+实测 `su 0 pm install --apex /data/local/tmp/swcodec.apex` 返回 **`Success. Reboot device to apply staged session`**：verity、manifest、签名全部通过，会话成功暂存。换 `--force-non-staged` 时卡在 apexd 的 APEX storage：`Failed to create dm-linear: Extent is not sector-aligned: offset=251809788, length=40275968`——offset 落在 userdata 上不按扇区对齐，是这套 Cuttlefish/WHP userdata 布局的问题，不是包本身。
+
+**没走完的一步**是让 staged 会话真正激活：客机自己 `reboot`（apexd 的激活重启）会让启动器退出、crosvm 被带走，会话在 `/metadata` 里没等到激活完成；干净断电又卡在被拖垮的串口上。真机或 userdata 布局正常的实例上，staged 安装 + 重启即可生效。
+
+结论：**组件修复验证通过；APEX 重打包也验证到"可安装、签名与 verity 全过"，只差激活这一步**。要不依赖 APEX 仍以重出镜像最稳（源码改动已在仓库）。
+
 
