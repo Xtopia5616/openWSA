@@ -266,8 +266,13 @@ final class CommandRouter {
             Method setDensity = Class.forName("android.view.IWindowManager")
                     .getMethod("setForcedDisplayDensityForUser",
                             int.class, int.class, int.class);
-            // UserHandle.USER_CURRENT (hidden constant; -2) resolves to the current user.
-            setDensity.invoke(windowManager, Display.DEFAULT_DISPLAY, density, -2);
+            // Pass the concrete user id (0 = system user) instead of
+            // UserHandle.USER_CURRENT (-2): WindowManagerService routes the latter through
+            // ActivityManager.handleIncomingUser, which requires INTERACT_ACROSS_USERS_FULL
+            // for a non-system caller and failed on the user image. The image is single-user,
+            // so resolving the current user on the host side of the call is unnecessary.
+            int userId = android.os.Process.myUid() / 100000;
+            setDensity.invoke(windowManager, Display.DEFAULT_DISPLAY, density, userId);
             Agent.log("info", "display density forced to " + density);
             return null;
         } catch (ReflectiveOperationException | RuntimeException e) {

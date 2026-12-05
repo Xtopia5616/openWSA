@@ -5,6 +5,7 @@
         <permission name="android.permission.WRITE_SETTINGS" />
         <permission name="android.permission.INSTALL_PACKAGES" />
         <permission name="android.permission.INTERACT_ACROSS_USERS" />
+        <permission name="android.permission.START_ACTIVITIES_FROM_BACKGROUND" />
         <permission name="android.permission.MANAGE_DOCUMENTS" />
         <permission name="android.permission.FORCE_STOP_PACKAGES" />
         <permission name="android.permission.SET_TIME_ZONE" />

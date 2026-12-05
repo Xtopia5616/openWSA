@@ -21,6 +21,10 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="android.permission.INTERACT_ACROSS_USERS" />
+    <!-- user 构建下后台启动 Activity 走框架限制：userdebug 的 ro.debuggable=1 放松了
+         BAL，user 上没有这个权限时 startActivity 静默不生效（APP_LAUNCH/DISPLAY0_FOCUS
+         验收失败、宿主只看到 ok）。signature|privileged，需同时在 privapp 白名单声明。 -->
+    <uses-permission android:name="android.permission.START_ACTIVITIES_FROM_BACKGROUND" />
     <uses-permission android:name="android.permission.MANAGE_DOCUMENTS" />
     <uses-permission android:name="android.permission.FORCE_STOP_PACKAGES" />
     <uses-permission android:name="android.permission.INTERNET" />
