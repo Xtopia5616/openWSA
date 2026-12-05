@@ -122,8 +122,13 @@ unsafe extern "system" {
 }
 
 /// 多窗口模式的应用窗口默认客户区尺寸与像素密度（96 DPI 基准；实际按显示器缩放放大）。
-pub const APP_WINDOW_WIDTH: u32 = 480;
-pub const APP_WINDOW_HEIGHT: u32 = 800;
+///
+/// 宽高比跟主显示（`--display phone` 的 720×1600，0.45）一致：应用窗口是"另一块手机屏"，
+/// 比例跟主屏不同会让应用布局横过来一块（2026-12-05 实测：480×800 的 0.6 比例看着偏宽）。
+/// 432×960 @240 dpi 对应 288×640 dp，在 100% 缩放下是个得体的窗口，200% 时放大到
+/// 864×1920 物理像素、dp 不变。
+pub const APP_WINDOW_WIDTH: u32 = 432;
+pub const APP_WINDOW_HEIGHT: u32 = 960;
 pub const APP_WINDOW_DPI: u32 = 240;
 
 /// 当前系统 DPI 相对 96 的缩放（1.0 = 100%）。启动器已声明 per-monitor DPI 感知，
