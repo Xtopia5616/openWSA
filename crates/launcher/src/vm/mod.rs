@@ -677,13 +677,11 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
     // 多窗口模式：应用窗口的帧走 vsock 数据通道回传，宿主窗口与 Win32 贴图都由
     // `vm::window` 负责；单窗口模式不创建它，gfxstream 直上屏的路径一行不改。
     let windows = cfg.window_mode.is_multi().then(|| {
-        window::WindowHost::new(
-            window::APP_WINDOW_WIDTH,
-            window::APP_WINDOW_HEIGHT,
-            window::APP_WINDOW_DPI,
-            Some(run_dir.clone()),
-            false,
-        )
+        // 按显示器缩放把应用窗口建成物理像素尺寸：启动器已声明 per-monitor DPI 感知，
+        // 客户区就是物理像素，虚拟显示按同一尺寸创建才能 1:1 贴图。
+        let scale = window::system_dpi_scale();
+        let (app_width, app_height, app_dpi) = window::scaled_app_window(scale);
+        window::WindowHost::new(app_width, app_height, app_dpi, Some(run_dir.clone()), false)
     });
     if cfg.window_mode.is_multi() {
         println!(

@@ -42,16 +42,17 @@ use windows_sys::Win32::Graphics::Gdi::BITMAPINFO;
 use windows_sys::Win32::Graphics::Gdi::BITMAPINFOHEADER;
 use windows_sys::Win32::Graphics::Gdi::BLACK_BRUSH;
 use windows_sys::Win32::Graphics::Gdi::BeginPaint;
-use windows_sys::Win32::Graphics::Gdi::COLORONCOLOR;
 use windows_sys::Win32::Graphics::Gdi::DIB_RGB_COLORS;
 use windows_sys::Win32::Graphics::Gdi::EndPaint;
 use windows_sys::Win32::Graphics::Gdi::FillRect;
 use windows_sys::Win32::Graphics::Gdi::GetStockObject;
+use windows_sys::Win32::Graphics::Gdi::HALFTONE;
 use windows_sys::Win32::Graphics::Gdi::HBRUSH;
 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::Graphics::Gdi::PAINTSTRUCT;
 use windows_sys::Win32::Graphics::Gdi::SRCCOPY;
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+use windows_sys::Win32::Graphics::Gdi::SetBrushOrgEx;
 use windows_sys::Win32::Graphics::Gdi::SetStretchBltMode;
 use windows_sys::Win32::Graphics::Gdi::StretchDIBits;
 use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
@@ -120,10 +121,27 @@ unsafe extern "system" {
     fn DragFinish(hdrop: isize);
 }
 
-/// 多窗口模式的应用窗口默认客户区尺寸与像素密度。
+/// 多窗口模式的应用窗口默认客户区尺寸与像素密度（96 DPI 基准；实际按显示器缩放放大）。
 pub const APP_WINDOW_WIDTH: u32 = 480;
 pub const APP_WINDOW_HEIGHT: u32 = 800;
 pub const APP_WINDOW_DPI: u32 = 240;
+
+/// 当前系统 DPI 相对 96 的缩放（1.0 = 100%）。启动器已声明 per-monitor DPI 感知，
+/// 窗口客户区就是物理像素，虚拟显示按同一物理尺寸创建才能 1:1 贴图、不发糊。
+pub fn system_dpi_scale() -> f64 {
+    // SAFETY: GetDpiForSystem 是只读查询。
+    let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() };
+    if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 }
+}
+
+/// 把 96 DPI 基准的窗口尺寸换算成当前显示器的物理像素尺寸与对应像素密度。
+pub fn scaled_app_window(scale: f64) -> (u32, u32, u32) {
+    let factor = if scale > 0.0 { scale } else { 1.0 };
+    let width = ((f64::from(APP_WINDOW_WIDTH) * factor).round() as u32).max(APP_WINDOW_WIDTH);
+    let height = ((f64::from(APP_WINDOW_HEIGHT) * factor).round() as u32).max(APP_WINDOW_HEIGHT);
+    let dpi = ((f64::from(APP_WINDOW_DPI) * factor).round() as u32).max(APP_WINDOW_DPI);
+    (width, height, dpi)
+}
 
 /// 单条连接上排队等待 `EVENT_POLL` 取走的输入事件上限；超出时丢最旧的。
 const MAX_EVENTS: usize = 512;
@@ -1253,7 +1271,9 @@ unsafe fn paint_window(hwnd: HWND) {
             info.bmiHeader.biPlanes = 1;
             info.bmiHeader.biBitCount = 32;
             info.bmiHeader.biCompression = BI_RGB;
-            SetStretchBltMode(hdc, COLORONCOLOR);
+            // HALFTONE：窗口缩放期间（帧还没跟上新尺寸）按平均值缩放，避免硬拉伸的马赛克。
+            SetStretchBltMode(hdc, HALFTONE);
+            SetBrushOrgEx(hdc, 0, 0, std::ptr::null_mut());
             StretchDIBits(
                 hdc,
                 0,

@@ -17,6 +17,14 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     console::enable_utf8();
+    // 声明 per-monitor DPI 感知：不声明时 Windows 会把窗口按系统缩放虚拟化（150% 下
+    // 480×800 的客户区被放大成 720×1200 物理像素再由合成器拉伸），多窗口的应用画面
+    // 因此既变大又发糊。声明后客户区尺寸就是物理像素，虚拟显示按同一尺寸创建即可 1:1 贴图。
+    unsafe {
+        windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
     match cli::parse(std::env::args().skip(1)) {
         Ok(cli::Command::Doctor { strict }) => doctor::run(strict),
         Ok(cli::Command::Run(cfg)) => vm::run(*cfg),
