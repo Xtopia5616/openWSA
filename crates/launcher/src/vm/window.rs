@@ -89,6 +89,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_CREATE;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_DESTROY;
+use windows_sys::Win32::UI::WindowsAndMessaging::WM_DROPFILES;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYUP;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN;
@@ -111,6 +112,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
 
 use super::bridge::BridgeState;
 use super::bridge::HostCommand;
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn DragAcceptFiles(hwnd: HWND, accept: i32);
+    fn DragQueryFileW(hdrop: isize, ifile: u32, filename: *mut u16, cch: u32) -> u32;
+    fn DragFinish(hdrop: isize);
+}
 
 /// 多窗口模式的应用窗口默认客户区尺寸与像素密度。
 pub const APP_WINDOW_WIDTH: u32 = 480;
@@ -299,6 +307,9 @@ pub struct WindowHost {
     state: Mutex<Option<Arc<Mutex<BridgeState>>>>,
     /// `APP_LAUNCH` 命令 id → 窗口 id，用来把启动失败映射回窗口。
     pending_launches: Mutex<BTreeMap<u64, u64>>,
+    /// 应用窗口上拖入的文件；由控制通道的 `EVENT_POLL` 线程取走并走现有的
+    /// `FileReceive`/`ApkInstall` 流程（与 crosvm 主窗口拖放一致）。
+    drops: Mutex<VecDeque<(u64, Vec<PathBuf>)>>,
     self_ref: OnceLock<Weak<WindowHost>>,
 }
 
@@ -321,6 +332,7 @@ impl WindowHost {
             next_id: AtomicU64::new(0),
             state: Mutex::new(None),
             pending_launches: Mutex::new(BTreeMap::new()),
+            drops: Mutex::new(VecDeque::new()),
             self_ref: OnceLock::new(),
         });
         let _ = host.self_ref.set(Arc::downgrade(&host));
@@ -805,6 +817,23 @@ impl WindowHost {
         }
     }
 
+    pub(crate) fn push_drop(&self, window_id: u64, paths: Vec<PathBuf>) {
+        if self.window(window_id).is_some() && !paths.is_empty() {
+            self.drops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back((window_id, paths));
+        }
+    }
+
+    pub(crate) fn drain_drops(&self) -> Vec<(u64, Vec<PathBuf>)> {
+        self.drops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
+    }
+
     fn log(&self, line: &str) {
         let Some(dir) = &self.log_dir else {
             return;
@@ -874,6 +903,7 @@ fn spawn_window_thread(
             return;
         }
         shared.hwnd.store(hwnd as isize, Ordering::SeqCst);
+        DragAcceptFiles(hwnd, 1);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
         let _ = created.send(true);
@@ -1082,6 +1112,33 @@ unsafe extern "system" fn window_proc(
                                 host.push_pointer(ctx.shared.id, "up", x, y, button, 0);
                             }
                         }
+                    }
+                }
+                0
+            }
+            WM_DROPFILES => {
+                if let Some(ctx) = window_ctx(hwnd)
+                    && let Some(host) = window_ctx_manager(ctx)
+                {
+                    let hdrop = wparam as isize;
+                    let count = DragQueryFileW(hdrop, u32::MAX, ptr::null_mut(), 0);
+                    let mut paths = Vec::with_capacity(count as usize);
+                    for index in 0..count {
+                        let len = DragQueryFileW(hdrop, index, ptr::null_mut(), 0) as usize;
+                        if len == 0 {
+                            continue;
+                        }
+                        let mut buf = vec![0u16; len + 1];
+                        let written =
+                            DragQueryFileW(hdrop, index, buf.as_mut_ptr(), (len + 1) as u32)
+                                as usize;
+                        if written > 0 {
+                            paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..written])));
+                        }
+                    }
+                    DragFinish(hdrop);
+                    if !paths.is_empty() {
+                        host.push_drop(ctx.shared.id, paths);
                     }
                 }
                 0

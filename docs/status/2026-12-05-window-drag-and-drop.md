@@ -74,7 +74,10 @@ pwsh -File .work\drag-to-vm.ps1 -File <文件> -OutDir .artifacts\drop-e2e\drag
 
 ## 没有覆盖
 
-- **多窗口模式**（`--window-mode multi`）的每应用窗口由启动器创建，没有注册 `DragAcceptFiles`，拖放不生效；按 [ADR-0022](../adr/0022-per-app-window-frame-transport.md) 排在首发后。
+- **多窗口模式**（`--window-mode multi`）的每应用窗口原先没有 `DragAcceptFiles`；2026-12-05 已补：
+  `crates/launcher/src/vm/window.rs` 注册拖放并在 `WM_DROPFILES` 里取路径，`WindowHost` 队列由
+  `EVENT_POLL` 线程接入同一个 `FileReceive`/`ApkInstall` 流程，b12 上已实测
+  `drop_file … window=1` 与客机 `received dropped file`（见[窗口鼠标输入记录](2026-12-05-app-window-mouse-input.md)）。
 - **拖出**（客机 → 宿主）没有实现，`0026` 只处理宿主 → 客机。
 - 拖入后只落 `Download`，没有通知或“用应用打开”；是否需要提示尚未定。
 - 拖入文件夹会被忽略（`bridge.rs` 只接受 `is_file`）。

@@ -1454,6 +1454,7 @@ pub fn handle_control_request(line: &str, state: &Mutex<BridgeState>, env: &Brid
             "{\"ok\":true}\n".to_string()
         }
         "EVENT_POLL" => {
+            process_window_drops(env, state);
             let wait_ms = extract_json_u64(line, "wait_ms").unwrap_or(0).min(50);
             let has_windows = env.windows.as_ref().is_some_and(|host| host.has_windows());
             let has_display0 = env.display0_input;
@@ -1944,6 +1945,79 @@ fn handle_mouse_bridge_line(line: &str, state: &Mutex<BridgeState>, env: &Bridge
     }
 }
 
+/// 把一个拖入的文件接到现有的传输链路：`.apk` 走安装，其余文件暂存后由客机写入
+/// `Download`。`source` 只用于日志（`scanout=0` 或 `window=1`）。
+fn stage_dropped_path(env: &BridgeEnv, state: &Mutex<BridgeState>, raw: &str, source: &str) {
+    let Ok(canonical) = std::fs::canonicalize(raw) else {
+        return;
+    };
+    let Ok(meta) = std::fs::metadata(&canonical) else {
+        return;
+    };
+    if !meta.is_file() {
+        return;
+    }
+    let name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file.bin")
+        .to_string();
+    let size = meta.len();
+    let is_apk = canonical
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"));
+    if is_apk {
+        {
+            let mut staged = env.staged_apk.lock().unwrap_or_else(|e| e.into_inner());
+            *staged = Some(canonical);
+        }
+        let id = state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enqueue(HostCommand::ApkInstall {
+                name: name.clone(),
+                size,
+            });
+        env.log_line(
+            "commands.log",
+            &format!("drop_apk {id} {source} {name} {size} bytes"),
+        );
+    } else {
+        let drop_id = env.stage_drop(canonical, name.clone(), size);
+        let id =
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .enqueue(HostCommand::FileReceive {
+                    drop_id,
+                    name: name.clone(),
+                    size,
+                });
+        env.log_line(
+            "commands.log",
+            &format!("drop_file {id} drop_id={drop_id} {source} {name} {size} bytes"),
+        );
+    }
+}
+
+/// 应用窗口 `WM_DROPFILES` 收集到的文件，在客机轮询事件时并入同一条拖放链路。
+fn process_window_drops(env: &BridgeEnv, state: &Mutex<BridgeState>) {
+    let Some(host) = &env.windows else {
+        return;
+    };
+    for (window_id, paths) in host.drain_drops() {
+        for path in paths {
+            stage_dropped_path(
+                env,
+                state,
+                &path.to_string_lossy(),
+                &format!("window={window_id}"),
+            );
+        }
+    }
+}
+
 /// 处理来自 crosvm `gpu_display_win` 窗口线程的事件行（焦点、激活、IME 上屏、文件拖放、DPI）。
 pub fn handle_display_bridge_line(line: &str, state: &Mutex<BridgeState>, env: &BridgeEnv) {
     let kind = extract_json_string(line, "type").unwrap_or_default();
@@ -1973,56 +2047,7 @@ pub fn handle_display_bridge_line(line: &str, state: &Mutex<BridgeState>, env: &
         "file_drop" => {
             let paths = extract_json_string_array(line, "paths");
             for raw in paths {
-                let Ok(canonical) = std::fs::canonicalize(&raw) else {
-                    continue;
-                };
-                let Ok(meta) = std::fs::metadata(&canonical) else {
-                    continue;
-                };
-                if !meta.is_file() {
-                    continue;
-                }
-                let name = canonical
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("file.bin")
-                    .to_string();
-                let size = meta.len();
-                let is_apk = canonical
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"));
-                if is_apk {
-                    {
-                        let mut staged = env.staged_apk.lock().unwrap_or_else(|e| e.into_inner());
-                        *staged = Some(canonical);
-                    }
-                    let id = state.lock().unwrap_or_else(|e| e.into_inner()).enqueue(
-                        HostCommand::ApkInstall {
-                            name: name.clone(),
-                            size,
-                        },
-                    );
-                    env.log_line(
-                        "commands.log",
-                        &format!("drop_apk {id} scanout={scanout} {name} {size} bytes"),
-                    );
-                } else {
-                    let drop_id = env.stage_drop(canonical, name.clone(), size);
-                    let id = state.lock().unwrap_or_else(|e| e.into_inner()).enqueue(
-                        HostCommand::FileReceive {
-                            drop_id,
-                            name: name.clone(),
-                            size,
-                        },
-                    );
-                    env.log_line(
-                        "commands.log",
-                        &format!(
-                            "drop_file {id} drop_id={drop_id} scanout={scanout} {name} {size} bytes"
-                        ),
-                    );
-                }
+                stage_dropped_path(env, state, &raw, &format!("scanout={scanout}"));
             }
         }
         "dpi_changed" => {
@@ -2458,6 +2483,27 @@ mod tests {
         assert!(reply.contains("\"button\":2,\"buttons\":2"), "{reply}");
         assert!(reply.contains("\"kind\":\"wheel\""), "{reply}");
         assert!(reply.contains("\"delta\":120"), "{reply}");
+    }
+
+    #[test]
+    fn window_drop_stages_files_and_apks() {
+        let dir = temp_dir("window-drop");
+        std::fs::create_dir_all(&dir).unwrap();
+        let txt = dir.join("note.txt");
+        std::fs::write(&txt, b"hello").unwrap();
+        let apk = dir.join("app.apk");
+        std::fs::write(&apk, b"apk").unwrap();
+        let state = Mutex::new(BridgeState::default());
+        let env = BridgeEnv::for_tests(false);
+        stage_dropped_path(&env, &state, txt.to_str().unwrap(), "window=1");
+        stage_dropped_path(&env, &state, apk.to_str().unwrap(), "window=1");
+        let guard = state.lock().unwrap();
+        let commands: Vec<_> = guard.commands.iter().map(|(_, command)| command).collect();
+        assert!(matches!(commands[0], HostCommand::FileReceive { .. }));
+        assert!(matches!(commands[1], HostCommand::ApkInstall { .. }));
+        assert!(env.staged_apk.lock().unwrap().is_some());
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
