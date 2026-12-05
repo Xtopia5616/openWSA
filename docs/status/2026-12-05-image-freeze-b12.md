@@ -48,6 +48,8 @@ bash tools/cloud/build-image.sh --force-stage --variants user,userdebug \
 
 `--force-stage` 必须：`stage` 与 `preflight` 的跳过戳存在时，新的 codec2 源码与补丁都不会进树。两套 dist（`out/dist-user`、`out/dist-userdebug`）各自 `sha256sum -c SHA256SUMS`；下载两个 zip + host 包（host 包两套相同，只需一份），校验后 `ecs-bandwidth.py stop` 并确认 `Stopped` + `StopCharging`。
 
+本批一共跑了三轮：第一轮 09:17 完成，暴露出代理的三个镜像侧问题；第二轮 09:21 启动、12:55 完成，`user` 变体 11:08 就出了；第三轮 12:55 启动、16:31 完成，把那三处修复、Codec2 的输入延迟声明以及并行提交的鼠标/拖放改动一起带进镜像，是最终冻结的产物。三轮都在同一台实例上增量编译，`--force-stage` 每次重跑 stage/preflight。
+
 ## 四、冷启动验收（两个变体各一次，用各自 zip + host 包重新装配）
 
 不复用 b11 的 `.artifacts/whp-batch11`，从 b12 的 zip 与 host 包重新 `assemble_cvd` + `prepare-whp.py`，WHP、`--gpu 2d`、`--keep-running`、`--logcat`。判据：
@@ -70,25 +72,80 @@ bash tools/cloud/build-image.sh --force-stage --variants user,userdebug \
 
 验收日志与截图放 `.artifacts/accept-b12/{user,userdebug}/`。
 
-## 五、冻结清单（验收通过后回填）
+## 五、冻结清单（2026-12-05 第三轮构建回填）
 
-- 仓库 commit：`<待冻结提交>`
-- 产物 SHA-256：`out/dist-user/openwsa_x86_64-img-*.zip` = `<回填>`；`out/dist-userdebug/…zip` = `<回填>`；`cvd-host_package.tar.gz` = `<回填>`（两套产物共用同一个 host 包）
-- `source-manifest.xml` SHA-256、两套 `applied-patches.txt` 与补丁哈希
-- 内核：`kernel-release.txt`、`kernel-dist` 目录 SHA-256、`kernel.config`
-- 代理 APK：`828821f6e8fe48e76289502aa8fd72ae2d40ff6d8769fe5b0ac31f2dec8c591c`（b12 代理：boot 边沿上报、`DISPLAY_DENSITY`、镜像身份字段；`openwsa-agent-prebuilts.tar.gz` SHA-256 另行记录）
-- microG 锁文件：`image/microg/microg.lock.json` 的 SHA-256；Digitalis 提交、AOSP `android-17.0.0_r1` 清单
-- 验收日志与截图清单
-- tag：`image-freeze-b12`
-- 归档：按 ADR-0025 不归档 target_files（本机空间不足），只保留两个变体的 zip、host 包、`source-manifest.xml`、`applied-patches.txt`、上述 SHA-256 清单与验收日志（`.artifacts/image-batch12/` 与 `.artifacts/accept-b12/`）。
+镜像源码提交：`568d8d7`（本文件另起提交打 tag）。第三轮在 `i-6wefrbu40sgfbfoxhtga` 上
+`--force-stage --variants user,userdebug` 重编，16:31 完成，把这一批的三处代理/组件修复
+与并行完成的鼠标、拖放改动一起带进镜像。
+
+| 产物 | SHA-256 |
+|---|---|
+| `dist-user/openwsa_x86_64-img-builder.zip`（1,140,851,046 B） | `1a12434c88704457dbb9c810c5b8fbb42c4f62e8340bfe20ad3ed9e5e6f90f9e` |
+| `dist-userdebug/openwsa_x86_64-img-builder.zip`（1,152,576,707 B） | `edeff92be632ef29a5d9df0a58908263d56a7ae9acc646660cf1f87cedc3754a` |
+| `dist-user/cvd-host_package.tar.gz` | `aaee10caed2329ef85314108b3f1669345cf40531d2cf148325f21387ab84623` |
+| `dist-userdebug/cvd-host_package.tar.gz` | `3e648383e2af5ce2e1791ff80ba44b76c7f63dae1eafdd764c046525c987c53d` |
+| `source-manifest.xml`（两套相同，与历次构建一致） | `6b2a9f922e583cffdd28d285d988c8ce5afc7e56d3f7988b814f608f23775cf3` |
+| `applied-patches.txt`（两套相同） | `9c970d9cfc6fa16dab99bf5b9444e30a6020c8f056c310877dd74825bb320169` |
+
+- 两套 dist 都在实例上 `sha256sum -c SHA256SUMS` 通过，取回后本地再校验一遍通过；产物留在
+  `.artifacts/image-batch13/{user,userdebug}/`。
+- 内核：release `6.12.74-android16-6-g5d97738d6b33`；staged kernel sha256
+  `b8d7ddde96d3fca5b1b00e162d331b64e151f584a2cda264f9692a54ae8b8464`；本地 `kernel-dist` tar
+  `bea6eaa6d7e2ab7112d4523d42c4ab61847868595484b30000ab37b382e38e1c`。
+- 代理 APK（进镜像，含鼠标输入改动）：`297db100641eeeb6f6158c7380445feb27216e853aca7b4d8cb28dbf5da5da0e`；
+  `openwsa-agent-prebuilts.tar.gz` = `63c92664b666183053cbc26a9d7b173094fde14620890460a0a98dc1b70bebc1`。
+- microG 锁文件 `image/microg/microg.lock.json` = `0854208c292146947ace89581f3192ff9f57c4b3ef6aa6019cb11da39783f079`；
+  Digitalis `android17` 分支 `5d66dd11e23f7822c13ef7f8f50b64d01bdcaf5d`。
+- 本机验收用的宿主二进制：`target/release/openwsa.exe`（commit `a24ff21` 构建）。
+- 验收证据：`.artifacts/accept-b13/{user,userdebug,userdebug-media,mw5}/`（run 目录含
+  `logcat.log`、`commands.log`、`console-input.log`、`video.log`、`*summary.txt` 与窗口截图）。
+- 归档：按 ADR-0025 不归档 target_files，只保留两套 zip、host 包、`source-manifest.xml`、
+  `applied-patches.txt`、上述哈希清单与验收日志。
+- tag：`image-freeze-b12`。
+
+### 5.1 第三轮验收结果
+
+| 判据 | userdebug | user |
+|---|---|---|
+| 指纹 / 变体 | `…:17/CP2A.260605.016/eng.builde:userdebug/test-keys` | `…:user/test-keys` |
+| `ro.openwsa.image.version` | `1.0.0` | `1.0.0` |
+| 内核 | `6.12.74-android16-6-g5d97738d6b33` | 同左 |
+| dm-verity | `ro.boot.veritymode=enforcing`，`getenforce=Enforcing`，init 记 `vbmeta … OK_NOT_SIGNED` | 同左 |
+| 摄像头 | `/dev/video10` = `crw-rw-rw- system camera`，`CAMERA_STREAM` 广播已投递 | — |
+| Wi-Fi 上报 | `Transports: WIFI`，`NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED…` | — |
+| WebView | `com.android.webview` 有效（145.0.7632.218），`org.openwsa.webview` 未装（列表里） | — |
+| microG | `com.google.android.gms` 已安装并有 microG Activity | 设置入口可见 |
+| 视频 AVC | `c2.openwsa.avc.decoder` 56/60 帧，`crc=19cf45c8`，`fallback=false` | 60 帧、`crc=19cf45c8`、`fallback=false` |
+| 视频 VP9 / AV1 | 30 帧、`cd8beebb` / `d384a351`、`fallback=false` | 同左 |
+| 视频 HEVC | 回退 `c2.android.hevc.decoder`（30 帧、`07531065`、`fallback=true`） | 同左 |
+| 音频 | `play_ok=true`；`record_ok=false`（本次验收的 `pm grant` 排在 APK 安装之前，属验收脚本时序问题，非镜像缺陷） | `play_ok=true`，录音需宿主授权 |
+| BAL / DPI | `openwsa launch` 后 `ActivityTaskManager: Displayed …`，无 BAL 拦截 | `DISPLAY_DENSITY` 结果 `ok=true`，BAL 拦截 0 条 |
+| 多窗口 | — | 宿主窗口 864×1879（手机比例 0.46），画面清晰可交互 |
 
 ## 六、已知限制
 
-- 网络只有 Wi-Fi 能力上报，没有 Wi-Fi 栈：`WifiManager.isWifiEnabled()` 仍为 false，`ScanResult`/`WifiInfo` 不可用；eth0 不再报 `TRANSPORT_ETHERNET`。
-- 四个解码组件只声明 8 位 profile；10 位内容交系统软解，不做硬件编码。
+- **HEVC 宿主解码未闭环**：宿主 ffmpeg 的 HEVC 解码器要攒够 5 个访问单元才吐首帧（SPS 重排深度 + DPB），
+  而客机 Codec2 的输入池只有 4 个（`CCodecBufferChannel::start` 的
+  `inputDelay + pipelineDelay + kSmoothnessFactor`，实测 `input.delay.value=0`），喂满后框架不再送输入、
+  客机也不再 poll，双方互等。第三轮镜像里给组件声明了 `C2_PARAMKEY_INPUT_DELAY=8`，但框架取的是*实际*延迟，
+  仍是 0（`input.delay.value = 0`）。宿主侧"复制首访问单元 + 按 pts 去重"的临时办法能出帧，但只有 4 帧且
+  PTS 非单调，比干净回退更糟，已撤掉。下一步应让组件通过 status 通道上报 `C2PortActualDelayTuning::input`，
+  或把客机输入池调到 ≥5。
+- **AVC 尾部丢帧**：`userdebug` 上 AVC 解出 56/60 帧（CRC 与单调性都对），原因是 EOS 之后宿主还没把
+  ffmpeg 里剩余的 4 帧排空就结束了尝试；`user` 变体是完整 60 帧。修法是在 `VIDEO_FLUSH`/drain 路径里
+  把读线程排空再回 `bytes:0`。
+- 网络只有 Wi-Fi 能力上报，没有 Wi-Fi 栈：`WifiManager.isWifiEnabled()` 仍为 false，`ScanResult`/`WifiInfo`
+  不可用；eth0 不再报 `TRANSPORT_ETHERNET`。
+- 四个解码组件只声明 8 位 profile；10 位内容交系统软解，不做硬件编码。宿主默认走 ffmpeg 软件解码，
+  硬件后端用 `OPENWSA_VIDEO_HWACCEL=qsv|d3d11va` 显式开启（流式首帧延迟更大，本机实测四项都会回退）。
 - 无 NFC、无电话/蜂窝、蓝牙默认关闭（GCE 的 `VIRTUAL_DEVICE_BOOT_FAILED` 接受）。
-- 视频解码依赖宿主可用的 ffmpeg（`OPENWSA_FFMPEG`），没有则回退系统软解；MF 只支持 avc/hevc。
 - ARM64 应用经 Digitalis 翻译；microG 签名伪造只覆盖约定的 3 个包名。
-- 摄像头走 v4l2loopback + 代理；多窗口是可信虚拟显示 + 帧回传，首发只启用单窗口。
-- `user` 与 `userdebug` 共用 out/，第二个变体要重编与变体相关的模块；`user` 下没有串口 shell 与 `su`，验收全部走代理与 `openwsa` 命令。
-- test-keys：平台签名密钥公开，只适合本机虚拟机；不提供可重建的 bit-for-bit 产物，用哈希 + 验收日志 + 可重放配方证明同一性。
+- 摄像头走 v4l2loopback + 代理；多窗口是可信虚拟显示 + 帧回传，应用窗口是 432×960 @240 dpi
+  （按显示器缩放放大，200% 下客户区 864×1920）。
+- `user` 与 `userdebug` 共用 out/，第二个变体要重编与变体相关的模块；`user` 下没有串口 shell 与 `su`，
+  验收全部走代理与 `openwsa` 命令。
+- `ro.boot.verifiedbootstate` 为空：镜像的 vbmeta 是 `OK_NOT_SIGNED`（test-keys），启动器尝试在内核
+  cmdline 里补 `androidboot.verifiedbootstate=green` 会让 init 跳 recovery，已回退；dm-verity 以
+  `veritymode=enforcing` + `getenforce=Enforcing` + init 的 `libfs_avb` 记录为准。
+- test-keys：平台签名密钥公开，只适合本机虚拟机；不提供可重建的 bit-for-bit 产物，用哈希 + 验收日志 +
+  可重放配方证明同一性。
