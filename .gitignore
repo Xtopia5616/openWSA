@@ -23,3 +23,6 @@ slirp_capture.pcap
 # 本地验收脚本与临时输出
 /.work/
 /.work-robocopy.log
+
+# APEX install helper build output (one-off debug APK).
+/guest/apexinstall/build/

@@ -96,10 +96,16 @@ HEVC 第一次真正走宿主组件解出帧，首帧 CRC 与系统软解基线�
 5. 重新打 zip：`resources.arsc` 必须 stored（targetSdk≥30 的硬要求）、payload 放在 4096 对齐的偏移（apexd 用 dm-linear 映射它）、整个文件大小用 zip 注释补到 4096 整数倍（注释在 v3 摘要覆盖范围内，必须在签名前加）；
 6. `apksigner` 用第 1 步的 `.pk8/.x509.pem` 签，签名证书与已装 APEX 相同，`apexd` 的 `GetPublicKey` 比对通过。
 
-实测 `su 0 pm install --apex /data/local/tmp/swcodec.apex` 返回 **`Success. Reboot device to apply staged session`**：verity、manifest、签名全部通过，会话成功暂存。换 `--force-non-staged` 时卡在 apexd 的 APEX storage：`Failed to create dm-linear: Extent is not sector-aligned: offset=251809788, length=40275968`——offset 落在 userdata 上不按扇区对齐，是这套 Cuttlefish/WHP userdata 布局的问题，不是包本身。
+实测 `su 0 pm install --apex /data/local/tmp/swcodec.apex` 返回 **`Success. Reboot device to apply staged session`**：verity、manifest、签名全部通过，会话成功暂存。
 
-**没走完的一步**是让 staged 会话真正激活：客机自己 `reboot`（apexd 的激活重启）会让启动器退出、crosvm 被带走，会话在 `/metadata` 里没等到激活完成；干净断电又卡在被拖垮的串口上。真机或 userdata 布局正常的实例上，staged 安装 + 重启即可生效。
+`--force-non-staged` 那条路最初卡在 `Failed to create dm-linear: Extent is not sector-aligned: offset=251809788`。根因不在包，也不在镜像：`/metadata/apex/images/apex.img.metadata` 里记着 APEX storage 的分配游标，第一次装进去的是一个**没做 4096 对齐**的 APEX（40,440,466 B），游标就停在非扇区对界的偏移上，之后每次分配都从这里起算。删掉这个 metadata 文件、换用对齐到 4096 的 APEX 之后，分配从对齐的起点开始——所以这条"布局问题"不需要改镜像，规则是**只装 4096 对齐的 APEX**（重打包脚本已经这样做了）。
 
-结论：**组件修复验证通过；APEX 重打包也验证到"可安装、签名与 verity 全过"，只差激活这一步**。要不依赖 APEX 仍以重出镜像最稳（源码改动已在仓库）。
+**没走完的一步**是让 staged 会话真正激活。三个尝试都被这套 WHP 环境挡住：
+
+- 客机自己 `reboot`（apexd 的激活重启）会让启动器退出、crosvm 被带走，会话在 `/metadata` 里没等到激活完成；硬断电同理。
+- 串口在这套镜像上开机 40–60 秒后**双向静默**（`console-input.log` 不再增长，输入也不再执行），没法再下发 `pm install`/`reboot`；`--console-script` 的写入在静默后只落第一行。
+- 绕开串口写了 `guest/apexinstall`（把 APEX 放进 assets，Activity 里以 system uid 执行 `pm install --apex --force-non-staged`），`pm` 能起来，但 system_server 读不到 APEX 文件：app 私有目录、`/storage/emulated/0/Download`、`/data/media/0/Download` 都被拒（`Error: Can't open file`），因为 `pm` 的 shell 命令跑在 system_server 里，而 APEX 路径必须对它有读权限。
+
+结论：**组件修复验证通过；APEX 重打包验证到"可安装、签名与 verity 全过"，只差"激活"这一步**，而激活卡在串口静默/无法以 shell 身份下发命令，不是包或镜像的问题。要不依赖 APEX 仍以重出镜像最稳（源码改动已在仓库）。
 
 
