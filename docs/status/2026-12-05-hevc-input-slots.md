@@ -116,7 +116,7 @@ HEVC 第一次真正走宿主组件解出帧，首帧 CRC 与系统软解基线�
 2. **`--force-non-staged`**：在干净 userdata（连 `/data/apex/images` 都清空重建）上仍失败在 APEX image manager：`Failed to activate new apex: Failed to create dm-linear: Extent is not sector-aligned: offset=295847388, length=27114020`。`apexd_image_manager.cpp` 用 fiemap 把 `apex.img` 的 extent 按逻辑区间切分，切出来的 offset/length 不是 512 的倍数；删 `apex.img.metadata` 只重置游标，改不了切分结果，这套 WHP 的 /data 上必现。
 3. **手工放 `/data/apex/active/<pkg>@<ver>.apex` + 重启**：文件被删，logcat 是 `apexd: Removing inactive data APEX /data/apex/active/com.android.media.swcodec@370400000.apex`——17 的 apexd 只保留自己数据库里登记的 active data apex，手工放的不认领。
 
-所以卡点是 17 版 apexd 的存储/激活机制与这套 WHP 的 /data 布局，不是包或镜像本身。真机或标准 Cuttlefish 上 staged + 重启即可；在这套实例上要激活只能改镜像（把 APEX 换进 system 并重签 verity）或换一个能切出对齐 extent 的 /data 布局。apexd 源码考证（`apexd_main.cpp` 没有 activate 子命令、`IApexService` 无 activate、`apexd --dump` 可查 mounts/config、staged 写入不带 fsync 等）见 `.work/apex-research/REPORT.md`。
+所以卡点是 17 版 apexd 的存储/激活机制与这套 WHP 的 /data 布局，不是包或镜像本身。真机或标准 Cuttlefish 上 staged + 重启即可；在这套实例上要激活只能改镜像（把 APEX 换进 system 并重签 verity）或换一个能切出对齐 extent 的 /data 布局。apexd 源码考证（`apexd_main.cpp` 没有 activate 子命令、`IApexService` 无 activate、`apexd --dump` 可查 mounts/config、staged 写入不带 fsync 等）见 `.work/apex-research/REPORT.md`。**注：本条结论已被 §十 推翻——干净重建的 payload 打出的 APEX 可以正常安装并激活，不需要改镜像。**
 
 ## 九、串口静默的根因（同日定位）
 
