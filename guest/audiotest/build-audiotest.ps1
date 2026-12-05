@@ -50,8 +50,8 @@ $aaptArgs = @(
     '-o', $unsigned,
     '-I', $androidJar,
     '--manifest', (Join-Path $root 'AndroidManifest.xml'),
-    '--min-sdk-version', '35',
-    '--target-sdk-version', '35',
+    '--min-sdk-version', '32',
+    '--target-sdk-version', '32',
     '--version-code', '1',
     '--version-name', '0.1.0'
 )
