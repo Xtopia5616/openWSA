@@ -125,4 +125,34 @@ HEVC 第一次真正走宿主组件解出帧，首帧 CRC 与系统软解基线�
 - 另一个独立现象：没有客户端连着串口管道时，crosvm 的 serial 写会失败（`serial failed write: 等候打开管道另一端的进程 (os error 536)`），guest 输出被丢。
 - 可用做法：不要用 `--quiet-serial`；启动后几秒内接上 `tools/m0/console.py`（配 `--no-boot-probe` 把 ttyS0 让出来），并让**同一个 client 全程保持连接**——断开后再连会丢输入；更稳的是 `--debug-shell` 走 `/dev/hvc5`（AGENTS.md 已记）。
 
+## 十、干净重打包 APEX 激活成功：HEVC 经 `c2.openwsa.hevc.decoder` 出帧（2026-12-05 晚，最终验证）
+
+§八"只能改镜像才能激活"的结论不再成立。不碰文件系统布局，用**干净重建**的 payload 打出的 APEX 在 b13 userdebug 上以 `--force-non-staged` 一次激活成功，同一 userdata 重启后仍生效；§七 的 bind-mount 验证升级为"源码修复的组件经 APEX 交付并解出 HEVC"。
+
+**payload 不再就地改**（§七 的 `debugfs rm + write` 把 av1/avc/vp9 三个库写坏了）：
+
+1. 从 `apex_payload.img` 截出 data part（39,948,288 B），loop 挂载只读后 `cp -a` 整树导出；uid/gid、mode、`security.selinux` 都要保留，selinux 值必须带结尾 NUL（缺了会变成 29/25 字节的短值）。
+2. 只替换两个文件：`lib64/libcodec2_soft_openwsa_hevcdec.so`（`54497d7e…`）与 `/apex_manifest.pb`（370399999→370400000；zip 里与 payload 里两处必须一致）。
+3. `mke2fs -t ext4 -b 4096 -I 256 -N 144 -m 0 -O ^has_journal,^resize_inode,^flex_bg,^metadata_csum,^64bit,^orphan_file,uninit_bg -U <原 UUID> -E root_owner=1000:1000 -d <树> <img> 40M`。原 payload 只有 9753 块，是因为它用了 `shared_blocks` 做块级去重（116 个文件的 4K 块 union 只有 9714 块）；普通重建没有去重，要 9809 块，所以 data part 用 10240 块（40 MiB）。mke2fs 1.47 不接受 `-O shared_blocks`，也不需要。
+4. 完整性核对：原镜像与新镜像同时 loop 挂载后逐项比对，121 个条目（lib64 的 101 个文件 + 其余 16 个文件 + 4 个目录）只允许上面两个文件不同，其余内容/mode/uid/gid/xattr 全等 → `differing=2 unexpected=0`。
+5. AVB 重签参数与 §七 相同（sha256、4096、salt `3dc2f81d…`、`SHA256_RSA4096`、`apex.key`、无 FEC）。payload 41,943,040 B + tree/vbmeta → **42,283,008 B**，`Public key (sha1): 7d3d3fc4…`，`avbtool verify_image` 通过。
+6. APEX zip：payload 放在 4096 对齐偏移、整包用 zip 注释补到 4096 整数倍（签名前加）；**`resources.arsc` 必须 stored 且 4 字节对齐**——这条 §七 只写了 payload 对齐，漏了它，否则 pm 会在激活完成后仍报 `Failure [-124: … Targeting R+ … resources.arsc of installed APKs to be stored uncompressed …]`。容器签名证书 SHA-256 `f7314f40…` 不变；最终 APEX **42,311,680 B**，sha256 `177622a7…`。
+
+实测（`.artifacts/accept-hevc-clean1`、`accept-hevc-clean2`）：
+
+- 整块复位 userdata 后启动，探针盘挂 `/dev/block/vdb`，`pm install --apex --force-non-staged` 返回 **`Success`**；apexd 日志依次 `Mapped the image com.android.media.swcodec_1.apex as /dev/block/dm-18` → `Activating the new APEX com.android.media.swcodec from /dev/block/dm-18` → `Installation succeeded from /data/app-staging/session_…/base.apex to /dev/block/dm-18`，`/apex/.../libcodec2_soft_openwsa_hevcdec.so` = `54497d7e…`。§八 的 `Extent is not sector-aligned` 没有再出现；这次装的是 4096 对齐的包（更早的几个候选包如 40,425,457 / 40,440,466 B 都不是 4096 整数倍）。
+- 用同一 userdata 重启：sha256 仍是 `54497d7e…`，`media.swcodec`（pid 707）常驻，logcat 里 `could not dlopen` / `Abort message` / `Fatal signal` 均为 **0**。
+- `videotest` 四条（`logcat.log` 的 `OpenWsaVideoTest: codec=` 行）：
+
+| 编码 | 组件 | 帧数 | 首帧 CRC | fallback | monotonic |
+|---|---|---|---|---|---|
+| AVC | `c2.openwsa.avc.decoder` | 60 | `19cf45c8` | false | true |
+| HEVC | `c2.openwsa.hevc.decoder` | 8 | `07531065` | false | false |
+| VP9 | `c2.openwsa.vp9.decoder` | 30 | `cd8beebb` | false | true |
+| AV1 | `c2.openwsa.av1.decoder` | 30 | `d384a351` | false | true |
+
+与 §七 的 bind-mount 结果逐项相同：HEVC 真的走了宿主组件，首帧 CRC 与系统软解基线一致。8 帧与 `monotonic=false` 仍是 §七 的两个宿主侧缺陷（submit 阻塞在 ffmpeg stdin、pts 按提交序），与这次交付无关。
+
+重打包脚本留在 `.work/apex-rebuild/`（不入库）。
+
 
