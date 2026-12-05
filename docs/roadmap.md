@@ -114,7 +114,7 @@ M1 已按四项标准在 crosvm 与 gameDroid 的 VMM 之间定案：
 - [x] Windows Media Foundation 摄像头枚举与帧桥接（2026-12-03）：实现 `openwsa camera list|push`（[camera.rs](../crates/launcher/src/vm/camera.rs)），本机枚举出 `Integrated Camera` 与 `一加 15 Xtopia (Windows 虚拟摄像头)` 2 路捕获设备，实机推送测试帧 `openwsa_camera_probe.bmp`（`1280×720`, `9,270 B`）经 vsock 5001 落地客机 `MediaStore`（`Pictures/OpenWSA`）。
 - [x] `virtio-media` 与 6.12 内核硬解路径评估（2026-12-03）：核查 crosvm 上游 `media`/`video-decoder` 仅支持 `#[cfg(unix)]` (`v4l2r`/FFmpeg/VAAPI) 且 GKI 6.12 未内置 `CONFIG_VIRTIO_MEDIA`（已产出 `v4l2loopback.ko`/`vivid.ko`），确认未来应沿 Codec2 -> vsock/shmem -> Host MFT/D3D11VA 实现（见 [M6 评估与实现记录](status/m6-virtio-media-and-camera.md)）。
 - [x] 宿主解码桥与协议（2026-12-04）：按 [ADR-0023](adr/0023-guest-codec2-vsock-host-decode.md) 实现 vsock 5002 通道、MFT 解码（硬件优先、退软件）、NV12 回传与 `openwsa video list/probe`；参考机实测 MFT 枚举只有软解、软解在 EOS 前不出帧，硬件解码需 QSV/D3D11VA 或补装 Intel media 组件（见 [宿主解码桥实测](status/2026-12-04-video-decode-host-bridge.md)）。
-- [ ] 客机 Codec2 组件与镜像集成（b11 已进镜像，b12 带 `78b3bf2` 修复重验）：`c2.openwsa.avc.decoder`、media_codecs 声明、`media_swcodec` 的 vsock 权限与 seccomp、构建期断言；宿主后端已定为 ffmpeg（[ADR-0024](adr/0024-ffmpeg-video-backend.md)）。清单见 `.work/session-4.md`。
+- [ ] 客机 Codec2 组件与镜像集成（b11 已进镜像，b12 带 `78b3bf2` 修复重验）：`c2.openwsa.avc.decoder`、media_codecs 声明、`media_swcodec` 的 vsock 权限与 seccomp、构建期断言；宿主后端已定为 ffmpeg（[ADR-0024](adr/0024-ffmpeg-video-backend.md)）。清单见 `.work/session-4.md`。**2026-12-06 进展**：四个编码（含 HEVC）已在 b13 冻结镜像 + 重打包 APEX 上端到端通过（30 帧、首帧 CRC 与软解一致、pts 单调），宿主侧输入非阻塞与显示序 pts 已修；镜像里的组件仍是旧版，下一轮镜像构建要把 `guest/codec2/` 当前源码（`input.delay=8` + 按 pts 匹配工作项）编进去（见 [HEVC 修复记录](status/2026-12-06-hevc-host-fixes.md)）。
 
 ## M7：游戏模式与输入映射
 

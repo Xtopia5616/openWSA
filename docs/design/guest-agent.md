@@ -139,13 +139,15 @@
 | `VIDEO_CLOSE` | — | `{"ok":true}`，宿主释放解码器并断开 |
 | `VIDEO_STATS` | — | `{"ok":true,"hardware":bool,"backend":…,"width":…,"height":…,"dropped":N}`，调试用 |
 
-- **载荷格式**：`avc`/`hevc` 是 Annex-B 访问单元，宿主直接喂 `-f h264|hevc`；`vp9`/`av1` 不是 Annex-B，宿主在内部按 IVF 封装（32 字节文件头 + 每帧 12 字节帧头）喂 `-f ivf`，客机侧仍只发原始访问单元。IVF 文件头的时间基是 30/1，帧头 timestamp 写的是该时间基下的**帧序号**（不是 `pts_us`）：写 µs 会让 ffmpeg 按 CFR 补出成百上千帧（实测 3 帧输入膨胀成近 10 万帧输出、管道阻塞）。显示时间戳仍由宿主按提交顺序的 `pts_us` 队列给出，与 IVF 帧头无关。
-- **帧率与背压**：客机最多两个输入在飞；宿主输出帧队列上限 12，超出丢最旧并在 `dropped` 里计数。`VIDEO_POLL` 取不到就返回空，**不重发旧帧**；时序以 `pts_us` 为准，丢帧不阻塞后续帧。
+- **载荷格式**：`avc`/`hevc` 是 Annex-B 访问单元，宿主直接喂 `-f h264|hevc`；`vp9`/`av1` 不是 Annex-B，宿主在内部按 IVF 封装（32 字节文件头 + 每帧 12 字节帧头）喂 `-f ivf`，客机侧仍只发原始访问单元。IVF 文件头的时间基是 30/1，帧头 timestamp 写的是该时间基下的**帧序号**（不是 `pts_us`）：写 µs 会让 ffmpeg 按 CFR 补出成百上千帧（实测 3 帧输入膨胀成近 10 万帧输出、管道阻塞）。显示时间戳由宿主按显示序分配，与 IVF 帧头无关。
+- **非阻塞输入**：`VIDEO_SUBMIT` 只把访问单元放进宿主的有界输入队列（16 个），由独立的写线程往 ffmpeg 的 stdin 写，协议线程不会阻塞在写管道上。这样客机在喂满输入槽后仍能立刻 `VIDEO_POLL`，"输入不流动 → 不解码 → 不出帧 → 不还输入缓冲"的互等被解开（2026-12-05 的 HEVC 只出 8 帧就是它）。队列真满时回 `busy`，组件先 `VIDEO_POLL` 再重送同一个访问单元。
+- **时间戳与显示序**：宿主按 `pts_us` 升序（显示序）给输出帧配时间戳，但 ffmpeg 的输出顺序是显示序，不等于提交（解码）序；带 B 帧的码流（HEVC/AVC 都可能）两者不同。因此组件必须**按 `pts_us` 把输出帧匹配回对应的工作项**并允许乱序 `finish()`，不能按提交顺序 FIFO 派发（那会把显示序的画面贴到解码序的时间戳上，客户端看到非单调的 pts）。宿主在拿不到提示时（`openwsa video probe`）会从 HEVC SPS 里解析尺寸。
+- **帧率与背压**：客机最多 12 个输入槽在飞（组件报 `input.delay=8` 时框架给 8+4 个）；宿主读线程通道 8 帧，ffmpeg 的 stdout 被堵住时会反压到写线程，`submit` 以 `busy` 暴露给客机。`VIDEO_POLL` 取不到就返回空，**不重发旧帧**；时序以 `pts_us` 为准，丢帧不阻塞后续帧。
 - **像素与裁剪**：宿主只回 NV12。解码器给出的高度可能按 16 对齐（1080p 为 1088），组件按 Codec2 的 `C2StreamPictureSizeInfo` 把多余的行裁掉，再按 `stride` 逐行拷进 `C2GraphicBlock`。
 - **CSD 与输入归一化**：真实播放器经 MediaCodec 交付的是 avcC/hvcC 配置记录 + 长度前缀的 NAL，客机组件先把它们归一化成 Annex-B（参数集加起始码、每个 NAL 前加 `00 00 00 01`）再提交，所以宿主 `-f h264|hevc` 永远只看到 Annex-B；已经是 Annex-B 的输入原样通过。`avc`/`hevc` 把归一化后的 CSD 缓存后附到首个访问单元前；`vp9` 丢弃 CSD；`av1` 把 CSD 原样（通常是 av1C，首字节 `0x81`）附到首个访问单元前，宿主剥掉 4 字节 av1C 头、把其后的配置 OBU 与访问单元一起写进 IVF 帧。`VIDEO_CONFIGURE` 的 `csd_base64` 仍可选，两者都没有时宿主在第一个 `VIDEO_SUBMIT` 的载荷里自己找。
 - **错误与回退**：连接失败、`VIDEO_CONFIGURE` 失败或连续 5 秒取不到帧时，组件把这一路标记为不可用并返回 `C2_NOT_FOUND`；宿主侧只影响这条连接，不重启 VM。宿主日志写 `<run_dir>/video.log`（`configure codec=avc hardware=… backend=…`）。
 - **HEVC 默认不接**：冻结镜像的客机组件只拿到 4 个输入槽位，而宿主 ffmpeg 的 HEVC 解码器要 5 个访问单元才吐第一帧，组件收满 4 个后既不出帧也不报错（播放器会一直等）。所以宿主对 `hevc` 的 `VIDEO_CONFIGURE` 默认回 `{"ok":false,"error":"hevc declined: …"}`，组件在 init 时返回 `C2_NOT_FOUND`，应用立刻落到 `c2.android.hevc.decoder`；装了客机组件修好的镜像/APEX 之后用 `OPENWSA_VIDEO_HEVC=1` 打开。根因与验证见[HEVC 输入槽位](../status/2026-12-05-hevc-input-slots.md)。
-- **后端**：`auto` 有 ffmpeg 就用 ffmpeg（可硬解），否则退 Media Foundation（[ADR-0024](../adr/0024-ffmpeg-video-backend.md)）。参考机上 MF 只有软解且软解在 EOS 前不出帧，所以**流式播放必须走 ffmpeg 后端**；`hardware:true` 表示 ffmpeg 用了 qsv/d3d11va。ffmpeg 的输出尺寸按显示尺寸（1080p 为 1080，不补 1088），时间戳取自已提交的 `pts_us` 升序队列。
+- **后端**：`auto` 有 ffmpeg 就用 ffmpeg（可硬解），否则退 Media Foundation（[ADR-0024](../adr/0024-ffmpeg-video-backend.md)）。参考机上 MF 只有软解且软解在 EOS 前不出帧，所以**流式播放必须走 ffmpeg 后端**；`hardware:true` 表示 ffmpeg 用了 qsv/d3d11va。ffmpeg 的输出尺寸按显示尺寸（1080p 为 1080，不补 1088），时间戳按显示序从已提交的 `pts_us` 里取最小未配值。
 
 ## 4. 客机组件
 

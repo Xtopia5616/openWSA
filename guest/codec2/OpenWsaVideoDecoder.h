@@ -114,9 +114,10 @@ private:
         int64_t ptsUs;
     };
 
-    // 把一帧解出的 NV12 交给 mPending 里最早的工作项。`current` 是本次 process()
-    // 正在处理、尚未回到待完成表里的工作项；命中它时直接填它，否则用 finish()
-    // 完成一个更早的工作项。返回 false 表示这一帧没能交付（掉帧或取块失败）。
+    // 把一帧解出的 NV12 交给 mPending 里与它时间戳对应的工作项（宿主按显示序交帧，
+    // 工作项是解码序，B 帧码流两者不同）。`current` 是本次 process() 正在处理、
+    // 尚未回到待完成表里的工作项；命中它时直接填它，否则用 finish() 完成一个
+    // 更早（或更晚）的工作项。返回 false 表示这一帧没能交付（掉帧或取块失败）。
     bool deliverFrame(const OpenWsaFrame& frame, const std::shared_ptr<C2BlockPool>& pool,
                       const std::unique_ptr<C2Work>& current);
     // 取一个 GraphicBlock 并把 NV12 拷进去；失败返回空指针。

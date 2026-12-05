@@ -181,3 +181,5 @@ HEVC 第一次真正走宿主组件解出帧，首帧 CRC 与系统软解基线�
 - 判据：HEVC `monotonic=true`，且首帧 CRC 仍为 `07531065`。
 
 两处都改完后，HEVC 才算"连续可播"。当前状态与证据：`.artifacts/accept-hevc-clean1`（安装/激活）、`.artifacts/accept-hevc-clean2`（重启后 videotest）、`.artifacts/accept-hevc-apex26`（同一缺陷在更早的候选包上复现）。
+
+> **2026-12-06 补记：两处都已修复并端到端验收通过**（HEVC 30 帧、首帧 CRC `07531065`、`monotonic=true`、`fallback=false`）。修法不止宿主侧：第二处还牵到客机组件按提交顺序 FIFO 派发输出帧的错误，已在 `guest/codec2/` 一起修掉，并用本机 NDK 重建 .so + 重打 APEX 交付。详见 [HEVC 两个宿主侧缺陷的修复与端到端验收](2026-12-06-hevc-host-fixes.md)。

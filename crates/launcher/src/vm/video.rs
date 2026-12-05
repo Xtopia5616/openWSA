@@ -18,7 +18,7 @@ use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 use super::bridge::{BridgeEnv, extract_json_string, extract_json_u64, json_escape};
-use super::video_ffmpeg::{FfmpegDecoder, HwAccel, resolve_ffmpeg};
+use super::video_ffmpeg::{BUSY_ERROR, FfmpegDecoder, HwAccel, resolve_ffmpeg};
 
 /// 解码通道的 vsock 端口：控制 5000、数据 5001、视频 5002。
 pub const VSOCK_VIDEO_PORT: u32 = 5002;
@@ -500,7 +500,7 @@ impl MfVideoDecoder {
                     0,
                 );
             }
-            if let Some(csd) = extract_sequence_header(access_unit) {
+            if let Some(csd) = extract_sequence_header(self.codec, access_unit) {
                 // SAFETY: 第一个访问单元里的 SPS/PPS 作为 out-of-band 序列头交给解码器；
                 // 不带它时 MS 的 H.264 解码器会一直攒到 EOS 才出帧。
                 unsafe {
@@ -983,9 +983,34 @@ impl Drop for MfVideoDecoder {
     }
 }
 
-/// 把 Annex-B 字节流切成访问单元。参数集 / SEI / AUD 归入它们前缀的那一帧，
-/// 切片按 `first_mb_in_slice` 判断帧边界，足以覆盖 H.264 常见封装。
+/// 把 Annex-B 字节流切成访问单元。
+///
+/// AVC：参数集 / SEI / AUD 归入它们前缀的那一帧，切片按 `first_mb_in_slice`
+/// 判断帧边界（[`split_access_units_for`] 的实现）。
+#[cfg(test)]
 pub fn split_access_units(data: &[u8]) -> Vec<&[u8]> {
+    split_access_units_for(VideoCodec::Avc, data)
+}
+
+/// 按编码切访问单元。AVC 与 HEVC 的 NAL 头布局、VCL 类型区间、新图像标志都不同：
+///
+/// - AVC 的 NAL 头 1 字节，VCL = 1..=5，新帧看 slice header 第一位
+///   `first_mb_in_slice`；AUD(9) 总是新帧，SEI(6)/SPS(7)/PPS(8) 出现在切片之后
+///   就是下一帧的前缀。
+/// - HEVC 的 NAL 头 2 字节，类型 = `(b0 >> 1) & 0x3f`，VCL = 0..=31，新帧看
+///   slice segment header 第一位 `first_slice_segment_in_pic_flag`；AUD(35) 总是
+///   新帧，VPS(32)/SPS(33)/PPS(34)/FD(38)/前缀 SEI(39) 出现在切片之后就是下一帧
+///   的前缀（后缀 SEI(40) 留在原访问单元里）。
+///
+/// VP9/AV1 不是 Annex-B，整段原样返回（宿主按 IVF 封装，见 `video_ffmpeg`）。
+pub fn split_access_units_for(codec: VideoCodec, data: &[u8]) -> Vec<&[u8]> {
+    if codec.is_ivf() {
+        return if data.is_empty() {
+            Vec::new()
+        } else {
+            vec![data]
+        };
+    }
     let starts = nal_starts(data);
     if starts.is_empty() {
         return Vec::new();
@@ -994,13 +1019,30 @@ pub fn split_access_units(data: &[u8]) -> Vec<&[u8]> {
     let mut unit_start = starts[0].0;
     let mut seen_vcl = false;
     for (idx, (start, header)) in starts.iter().enumerate() {
-        let nal_type = header & 0x1f;
         let next_start = starts.get(idx + 1).map(|(s, _)| *s).unwrap_or(data.len());
-        let is_vcl = (1..=5).contains(&nal_type);
-        let begins_new_picture = match nal_type {
-            9 => true,
-            6..=8 => seen_vcl,
-            _ => is_vcl && seen_vcl && first_mb_zero(&data[*start..next_start]),
+        let nal = &data[*start..next_start];
+        let (is_vcl, begins_new_picture) = match codec {
+            VideoCodec::Avc => {
+                let nal_type = header & 0x1f;
+                let is_vcl = (1..=5).contains(&nal_type);
+                let begins = match nal_type {
+                    9 => true,
+                    6..=8 => seen_vcl,
+                    _ => is_vcl && seen_vcl && first_mb_zero(nal),
+                };
+                (is_vcl, begins)
+            }
+            VideoCodec::Hevc => {
+                let nal_type = hevc_nal_type(*header);
+                let is_vcl = nal_type <= 31;
+                let begins = match nal_type {
+                    35 => true,
+                    32..=34 | 38 | 39 => seen_vcl,
+                    _ => is_vcl && seen_vcl && hevc_first_slice_segment(nal),
+                };
+                (is_vcl, begins)
+            }
+            VideoCodec::Vp9 | VideoCodec::Av1 => (false, false),
         };
         if idx > 0 && begins_new_picture {
             units.push(&data[unit_start..*start]);
@@ -1013,6 +1055,11 @@ pub fn split_access_units(data: &[u8]) -> Vec<&[u8]> {
     }
     units.push(&data[unit_start..]);
     units
+}
+
+/// HEVC 的 NAL 单元类型：高 6 位（`(b0 >> 1) & 0x3f`）。
+fn hevc_nal_type(header: u8) -> u8 {
+    (header >> 1) & 0x3f
 }
 
 /// 返回每个 NAL 的起始偏移与 NAL 头字节（跳过 3/4 字节起始码）。
@@ -1031,13 +1078,18 @@ fn nal_starts(data: &[u8]) -> Vec<(usize, u8)> {
     out
 }
 
-/// 从访问单元里取出 SPS/PPS（含起始码），作为 `MF_MT_MPEG_SEQUENCE_HEADER`。
-fn extract_sequence_header(access_unit: &[u8]) -> Option<Vec<u8>> {
+/// 从访问单元里取出参数集（含起始码）。AVC 取 SPS(7)/PPS(8)，HEVC 取
+/// VPS(32)/SPS(33)/PPS(34)，作为 `MF_MT_MPEG_SEQUENCE_HEADER`。
+fn extract_sequence_header(codec: VideoCodec, access_unit: &[u8]) -> Option<Vec<u8>> {
     let starts = nal_starts(access_unit);
     let mut out = Vec::new();
     for (index, (start, header)) in starts.iter().enumerate() {
-        let nal_type = header & 0x1f;
-        if !matches!(nal_type, 7 | 8) {
+        let is_parameter_set = match codec {
+            VideoCodec::Avc => matches!(header & 0x1f, 7 | 8),
+            VideoCodec::Hevc => matches!(hevc_nal_type(*header), 32..=34),
+            VideoCodec::Vp9 | VideoCodec::Av1 => false,
+        };
+        if !is_parameter_set {
             continue;
         }
         let end = starts
@@ -1049,10 +1101,28 @@ fn extract_sequence_header(access_unit: &[u8]) -> Option<Vec<u8>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// NAL 头在切片里的偏移：切片从起始码开始（`00 00 01` 或 `00 00 00 01`）。
+fn nal_header_offset(nal: &[u8]) -> Option<usize> {
+    match nal {
+        [0, 0, 1, ..] => Some(3),
+        [0, 0, 0, 1, ..] => Some(4),
+        _ => None,
+    }
+}
+
+/// AVC：切片头第一位是 `first_mb_in_slice` 的 ue(v)，首比特为 1 即 ue=0（第一片）。
 fn first_mb_zero(nal: &[u8]) -> bool {
-    // 起始码之后的 NAL 头已由调用方定位；切片头第一个语法元素是 first_mb_in_slice 的 ue(v)，
-    // 首比特为 1 即 ue=0（第一片）。
-    nal.get(4).is_some_and(|b| b & 0x80 != 0)
+    nal_header_offset(nal)
+        .and_then(|header| nal.get(header + 1))
+        .is_some_and(|b| b & 0x80 != 0)
+}
+
+/// HEVC：2 字节 NAL 头之后的 slice segment header 第一位是
+/// `first_slice_segment_in_pic_flag`，为 1 表示这是新图像的第一片。
+fn hevc_first_slice_segment(nal: &[u8]) -> bool {
+    nal_header_offset(nal)
+        .and_then(|header| nal.get(header + 2))
+        .is_some_and(|b| b & 0x80 != 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1067,6 +1137,10 @@ pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io:
     let mut polled_first_frame = false;
     // submit 里预取到的首帧，等下一次 VIDEO_POLL 直接发出去。
     let mut stashed: Option<VideoFrame> = None;
+    // OPENWSA_VIDEO_TRACE=1 时逐条记录 submit/poll 的结果：客机"停在 N 帧"这类
+    // 间歇性互等需要知道是宿主先取不到帧还是客机不再 poll，见 status 文档。
+    let trace = std::env::var_os("OPENWSA_VIDEO_TRACE").is_some();
+    let mut trace_seq = 0u64;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
@@ -1204,7 +1278,38 @@ pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io:
                             );
                             stashed = Some(frame);
                         }
+                        if trace {
+                            trace_seq += 1;
+                            env.log_line(
+                                "video.log",
+                                &format!(
+                                    "trace#{trace_seq} submit size={size} pts={pts_us} ok stashed={}",
+                                    stashed.is_some()
+                                ),
+                            );
+                        }
                         write_json(pipe, "{\"ok\":true}")?
+                    }
+                    // 输入队列满：这是正常的流控信号，组件会等一会儿重送同一个访问单元。
+                    // 这里不写日志（重试会刷屏），同时趁机取走一帧，把"读线程 → ffmpeg
+                    // stdout → stdin"这条背压链松开，让写线程继续前进。
+                    Err(err) if err == BUSY_ERROR => {
+                        if stashed.is_none()
+                            && let Ok(Some(frame)) = active.poll(2)
+                        {
+                            stashed = Some(frame);
+                        }
+                        if trace {
+                            trace_seq += 1;
+                            env.log_line(
+                                "video.log",
+                                &format!("trace#{trace_seq} submit size={size} pts={pts_us} busy"),
+                            );
+                        }
+                        write_json(
+                            pipe,
+                            &format!("{{\"ok\":false,\"error\":{}}}", json_escape(BUSY_ERROR)),
+                        )?
                     }
                     Err(err) => {
                         env.log_line("video.log", &format!("submit failed: {err}"));
@@ -1228,6 +1333,16 @@ pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io:
                 };
                 match polled {
                     Ok(Some(frame)) => {
+                        if trace {
+                            trace_seq += 1;
+                            env.log_line(
+                                "video.log",
+                                &format!(
+                                    "trace#{trace_seq} poll wait={wait_ms} => frame pts={}",
+                                    frame.pts_us
+                                ),
+                            );
+                        }
                         if !polled_first_frame {
                             polled_first_frame = true;
                             env.log_line(
@@ -1249,7 +1364,16 @@ pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io:
                         pipe.write_all(&frame.data)?;
                         pipe.flush()?;
                     }
-                    Ok(None) => write_json(pipe, "{\"ok\":true,\"bytes\":0}")?,
+                    Ok(None) => {
+                        if trace {
+                            trace_seq += 1;
+                            env.log_line(
+                                "video.log",
+                                &format!("trace#{trace_seq} poll wait={wait_ms} => empty"),
+                            );
+                        }
+                        write_json(pipe, "{\"ok\":true,\"bytes\":0}")?
+                    }
                     Err(err) => {
                         env.log_line("video.log", &format!("poll failed: {err}"));
                         write_json(
@@ -1389,7 +1513,7 @@ pub fn probe_file(
         ));
     }
     let data = std::fs::read(input).map_err(|e| format!("读取 {} 失败: {e}", input.display()))?;
-    let units = split_access_units(&data);
+    let units = split_access_units_for(codec, &data);
     if units.is_empty() {
         return Err(format!("{} 里没有找到 Annex-B 起始码", input.display()));
     }
@@ -1422,7 +1546,24 @@ pub fn probe_file(
             }
         }
         let pts_us = (index as i64) * 33_333;
-        decoder.submit(unit, pts_us, None)?;
+        // 宿主输入队列短暂满（busy）时先取帧再重送；与客机组件的重试逻辑一致。
+        let mut attempts = 0;
+        loop {
+            match decoder.submit(unit, pts_us, None) {
+                Ok(()) => break,
+                Err(err) if err == BUSY_ERROR => {
+                    attempts += 1;
+                    if attempts > 2000 {
+                        return Err("宿主解码器输入队列持续满（busy）".to_string());
+                    }
+                    if let Some(frame) = decoder.poll(2)? {
+                        store_frame(out_dir, &frame, &format!("{index:04}"), &mut frames)?;
+                        in_flight_bytes = in_flight_bytes.saturating_sub(frame.data.len());
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
         in_flight_bytes += unit.len();
         while let Some(frame) = decoder.poll(0)? {
             store_frame(out_dir, &frame, &format!("{index:04}"), &mut frames)?;
@@ -2186,6 +2327,43 @@ mod tests {
 
     fn tiny_stream() -> Vec<u8> {
         include_bytes!("../../tests/data/tiny.h264").to_vec()
+    }
+
+    /// HEVC 的访问单元切分：参数集 / 前缀 SEI 归入第一个图像，切片按
+    /// `first_slice_segment_in_pic_flag` 分段，AUD 总是新访问单元。
+    #[test]
+    fn splits_hevc_access_units_on_first_slice_segment() {
+        fn push_nal(stream: &mut Vec<u8>, nal_type: u8, payload: &[u8]) {
+            // 3 字节起始码 + 2 字节 NAL 头（type<<1，nuh_layer_id/temporal_id 取 1）。
+            stream.extend_from_slice(&[0u8, 0, 1, (nal_type << 1) & 0xfe, 1]);
+            stream.extend_from_slice(payload);
+        }
+        let mut stream = Vec::new();
+        push_nal(&mut stream, 32, &[0x0c, 0x01]); // VPS
+        push_nal(&mut stream, 33, &[0x0c, 0x02]); // SPS
+        push_nal(&mut stream, 34, &[0x0c, 0x03]); // PPS
+        push_nal(&mut stream, 39, &[0x05, 0x04]); // 前缀 SEI
+        push_nal(&mut stream, 19, &[0x80, 0xaf, 0x10]); // IDR，first_slice=1
+        push_nal(&mut stream, 1, &[0x00, 0x01, 0x02]); // 同一图像的第二片
+        push_nal(&mut stream, 1, &[0x80, 0x05, 0x06]); // 下一图像
+        push_nal(&mut stream, 1, &[0x80, 0x07, 0x08]); // 再下一图像
+        let units = split_access_units_for(VideoCodec::Hevc, &stream);
+        assert_eq!(units.len(), 3, "三个图像应切成三个访问单元");
+        assert_eq!(
+            nal_starts(units[0]).len(),
+            6,
+            "参数集/SEI 与前两片归第一个访问单元"
+        );
+        assert_eq!(nal_starts(units[1]).len(), 1);
+        assert_eq!(nal_starts(units[2]).len(), 1);
+
+        // AUD 即使出现在切片之前，也是新访问单元的起点。
+        let mut with_aud = Vec::new();
+        push_nal(&mut with_aud, 19, &[0x80, 0x01]);
+        push_nal(&mut with_aud, 35, &[0x50]); // AUD 不是 VCL，但标志新访问单元
+        push_nal(&mut with_aud, 1, &[0x80, 0x02]);
+        let units = split_access_units_for(VideoCodec::Hevc, &with_aud);
+        assert_eq!(units.len(), 2);
     }
 
     #[test]

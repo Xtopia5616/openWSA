@@ -9,17 +9,33 @@
 //! （32 字节文件头 + 每帧 12 字节帧头）喂 `-f ivf`。输出按 `宽×高×3/2` 切帧；
 //! 帧的显示时间戳取自已提交的 `pts_us`（按显示顺序最小优先），不依赖 ffmpeg
 //! 生成的时间戳。
+//!
+//! **输入侧是非阻塞的**：`submit` 只把访问单元放进一个有界队列，由独立的写线程
+//! 往 ffmpeg 的 stdin 写。ffmpeg 的 stdin 会被"它自己的 stdout 没人读"背压堵住，
+//! 如果协议线程跟着一起堵，客机在 `VIDEO_SUBMIT` 返回前就不能 poll，形成
+//! "输入不流动 → 不解码 → 不出帧 → 不还输入缓冲"的互等（2026-12-05 实测 HEVC
+//! 停在 8 帧）。队列满时回 `busy`（协议里定义好的可重试错误），由组件稍后重送。
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use super::video::{VideoCodec, VideoFrame};
+
+/// 输入队列的容量（访问单元个数）。客机 Codec2 组件在飞的最多 12 个（HEVC 组件
+/// 报 `input.delay=8` 后框架给 12 个槽位），留 4 个余量；真正喂满时说明客机没在
+/// 取帧，回 `busy` 让它先 poll。
+const INPUT_QUEUE_SLOTS: usize = 16;
+
+/// 读线程把解码后的帧交给协议线程的通道容量。原来只有 4：客机连续喂输入、暂时
+/// 不取帧时，ffmpeg 会很快被这一层堵住，进而堵住 stdin 与写线程。8 给突发留了
+/// 余量，同时仍然有界（1080p NV12 约 3 MiB/帧）。
+const FRAME_CHANNEL_SLOTS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HwAccel {
@@ -122,11 +138,19 @@ pub struct FfmpegDecoder {
     codec: VideoCodec,
     accel: HwAccel,
     child: Child,
-    stdin: Option<ChildStdin>,
+    /// 输入队列的发送端；丢下它（`None`）等于给 ffmpeg 送 EOF。
+    input: Option<SyncSender<Vec<u8>>>,
+    /// 把输入队列写进 ffmpeg stdin 的线程。它可能阻塞在 `write_all` 上，所以
+    /// `stop_child` 必须先把子进程杀掉再 join 它。
+    writer: Option<JoinHandle<()>>,
     frames: Option<Receiver<Vec<u8>>>,
     size: Option<(u32, u32)>,
     reader: Option<JoinHandle<()>>,
-    pending_pts: VecDeque<i64>,
+    /// 已提交、还没配到输出帧的时间戳（值 → 计数）。ffmpeg 按**显示顺序**吐帧，
+    /// 所以每次输出都取当前最小的 pts，而不是按提交顺序 FIFO：带 B 帧的码流
+    /// 提交序 != 显示序，FIFO 会把显示序的画面贴上解码序的时间戳（2026-12-05
+    /// 实测 HEVC `monotonic=false`）。
+    pending_pts: BTreeMap<i64, u32>,
     fallback_tried: bool,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     dropped: u64,
@@ -149,16 +173,18 @@ impl FfmpegDecoder {
     ) -> Result<Self, String> {
         let accel = resolve_accel(&ffmpeg, requested);
         let (child, stdin, stderr_tail) = spawn_ffmpeg(&ffmpeg, codec, accel)?;
+        let (input, writer) = spawn_input_writer(stdin);
         Ok(Self {
             ffmpeg,
             codec,
             accel,
             child,
-            stdin: Some(stdin),
+            input: Some(input),
+            writer: Some(writer),
             frames: None,
             size: size_hint,
             reader: None,
-            pending_pts: VecDeque::new(),
+            pending_pts: BTreeMap::new(),
             fallback_tried: false,
             stderr_tail,
             dropped: 0,
@@ -172,8 +198,10 @@ impl FfmpegDecoder {
     pub fn restart(&mut self, accel: HwAccel) -> Result<(), String> {
         self.stop_child();
         let (child, stdin, stderr_tail) = spawn_ffmpeg(&self.ffmpeg, self.codec, accel)?;
+        let (input, writer) = spawn_input_writer(stdin);
         self.child = child;
-        self.stdin = Some(stdin);
+        self.input = Some(input);
+        self.writer = Some(writer);
         self.stderr_tail = stderr_tail;
         self.accel = accel;
         self.frames = None;
@@ -187,10 +215,14 @@ impl FfmpegDecoder {
     }
 
     fn stop_child(&mut self) {
-        self.stdin = None;
-        // 先杀进程再 join 读线程：读线程阻塞在 read_exact 上，子进程还活着时 join 会死等。
+        // 先丢输入队列（写线程会在写完已排队的字节后退出），再杀子进程：写线程可能
+        // 正阻塞在写 stdin 上，只有子进程死掉才能让它返回。
+        self.input = None;
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(handle) = self.writer.take() {
+            let _ = handle.join();
+        }
         if let Some(handle) = self.reader.take() {
             let _ = handle.join();
         }
@@ -208,7 +240,7 @@ impl FfmpegDecoder {
             .stdout
             .take()
             .ok_or_else(|| "ffmpeg 没有 stdout".to_string())?;
-        let (tx, rx): (SyncSender<Vec<u8>>, Receiver<Vec<u8>>) = sync_channel(4);
+        let (tx, rx): (SyncSender<Vec<u8>>, Receiver<Vec<u8>>) = sync_channel(FRAME_CHANNEL_SLOTS);
         let frame_bytes = (width as usize) * (height as usize) * 3 / 2;
         self.reader = Some(std::thread::spawn(move || {
             let mut buf = vec![0u8; frame_bytes];
@@ -237,6 +269,9 @@ impl FfmpegDecoder {
     /// configure 之后给出的真实 picture-size，`None` 表示未知（0/缺省）。
     /// 帧尺寸的取值规则见 [`resolve_frame_size`]：AVC 优先 SPS，HEVC/VP9/AV1
     /// 只认尺寸提示。VP9/AV1 在这里按 IVF 封装写入。
+    ///
+    /// **不阻塞**：字节只是进有界队列，由写线程慢慢写给 ffmpeg。队列满时返回
+    /// `"busy"`，对应协议里的可重试错误（组件会等一会儿重送同一个访问单元）。
     pub fn submit(
         &mut self,
         access_unit: &[u8],
@@ -251,18 +286,21 @@ impl FfmpegDecoder {
         )?);
         // 先起读线程再写输入：1080p 的一帧比管道缓冲大，反过来会互相等死。
         self.ensure_reader()?;
-        if self.codec.is_ivf() {
-            self.submit_ivf(access_unit)?;
+        let chunk = if self.codec.is_ivf() {
+            self.build_ivf_chunk(access_unit)?
         } else {
-            self.write_input(access_unit)?;
-        }
-        self.pending_pts.push_back(pts_us);
-        let Some(stdin) = self.stdin.as_mut() else {
+            access_unit.to_vec()
+        };
+        let Some(input) = self.input.as_ref() else {
+            // drain 之后组件不该再送；真送了就明确报错，不要静默丢帧。
             return Err("ffmpeg 输入已关闭".to_string());
         };
-        stdin
-            .flush()
-            .map_err(|e| format!("flush ffmpeg 失败: {e}"))?;
+        match input.try_send(chunk) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => return Err(BUSY_ERROR.to_string()),
+            Err(TrySendError::Disconnected(_)) => return Err(self.last_error("ffmpeg 输入已关闭")),
+        }
+        *self.pending_pts.entry(pts_us).or_insert(0) += 1;
         Ok(())
     }
 
@@ -272,7 +310,7 @@ impl FfmpegDecoder {
     /// 33333 µs 当成 33333 个 tick 会触发 ffmpeg 的 CFR 补帧，实测 3 帧输入
     /// 解出 99998 帧、读线程永远追不上。显示时间戳始终由宿主 `pending_pts`
     /// 队列按提交顺序给出，与 IVF 帧头无关。
-    fn submit_ivf(&mut self, access_unit: &[u8]) -> Result<(), String> {
+    fn build_ivf_chunk(&mut self, access_unit: &[u8]) -> Result<Vec<u8>, String> {
         let first_frame = !self.ivf_started;
         // AV1 的 CSD（av1C，首字节 0x81）由客机附在第一个访问单元前面：
         // 去掉 4 字节 av1C 头，余下的配置 OBU 与这个访问单元一起作为第一帧写入。
@@ -282,26 +320,42 @@ impl FfmpegDecoder {
         } else {
             access_unit
         };
+        let mut chunk = Vec::with_capacity(payload.len() + 12 * 3);
         if first_frame {
             let (width, height) = self.size.ok_or_else(|| "还不知道帧尺寸".to_string())?;
             let header = ivf_header(self.codec, width, height)
                 .ok_or_else(|| format!("{} 不支持 IVF 封装", self.codec.name()))?;
-            self.write_input(&header)?;
+            chunk.extend_from_slice(&header);
             self.ivf_started = true;
         }
-        let frame_header = ivf_frame_header(payload.len(), self.ivf_frames);
-        self.write_input(&frame_header)?;
-        self.write_input(payload)?;
+        chunk.extend_from_slice(&ivf_frame_header(payload.len(), self.ivf_frames));
+        chunk.extend_from_slice(payload);
         self.ivf_frames += 1;
-        Ok(())
+        Ok(chunk)
     }
 
-    fn write_input(&mut self, data: &[u8]) -> Result<(), String> {
-        let wrote = match self.stdin.as_mut() {
-            Some(stdin) => stdin.write_all(data),
-            None => return Err("ffmpeg 输入已关闭".to_string()),
-        };
-        wrote.map_err(|_| self.last_error("写入 ffmpeg 失败"))
+    /// 取当前最小的待配 pts。ffmpeg 按显示序吐帧，显示序就是 `pts_us` 升序，
+    /// 所以"最小未配 pts"正是这一帧的时间戳；没有待配 pts（例如客机没给
+    /// 时间戳）时回退到帧序号推算。
+    fn take_display_pts(&mut self) -> i64 {
+        let next = self
+            .pending_pts
+            .iter()
+            .next()
+            .map(|(&pts, &count)| (pts, count));
+        match next {
+            Some((pts, 1)) => {
+                self.pending_pts.remove(&pts);
+                pts
+            }
+            Some((pts, _)) => {
+                if let Some(count) = self.pending_pts.get_mut(&pts) {
+                    *count -= 1;
+                }
+                pts
+            }
+            None => self.frames_seen as i64 * 33_333,
+        }
     }
 
     pub fn poll(&mut self, wait_ms: u32) -> Result<Option<VideoFrame>, String> {
@@ -344,10 +398,7 @@ impl FfmpegDecoder {
         match received {
             Ok(data) => {
                 let (width, height) = self.size.unwrap_or((0, 0));
-                let pts_us = self
-                    .pending_pts
-                    .pop_front()
-                    .unwrap_or_else(|| self.frames_seen as i64 * 33_333);
+                let pts_us = self.take_display_pts();
                 self.frames_seen += 1;
                 Ok(Some(VideoFrame {
                     pts_us,
@@ -381,15 +432,11 @@ impl FfmpegDecoder {
         self.restart(accel)
     }
 
+    /// 送 EOS：丢掉输入队列的发送端，写线程写完已排队的访问单元后关闭 ffmpeg 的
+    /// stdin，ffmpeg 就会把重排缓冲里的帧吐出来。之后仍用 [`Self::poll`] 取帧。
     pub fn drain(&mut self) -> Result<(), String> {
-        self.stdin = None;
+        self.input = None;
         self.draining = true;
-        eprintln!("drain called: stdin_none={}", self.stdin.is_none());
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        eprintln!(
-            "after 300ms child={:?}",
-            self.child.try_wait().ok().flatten().map(|s| s.code())
-        );
         Ok(())
     }
 
@@ -431,13 +478,34 @@ impl Drop for FfmpegDecoder {
 
 type StderrTail = Arc<Mutex<VecDeque<String>>>;
 
+/// `VIDEO_SUBMIT` 输入队列满时返回的错误串。协议里它是可重试信号：组件等一会儿
+/// 重送同一个访问单元（`OpenWsaVideoChannel::submit` 的 `retryable`）。
+pub const BUSY_ERROR: &str = "busy";
+
+/// 起一个只负责把输入队列写进 ffmpeg stdin 的线程。
+///
+/// 队列被丢弃（`input = None`，drain 或重启）时线程退出循环并 drop `stdin`，
+/// ffmpeg 收到 EOF 后吐完重排缓冲里的帧。
+fn spawn_input_writer(mut stdin: ChildStdin) -> (SyncSender<Vec<u8>>, JoinHandle<()>) {
+    let (tx, rx) = sync_channel::<Vec<u8>>(INPUT_QUEUE_SLOTS);
+    let writer = std::thread::spawn(move || {
+        while let Ok(chunk) = rx.recv() {
+            if let Err(err) = stdin.write_all(&chunk) {
+                eprintln!("writer: {err}");
+                break;
+            }
+        }
+    });
+    (tx, writer)
+}
+
 fn spawn_ffmpeg(
     ffmpeg: &Path,
     codec: VideoCodec,
     accel: HwAccel,
 ) -> Result<(Child, ChildStdin, StderrTail), String> {
     // VP9/AV1 的访问单元不是 Annex-B：用 IVF 封装喂 ffmpeg，文件头与帧头由
-    // `submit_ivf` 在第一次提交时写。
+    // `build_ivf_chunk` 在第一次提交时拼好。
     let input_format = match codec {
         VideoCodec::Avc => "h264",
         VideoCodec::Hevc => "hevc",
@@ -542,7 +610,14 @@ pub fn resolve_frame_size(
             }
             hint.ok_or_else(|| "无法从 SPS 得到帧尺寸，客机也未提供尺寸提示".to_string())
         }
-        VideoCodec::Hevc => hint.ok_or_else(|| "无法得到 HEVC 帧尺寸（客机未提供）".to_string()),
+        VideoCodec::Hevc => match hint {
+            // 客机给的 picture-size 优先（它是客户端 configure 后的真实输出尺寸），
+            // 没有提示时才从 SPS 读（probe 只有文件，没有客机）。
+            Some(size) => Ok(size),
+            None => find_hevc_sps(access_unit)
+                .and_then(parse_hevc_sps_dimensions)
+                .ok_or_else(|| "无法得到 HEVC 帧尺寸（客机未提供，SPS 也解析不出）".to_string()),
+        },
         VideoCodec::Vp9 | VideoCodec::Av1 => {
             hint.ok_or_else(|| format!("无法得到 {} 帧尺寸（客机未提供）", codec.name()))
         }
@@ -610,17 +685,29 @@ fn find_sps(access_unit: &[u8]) -> Option<&[u8]> {
     None
 }
 
-/// 解析 SPS 里的显示尺寸（含 frame_cropping），返回 `(width, height)`。
-pub fn parse_h264_sps_dimensions(sps: &[u8]) -> Option<(u32, u32)> {
-    let start = sps.windows(3).position(|w| w == [0, 0, 1])?;
-    let nal = &sps[start + 3..];
-    if nal.is_empty() || nal[0] & 0x1f != 7 || nal.len() < 4 {
-        return None;
+/// 找到访问单元里的 HEVC SPS（NAL 类型 33）。HEVC 的 NAL 头是 2 字节，
+/// 类型 = `(b0 >> 1) & 0x3f`。
+pub fn find_hevc_sps(access_unit: &[u8]) -> Option<&[u8]> {
+    let mut i = 0;
+    while i + 4 < access_unit.len() {
+        if access_unit[i] == 0 && access_unit[i + 1] == 0 && access_unit[i + 2] == 1 {
+            let nal = &access_unit[i..];
+            if (nal[3] >> 1) & 0x3f == 33 {
+                return Some(nal);
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
     }
-    // 去掉防竞争字节：0x00 0x00 0x03 → 0x00 0x00。
-    let mut rbsp = Vec::with_capacity(nal.len());
+    None
+}
+
+/// 去掉 NAL 载荷里的防竞争字节：`00 00 03` → `00 00`。
+fn unescape_rbsp(payload: &[u8]) -> Vec<u8> {
+    let mut rbsp = Vec::with_capacity(payload.len());
     let mut zeros = 0;
-    for &byte in &nal[1..] {
+    for &byte in payload {
         if zeros >= 2 && byte == 3 {
             zeros = 0;
             continue;
@@ -632,6 +719,17 @@ pub fn parse_h264_sps_dimensions(sps: &[u8]) -> Option<(u32, u32)> {
         }
         rbsp.push(byte);
     }
+    rbsp
+}
+
+/// 解析 SPS 里的显示尺寸（含 frame_cropping），返回 `(width, height)`。
+pub fn parse_h264_sps_dimensions(sps: &[u8]) -> Option<(u32, u32)> {
+    let start = sps.windows(3).position(|w| w == [0, 0, 1])?;
+    let nal = &sps[start + 3..];
+    if nal.is_empty() || nal[0] & 0x1f != 7 || nal.len() < 4 {
+        return None;
+    }
+    let rbsp = unescape_rbsp(&nal[1..]);
     let mut reader = BitReader::new(&rbsp);
     let profile_idc = reader.u(8)?;
     reader.skip(8)?; // constraint_set flags + reserved
@@ -706,6 +804,85 @@ pub fn parse_h264_sps_dimensions(sps: &[u8]) -> Option<(u32, u32)> {
         height = height.saturating_sub((crop_top + crop_bottom) * crop_unit_y);
     }
     Some((width, height))
+}
+
+/// 解析 HEVC SPS 的显示尺寸（含 conformance window），返回 `(width, height)`。
+///
+/// 客机 Codec2 组件会带 picture-size 提示，通常不必落到这里；但 `openwsa video
+/// probe --codec hevc` 只有一段文件、没有客机给提示，以前因此报"无法得到 HEVC
+/// 帧尺寸"。按 H.265 7.3.2.2 跳过 profile_tier_level 之后读
+/// `pic_width_in_luma_samples` / `pic_height_in_luma_samples`。
+pub fn parse_hevc_sps_dimensions(sps: &[u8]) -> Option<(u32, u32)> {
+    let start = sps.windows(3).position(|w| w == [0, 0, 1])?;
+    let header = start + 3;
+    let first = *sps.get(header)?;
+    if (first >> 1) & 0x3f != 33 {
+        return None;
+    }
+    // HEVC 的 NAL 头是 2 字节，其后是 SPS 的 RBSP。
+    let rbsp = unescape_rbsp(sps.get(header + 2..)?);
+    let mut reader = BitReader::new(&rbsp);
+    reader.skip(4)?; // sps_video_parameter_set_id
+    let max_sub_layers_minus1 = reader.u(3)?;
+    reader.skip(1)?; // sps_temporal_id_nesting_flag
+    skip_hevc_profile_tier_level(&mut reader, max_sub_layers_minus1)?;
+    reader.ue()?; // sps_seq_parameter_set_id
+    let chroma_format_idc = reader.ue()?;
+    if chroma_format_idc == 3 {
+        reader.skip(1)?; // separate_colour_plane_flag
+    }
+    let mut width = reader.ue()?;
+    let mut height = reader.ue()?;
+    if reader.u(1)? == 1 {
+        let left = reader.ue()?;
+        let right = reader.ue()?;
+        let top = reader.ue()?;
+        let bottom = reader.ue()?;
+        // SubWidthC/SubHeightC：4:2:0 → 2/2，4:2:2 → 2/1，4:4:4/单色 → 1/1。
+        let (sub_width_c, sub_height_c) = match chroma_format_idc {
+            1 => (2, 2),
+            2 => (2, 1),
+            _ => (1, 1),
+        };
+        width = width.saturating_sub((left + right) * sub_width_c);
+        height = height.saturating_sub((top + bottom) * sub_height_c);
+    }
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+/// 跳过 H.265 的 `profile_tier_level(1, max_sub_layers_minus1)`：通用部分 96 位，
+/// 每个子层可选 88 位 profile + 8 位 level。
+fn skip_hevc_profile_tier_level(
+    reader: &mut BitReader<'_>,
+    max_sub_layers_minus1: u32,
+) -> Option<()> {
+    // general_profile_space(2) tier(1) profile_idc(5) compatibility(32)
+    // progressive/interlaced/non_packed/frame_only(4) 约束标志(44) level_idc(8)
+    reader.skip(2 + 1 + 5 + 32 + 4 + 44 + 8)?;
+    if max_sub_layers_minus1 == 0 {
+        return Some(());
+    }
+    let count = (max_sub_layers_minus1 as usize).min(8);
+    let mut profile_present = [false; 8];
+    let mut level_present = [false; 8];
+    for i in 0..count {
+        profile_present[i] = reader.u(1)? == 1;
+        level_present[i] = reader.u(1)? == 1;
+    }
+    for _ in count..8 {
+        reader.skip(2)?; // reserved_zero_2bits
+    }
+    for i in 0..count {
+        if profile_present[i] {
+            // sub_layer_profile_space(2) tier(1) profile_idc(5) compatibility(32)
+            // progressive/interlaced/non_packed/frame_only(4) 约束标志(44)
+            reader.skip(2 + 1 + 5 + 32 + 4 + 44)?;
+        }
+        if level_present[i] {
+            reader.skip(8)?; // sub_layer_level_idc
+        }
+    }
+    Some(())
 }
 
 fn skip_scaling_list(reader: &mut BitReader<'_>, size: usize) -> Option<()> {
@@ -823,6 +1000,279 @@ mod tests {
 
     fn tiny_stream() -> Vec<u8> {
         include_bytes!("../../tests/data/tiny.h264").to_vec()
+    }
+
+    /// 临时目录：测试之间用不同名字，避免并行跑用例时互相踩。
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("openwsa-ffmpeg-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    /// 同目录（或 PATH 里）的 ffprobe，用来读样本的显示时间戳。
+    fn resolve_ffprobe(ffmpeg: &Path) -> Option<PathBuf> {
+        let sibling = ffmpeg.with_file_name(if cfg!(windows) {
+            "ffprobe.exe"
+        } else {
+            "ffprobe"
+        });
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+        let ok = Command::new("ffprobe")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok();
+        ok.then(|| PathBuf::from("ffprobe"))
+    }
+
+    /// 用 lavfi 生成一段 AVC Annex-B（1080p、带运动，确保每个访问单元都不小于
+    /// 管道的 64 KiB 缓冲，能真正复现 stdin 背压）。
+    fn encode_avc_annexb(ffmpeg: &Path, name: &str) -> Option<Vec<u8>> {
+        let dir = temp_dir(name);
+        let file = dir.join("gen.h264");
+        let status = Command::new(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1920x1080:rate=30:duration=0.6",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "30",
+                "-f",
+                "h264",
+            ])
+            .arg(&file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .ok()?;
+        if !status.success() {
+            eprintln!("跳过：本机 ffmpeg 不能编码 libx264");
+            return None;
+        }
+        let data = std::fs::read(&file).ok()?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Some(data)
+    }
+
+    /// 回归：客机把 12 个输入槽位喂满、这期间完全不 poll 时，`submit` 不能
+    /// 阻塞。旧实现会卡在写 ffmpeg stdin 上（stdout 读线程通道 4 帧满 → ffmpeg
+    /// 停住 → stdin 管道满），客机在 `VIDEO_SUBMIT` 返回前没法 poll，双方互等，
+    /// HEVC 因此只出 8 帧（2026-12-05 实测）。
+    #[test]
+    fn submit_does_not_block_when_nobody_polls() {
+        let Some(ffmpeg) = resolve_ffmpeg() else {
+            eprintln!("跳过：本机没有 ffmpeg");
+            return;
+        };
+        let Some(data) = encode_avc_annexb(&ffmpeg, "nonblocking") else {
+            return;
+        };
+        let units: Vec<Vec<u8>> = crate::vm::video::split_access_units(&data)
+            .into_iter()
+            .map(|unit| unit.to_vec())
+            .collect();
+        assert!(
+            units.len() >= 15,
+            "样本应至少 15 个访问单元，实际 {}",
+            units.len()
+        );
+
+        let mut decoder =
+            FfmpegDecoder::create(ffmpeg, VideoCodec::Avc, HwAccel::None, Some((1920, 1080)))
+                .expect("create");
+        // 提交放到独立线程：旧实现在第 5～7 个访问单元就阻塞死，主线程用
+        // recv_timeout 把"卡住"变成测试失败，而不是挂住整个测试。
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let mut submitted = 0usize;
+            for (index, unit) in units.iter().take(12).enumerate() {
+                decoder
+                    .submit(unit, (index as i64) * 33_333, Some((1920, 1080)))
+                    .expect("submit");
+                submitted += 1;
+            }
+            let elapsed = started.elapsed();
+            let _ = tx.send((decoder, submitted, elapsed));
+        });
+        let (mut decoder, submitted, elapsed) = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("连续 12 次 submit 在没人 poll 时阻塞了：输入队列必须与帧读取解耦");
+        handle.join().expect("submit 线程");
+        assert_eq!(submitted, 12);
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "12 次 submit 用了 {elapsed:?}"
+        );
+
+        // 输入确实进了 ffmpeg：随后 poll 能取出帧（不需要 drain 撑场）。
+        let mut frames = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while frames < 8 && std::time::Instant::now() < deadline {
+            if decoder.poll(50).expect("poll").is_some() {
+                frames += 1;
+            }
+        }
+        assert!(frames >= 8, "12 个访问单元应至少解出 8 帧，实际 {frames}");
+        let _ = decoder.drain();
+    }
+
+    /// 回归：带 B 帧的 HEVC 码流里提交序 != 显示序，交付的 `pts_us` 必须按显示序
+    /// （单调递增），而不是按提交顺序 FIFO 派发（2026-12-05 的 `monotonic=false`）。
+    #[test]
+    fn hevc_b_frame_stream_gets_display_order_pts() {
+        let Some(ffmpeg) = resolve_ffmpeg() else {
+            eprintln!("跳过：本机没有 ffmpeg");
+            return;
+        };
+        let Some(ffprobe) = resolve_ffprobe(&ffmpeg) else {
+            eprintln!("跳过：本机没有 ffprobe");
+            return;
+        };
+        // 用客机 videotest 的 HEVC 样本（H.264/HEVC 编码器不一定本机齐备，
+        // HEVC 样本本来就在仓库里）。
+        let asset = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../guest/videotest/assets/hd30.hevc.mp4");
+        if !asset.is_file() {
+            eprintln!("跳过：缺少样本 {asset:?}");
+            return;
+        }
+        // 解码序的显示时间戳：MP4 的 packet pts。
+        let Ok(output) = Command::new(&ffprobe)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=pts_time",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&asset)
+            .output()
+        else {
+            return;
+        };
+        let pts: Vec<i64> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.trim().parse::<f64>().ok())
+            .map(|seconds| (seconds * 1_000_000.0).round() as i64)
+            .collect();
+        if pts.len() < 8 {
+            eprintln!("跳过：ffprobe 没读到样本的包时间戳");
+            return;
+        }
+        assert!(
+            pts.windows(2).any(|pair| pair[0] > pair[1]),
+            "样本带 B 帧，解码序的 pts 应当非单调：{pts:?}"
+        );
+
+        // mp4 → Annex-B（解码序），按 HEVC 规则切访问单元。
+        let dir = temp_dir("hevc-bframes");
+        let file = dir.join("hd30.hevc");
+        let status = Command::new(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .arg("-i")
+            .arg(&asset)
+            .args(["-c", "copy", "-f", "hevc"])
+            .arg(&file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        assert!(
+            matches!(status, Ok(status) if status.success()),
+            "ffmpeg 应能把样本转成 Annex-B"
+        );
+        let data = std::fs::read(&file).expect("读 Annex-B 样本");
+        let units = crate::vm::video::split_access_units_for(VideoCodec::Hevc, &data);
+        assert_eq!(units.len(), pts.len(), "HEVC 访问单元数应与样本包数一致");
+        // probe 的路径：没有客机提示时从第一个访问单元的 SPS 得到 1280×720。
+        let sps = find_hevc_sps(units[0]).expect("第一个访问单元里应有 HEVC SPS");
+        assert_eq!(parse_hevc_sps_dimensions(sps), Some((1280, 720)));
+        assert_eq!(
+            resolve_frame_size(VideoCodec::Hevc, None, units[0], None),
+            Ok((1280, 720))
+        );
+
+        let mut decoder =
+            FfmpegDecoder::create(ffmpeg, VideoCodec::Hevc, HwAccel::None, Some((1280, 720)))
+                .expect("create hevc decoder");
+        let mut frames: Vec<VideoFrame> = Vec::new();
+        for (index, unit) in units.iter().enumerate() {
+            // 与客机组件一致：busy 时等一会儿重送同一个访问单元，顺手取帧。
+            let mut attempts = 0;
+            loop {
+                match decoder.submit(unit, pts[index], Some((1280, 720))) {
+                    Ok(()) => break,
+                    Err(err) if err == BUSY_ERROR => {
+                        attempts += 1;
+                        assert!(attempts < 500, "输入队列持续满（第 {index} 个访问单元）");
+                        if let Some(frame) = decoder.poll(2).expect("poll") {
+                            frames.push(frame);
+                        }
+                    }
+                    Err(err) => panic!("submit 第 {index} 个访问单元失败: {err}"),
+                }
+            }
+            while let Some(frame) = decoder.poll(0).expect("poll") {
+                frames.push(frame);
+            }
+        }
+        let _ = decoder.drain();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut idle = 0;
+        while frames.len() < pts.len() && std::time::Instant::now() < deadline {
+            match decoder.poll(50).expect("poll") {
+                Some(frame) => {
+                    frames.push(frame);
+                    idle = 0;
+                }
+                None => {
+                    idle += 1;
+                    if idle >= 20 {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            frames.len(),
+            pts.len(),
+            "应解出全部 {} 帧，实际 {}",
+            pts.len(),
+            frames.len()
+        );
+        let mut expected = pts.clone();
+        expected.sort_unstable();
+        let got: Vec<i64> = frames.iter().map(|frame| frame.pts_us).collect();
+        assert!(
+            got.windows(2).all(|pair| pair[0] < pair[1]),
+            "交付 pts 必须按显示序单调递增，实际 {got:?}"
+        );
+        assert_eq!(got, expected, "交付 pts 应正好是输入 pts 的显示序");
+        for frame in &frames {
+            assert_eq!((frame.width, frame.height), (1280, 720));
+            assert_eq!(frame.data.len(), expected_frame_bytes(1280, 720));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1037,7 +1487,7 @@ mod tests {
         );
         assert_eq!(
             resolve_frame_size(VideoCodec::Hevc, None, avc_unit, None).unwrap_err(),
-            "无法得到 HEVC 帧尺寸（客机未提供）"
+            "无法得到 HEVC 帧尺寸（客机未提供，SPS 也解析不出）"
         );
         // VP9/AV1：只认提示，(0,0) 视为未知。
         assert_eq!(

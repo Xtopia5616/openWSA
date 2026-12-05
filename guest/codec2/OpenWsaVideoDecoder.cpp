@@ -675,7 +675,21 @@ bool OpenWsaVideoDecoder::deliverFrame(const OpenWsaFrame& frame,
         ALOGW("decoded frame without a pending work item; dropped");
         return false;
     }
-    const Pending pending = mPending.front();
+    // 按时间戳找这次输出帧对应的工作项：宿主按**显示序**交帧（ffmpeg 的输出顺序），
+    // 而工作项与输入是**解码序**，带 B 帧的码流两者不同（2026-12-05 实测 HEVC
+    // 提交序 != 显示序）。取最早的 pending 会把显示序的画面贴到解码序的时间戳上，
+    // 客户端拿到非单调的 pts；桌面端同时会配错帧。这里改成按 pts 精确匹配；
+    // 匹配不到时（宿主没给可靠时间戳，或前面掉过帧导致错位）退回 FIFO，
+    // 行为与旧实现一致。
+    auto match = std::find_if(mPending.begin(), mPending.end(),
+                              [&frame](const Pending& pending) {
+                                  return pending.ptsUs == frame.ptsUs;
+                              });
+    const bool matchedByPts = match != mPending.end();
+    if (!matchedByPts) {
+        match = mPending.begin();
+    }
+    const Pending pending = *match;
     const uint32_t width = frame.width;
     const uint32_t height = frame.height;
 
@@ -725,11 +739,18 @@ bool OpenWsaVideoDecoder::deliverFrame(const OpenWsaFrame& frame,
         work->result = C2_OK;
     };
 
-    mPending.pop_front();
+    mPending.erase(match);
     ++mFramesDelivered;
+    if (!matchedByPts) {
+        ALOGW("no pending work item for pts %lld; fell back to frame %llu",
+              static_cast<long long>(frame.ptsUs),
+              static_cast<unsigned long long>(frameIndex));
+    }
     if (current && current->input.ordinal.frameIndex.peeku() == frameIndex) {
         fillWork(current);
     } else {
+        // 工作项可能晚于当前 process() 的那个先解出来（B 帧重排）：靠 finish() 按
+        // frameIndex 找到并完成它，SimpleC2Component 支持乱序完成。
         finish(frameIndex, fillWork);
     }
     return buffer != nullptr;
