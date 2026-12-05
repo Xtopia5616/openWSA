@@ -58,6 +58,8 @@ namespace android {
 namespace {
 constexpr size_t kMinInputBufferSize = 2 * 1024 * 1024;
 constexpr uint32_t kDefaultOutputDelay = 0;
+constexpr uint32_t kDefaultInputDelay = 8;
+constexpr uint32_t kMaxInputDelay = 16;
 constexpr uint32_t kMaxOutputDelay = 34;
 constexpr uint32_t kMaxDimension = 4096;
 constexpr uint32_t kDefaultWidth = 1920;
@@ -201,6 +203,18 @@ public:
         noOutputReferences();
         noInputLatency();
         noTimeStretch();
+
+        // 输入槽位：框架按 `inputDelay + pipelineDelay + kSmoothnessFactor` 申请输入缓冲
+        // （CCodecBufferChannel::start），不声明 INPUT_DELAY 时只剩 4 个。宿主 ffmpeg 的
+        // HEVC 解码器要攒够 5 个访问单元才吐第一帧（SPS 重排深度 + DPB），4 个槽位会在客机
+        // 侧先把输入喂满：框架拿不到空闲输入缓冲、客机也不再 poll，双方互等，HEVC 只能回退
+        // 软解（2026-12-05 实测）。这里显式把输入延迟抬到 8，让输入能跑在宿主前面。
+        addParameter(DefineParam(mInputDelay, C2_PARAMKEY_INPUT_DELAY)
+                         .withDefault(new C2PortActualDelayTuning::input(kDefaultInputDelay))
+                         .withFields(
+                                 {C2F(mInputDelay, value).inRange(0, kMaxInputDelay)})
+                         .withSetter(Setter<decltype(*mInputDelay)>::StrictValueWithNoDeps)
+                         .build());
 
         // 宿主按显示顺序回帧，组件也按提交顺序交付，因此输出延迟是 0。
         addParameter(DefineParam(mOutputDelay, C2_PARAMKEY_OUTPUT_DELAY)
@@ -434,6 +448,7 @@ public:
     }
 
 private:
+    std::shared_ptr<C2PortActualDelayTuning::input> mInputDelay;
     std::shared_ptr<C2PortActualDelayTuning::output> mOutputDelay;
     std::shared_ptr<C2StreamProfileLevelInfo::input> mProfileLevel;
     std::shared_ptr<C2StreamPictureSizeInfo::output> mSize;
@@ -948,3 +963,4 @@ std::shared_ptr<C2ComponentInterface> CreateOpenWsaVideoDecoderInterface(
 }
 
 }  // namespace android
+
