@@ -108,4 +108,21 @@ HEVC 第一次真正走宿主组件解出帧，首帧 CRC 与系统软解基线�
 
 结论：**组件修复验证通过；APEX 重打包验证到"可安装、签名与 verity 全过"，只差"激活"这一步**，而激活卡在串口静默/无法以 shell 身份下发命令，不是包或镜像的问题。要不依赖 APEX 仍以重出镜像最稳（源码改动已在仓库）。
 
+## 八、激活的三条路都止于 17 版 apexd 的存储/激活行为（2026-12-05 晚补记）
+
+串口问题定位（见下节）之后，用 `--no-boot-probe` + 单个 `tools/m0/console.py` 客户端把命令送进了客机，三条激活路径都试过：
+
+1. **staged 会话 + 重启**：`pm install --apex` 返回 `Success. Reboot device to apply staged session`（签名、verity、manifest 都过），但激活要求客机重启；客机一重启启动器就退出、crosvm 被带走，硬杀又会丢掉还没 fsync 的 session 状态。
+2. **`--force-non-staged`**：在干净 userdata（连 `/data/apex/images` 都清空重建）上仍失败在 APEX image manager：`Failed to activate new apex: Failed to create dm-linear: Extent is not sector-aligned: offset=295847388, length=27114020`。`apexd_image_manager.cpp` 用 fiemap 把 `apex.img` 的 extent 按逻辑区间切分，切出来的 offset/length 不是 512 的倍数；删 `apex.img.metadata` 只重置游标，改不了切分结果，这套 WHP 的 /data 上必现。
+3. **手工放 `/data/apex/active/<pkg>@<ver>.apex` + 重启**：文件被删，logcat 是 `apexd: Removing inactive data APEX /data/apex/active/com.android.media.swcodec@370400000.apex`——17 的 apexd 只保留自己数据库里登记的 active data apex，手工放的不认领。
+
+所以卡点是 17 版 apexd 的存储/激活机制与这套 WHP 的 /data 布局，不是包或镜像本身。真机或标准 Cuttlefish 上 staged + 重启即可；在这套实例上要激活只能改镜像（把 APEX 换进 system 并重签 verity）或换一个能切出对齐 extent 的 /data 布局。apexd 源码考证（`apexd_main.cpp` 没有 activate 子命令、`IApexService` 无 activate、`apexd --dump` 可查 mounts/config、staged 写入不带 fsync 等）见 `.work/apex-research/REPORT.md`。
+
+## 九、串口静默的根因（同日定位）
+
+- **不是** shell 退出，也**不是**内核写 ttyS0 阻塞：`console` 服务没有退出日志，logcat 与代理全程活着；丢的是 host→guest 的**输入方向**——命令连内核回显都没有，说明字节没进 tty。
+- 与 `--quiet-serial` 强相关：quiet 把 GceEventReporter 每 10 秒的 TX 输出压掉后，8250 在串口空闲时丢掉 RX 边沿中断，第一笔"晚到"的输入就永久丢失；verbose 运行（b13、apex10、apex11）能连续执行到 t≈110–137。
+- 另一个独立现象：没有客户端连着串口管道时，crosvm 的 serial 写会失败（`serial failed write: 等候打开管道另一端的进程 (os error 536)`），guest 输出被丢。
+- 可用做法：不要用 `--quiet-serial`；启动后几秒内接上 `tools/m0/console.py`（配 `--no-boot-probe` 把 ttyS0 让出来），并让**同一个 client 全程保持连接**——断开后再连会丢输入；更稳的是 `--debug-shell` 走 `/dev/hvc5`（AGENTS.md 已记）。
+
 
