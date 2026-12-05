@@ -22,6 +22,7 @@ use std::sync::Once;
 use std::sync::OnceLock;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicI32;
 use std::sync::atomic::AtomicIsize;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
@@ -68,6 +69,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::DispatchMessageW;
 use windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetMessageW;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW;
 use windows_sys::Win32::UI::WindowsAndMessaging::IDC_ARROW;
@@ -83,6 +85,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SetTimer;
 use windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW;
 use windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::TranslateMessage;
+use windows_sys::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_CREATE;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_DESTROY;
@@ -90,12 +93,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYUP;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP;
+use windows_sys::Win32::UI::WindowsAndMessaging::WM_MBUTTONDOWN;
+use windows_sys::Win32::UI::WindowsAndMessaging::WM_MBUTTONUP;
+use windows_sys::Win32::UI::WindowsAndMessaging::WM_MOUSEHWHEEL;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_MOUSEWHEEL;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_NCDESTROY;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_PAINT;
+use windows_sys::Win32::UI::WindowsAndMessaging::WM_RBUTTONDOWN;
+use windows_sys::Win32::UI::WindowsAndMessaging::WM_RBUTTONUP;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_SIZE;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER;
+use windows_sys::Win32::UI::WindowsAndMessaging::WM_XBUTTONDOWN;
+use windows_sys::Win32::UI::WindowsAndMessaging::WM_XBUTTONUP;
 use windows_sys::Win32::UI::WindowsAndMessaging::WNDCLASSEXW;
 use windows_sys::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
 
@@ -118,6 +128,18 @@ const NO_FRAME_FALLBACK: Duration = Duration::from_secs(30);
 const RESIZE_DEBOUNCE_MS: u32 = 150;
 const RESIZE_TIMER_ID: usize = 1;
 const WINDOW_CLASS: &str = "OpenWSAAppWindow";
+
+/// Windows 滚轮一格是 120；高精度滚轮/触摸板会给出更小的增量，按格累计后再下发。
+const WHEEL_DELTA: i32 = 120;
+/// 未按键时的 hover 事件按这个间隔合并：坐标只要最新的一份，没必要把每个 WM_MOUSEMOVE 都排队。
+const HOVER_MIN_INTERVAL_MS: u64 = 8;
+
+/// Android `MotionEvent.BUTTON_*` 位。协议里的 `button`/`buttons` 都用这组值。
+const BUTTON_PRIMARY: u32 = 1;
+const BUTTON_SECONDARY: u32 = 2;
+const BUTTON_TERTIARY: u32 = 4;
+const BUTTON_BACK: u32 = 8;
+const BUTTON_FORWARD: u32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowMode {
@@ -166,7 +188,9 @@ pub enum WindowEvent {
         action: &'static str,
         x: i32,
         y: i32,
-        button: i32,
+        button: u32,
+        /// 事件发生后仍按住的键位；`move`/`hover` 用来区分拖动与悬停。
+        buttons: u32,
     },
     Key {
         window_id: u64,
@@ -178,6 +202,8 @@ pub enum WindowEvent {
         x: i32,
         y: i32,
         delta: i32,
+        /// `false` 为竖向滚轮（`AXIS_VSCROLL`），`true` 为横向（`AXIS_HSCROLL`）。
+        horizontal: bool,
     },
 }
 
@@ -190,8 +216,9 @@ impl WindowEvent {
                 x,
                 y,
                 button,
+                buttons,
             } => format!(
-                "{{\"window_id\":{window_id},\"kind\":\"pointer\",\"action\":\"{action}\",\"x\":{x},\"y\":{y},\"button\":{button}}}"
+                "{{\"window_id\":{window_id},\"kind\":\"pointer\",\"action\":\"{action}\",\"x\":{x},\"y\":{y},\"button\":{button},\"buttons\":{buttons}}}"
             ),
             Self::Key {
                 window_id,
@@ -205,9 +232,13 @@ impl WindowEvent {
                 x,
                 y,
                 delta,
-            } => format!(
-                "{{\"window_id\":{window_id},\"kind\":\"wheel\",\"x\":{x},\"y\":{y},\"delta\":{delta}}}"
-            ),
+                horizontal,
+            } => {
+                let axis = if *horizontal { "x" } else { "y" };
+                format!(
+                    "{{\"window_id\":{window_id},\"kind\":\"wheel\",\"x\":{x},\"y\":{y},\"delta\":{delta},\"axis\":\"{axis}\"}}"
+                )
+            }
         }
     }
 }
@@ -228,7 +259,13 @@ struct WindowShared {
     display_id: AtomicU32,
     hwnd: AtomicIsize,
     frame: Mutex<FrameStore>,
-    pressed: AtomicBool,
+    /// Android `MotionEvent.BUTTON_*` 位掩码；左键走触摸，右键/中键走鼠标。
+    buttons: AtomicU32,
+    /// 最近一次下发 hover 的毫秒时间戳，用来合并未按键的移动。
+    hover_ms: AtomicU64,
+    /// 竖向/横向滚轮的不足一格增量，凑满 `WHEEL_DELTA` 再下发。
+    wheel_y: AtomicI32,
+    wheel_x: AtomicI32,
     frames: AtomicU64,
     /// 窗口在宿主建出来的时刻；连同 `attached_ms` 用来发现“建显命令没有回结果”。
     created_ms: AtomicU64,
@@ -331,7 +368,10 @@ impl WindowHost {
             display_id: AtomicU32::new(0),
             hwnd: AtomicIsize::new(0),
             frame: Mutex::new(FrameStore::default()),
-            pressed: AtomicBool::new(false),
+            buttons: AtomicU32::new(0),
+            hover_ms: AtomicU64::new(0),
+            wheel_y: AtomicI32::new(0),
+            wheel_x: AtomicI32::new(0),
             frames: AtomicU64::new(0),
             created_ms: AtomicU64::new(now_ms()),
             attached_ms: AtomicU64::new(0),
@@ -728,7 +768,8 @@ impl WindowHost {
         action: &'static str,
         x: i32,
         y: i32,
-        button: i32,
+        button: u32,
+        buttons: u32,
     ) {
         if self.window(window_id).is_some() {
             self.push_event(WindowEvent::Pointer {
@@ -737,6 +778,7 @@ impl WindowHost {
                 x,
                 y,
                 button,
+                buttons,
             });
         }
     }
@@ -751,13 +793,14 @@ impl WindowHost {
         }
     }
 
-    pub(crate) fn push_wheel(&self, window_id: u64, x: i32, y: i32, delta: i32) {
+    pub(crate) fn push_wheel(&self, window_id: u64, x: i32, y: i32, delta: i32, horizontal: bool) {
         if self.window(window_id).is_some() {
             self.push_event(WindowEvent::Wheel {
                 window_id,
                 x,
                 y,
                 delta,
+                horizontal,
             });
         }
     }
@@ -938,38 +981,48 @@ unsafe extern "system" fn window_proc(
                 0
             }
             WM_MOUSEMOVE => {
-                if let Some(ctx) = window_ctx(hwnd)
-                    && ctx.shared.pressed.load(Ordering::SeqCst)
-                    && let Some(host) = window_ctx_manager(ctx)
-                {
+                if let Some(ctx) = window_ctx(hwnd) {
                     let (x, y) = map_point(ctx, lo_word(lparam), hi_word(lparam));
-                    host.push_pointer(ctx.shared.id, "move", x, y, 0);
-                }
-                0
-            }
-            WM_LBUTTONDOWN => {
-                if let Some(ctx) = window_ctx(hwnd) {
-                    SetCapture(hwnd);
-                    ctx.shared.pressed.store(true, Ordering::SeqCst);
-                    if let Some(host) = window_ctx_manager(ctx) {
-                        let (x, y) = map_point(ctx, lo_word(lparam), hi_word(lparam));
-                        host.push_pointer(ctx.shared.id, "down", x, y, 0);
+                    let buttons = ctx.shared.buttons.load(Ordering::SeqCst);
+                    if buttons == 0 {
+                        // 未按键：只要最新位置。滚轮与右键都要靠 InputDispatcher 的 hover
+                        // 窗口定位，所以鼠标在窗口里移动就得把位置同步给客机。
+                        let now = now_ms();
+                        let last = ctx.shared.hover_ms.load(Ordering::SeqCst);
+                        if now.saturating_sub(last) >= HOVER_MIN_INTERVAL_MS {
+                            ctx.shared.hover_ms.store(now, Ordering::SeqCst);
+                            if let Some(host) = window_ctx_manager(ctx) {
+                                host.push_pointer(ctx.shared.id, "hover", x, y, 0, 0);
+                            }
+                        }
+                    } else if let Some(host) = window_ctx_manager(ctx) {
+                        host.push_pointer(ctx.shared.id, "move", x, y, 0, buttons);
                     }
                 }
                 0
             }
-            WM_LBUTTONUP => {
-                if let Some(ctx) = window_ctx(hwnd) {
-                    ReleaseCapture();
-                    ctx.shared.pressed.store(false, Ordering::SeqCst);
-                    if let Some(host) = window_ctx_manager(ctx) {
-                        let (x, y) = map_point(ctx, lo_word(lparam), hi_word(lparam));
-                        host.push_pointer(ctx.shared.id, "up", x, y, 0);
-                    }
-                }
+            WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                handle_mouse_button(hwnd, BUTTON_PRIMARY, msg == WM_LBUTTONDOWN, lparam);
                 0
             }
-            WM_MOUSEWHEEL => {
+            WM_RBUTTONDOWN | WM_RBUTTONUP => {
+                handle_mouse_button(hwnd, BUTTON_SECONDARY, msg == WM_RBUTTONDOWN, lparam);
+                0
+            }
+            WM_MBUTTONDOWN | WM_MBUTTONUP => {
+                handle_mouse_button(hwnd, BUTTON_TERTIARY, msg == WM_MBUTTONDOWN, lparam);
+                0
+            }
+            WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                // wParam 高字是 XBUTTON1（后退）/XBUTTON2（前进）。
+                let button = match hi_word(wparam as isize) {
+                    1 => BUTTON_BACK,
+                    _ => BUTTON_FORWARD,
+                };
+                handle_mouse_button(hwnd, button, msg == WM_XBUTTONDOWN, lparam);
+                0
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 if let Some(ctx) = window_ctx(hwnd)
                     && let Some(host) = window_ctx_manager(ctx)
                 {
@@ -979,7 +1032,20 @@ unsafe extern "system" fn window_proc(
                     };
                     ScreenToClient(hwnd, &mut point);
                     let (x, y) = map_point(ctx, point.x, point.y);
-                    host.push_wheel(ctx.shared.id, x, y, hi_word(wparam as isize));
+                    let horizontal = msg == WM_MOUSEHWHEEL;
+                    let counter = if horizontal {
+                        &ctx.shared.wheel_x
+                    } else {
+                        &ctx.shared.wheel_y
+                    };
+                    let total = counter
+                        .load(Ordering::SeqCst)
+                        .saturating_add(hi_word(wparam as isize));
+                    let ticks = total / WHEEL_DELTA;
+                    counter.store(total - ticks * WHEEL_DELTA, Ordering::SeqCst);
+                    if ticks != 0 {
+                        host.push_wheel(ctx.shared.id, x, y, ticks * WHEEL_DELTA, horizontal);
+                    }
                 }
                 0
             }
@@ -989,6 +1055,34 @@ unsafe extern "system" fn window_proc(
                     && let Some(host) = window_ctx_manager(ctx)
                 {
                     host.push_key(ctx.shared.id, keycode, msg == WM_KEYDOWN);
+                }
+                0
+            }
+            WM_CAPTURECHANGED => {
+                // 捕获被系统收走（Alt+Tab、弹窗抢焦点等）时，客机不能停在“键还按着”的状态。
+                // 逐个补 up；按键掩码先清零，避免重入时再发一遍。
+                if let Some(ctx) = window_ctx(hwnd) {
+                    let mask = ctx.shared.buttons.swap(0, Ordering::SeqCst);
+                    if mask != 0
+                        && let Some(host) = window_ctx_manager(ctx)
+                    {
+                        let mut point = windows_sys::Win32::Foundation::POINT::default();
+                        // SAFETY: 只读取当前光标位置；失败时 point 保持 (0,0)，事件仍然有意义。
+                        GetCursorPos(&mut point);
+                        ScreenToClient(hwnd, &mut point);
+                        let (x, y) = map_point(ctx, point.x, point.y);
+                        for button in [
+                            BUTTON_PRIMARY,
+                            BUTTON_SECONDARY,
+                            BUTTON_TERTIARY,
+                            BUTTON_BACK,
+                            BUTTON_FORWARD,
+                        ] {
+                            if mask & button != 0 {
+                                host.push_pointer(ctx.shared.id, "up", x, y, button, 0);
+                            }
+                        }
+                    }
                 }
                 0
             }
@@ -1015,6 +1109,43 @@ unsafe fn window_ctx(hwnd: HWND) -> Option<&'static WindowCtx> {
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowCtx;
         ptr.as_ref()
+    }
+}
+
+/// 鼠标按键状态变化：更新掩码、按住时捕获鼠标，并把 `down`/`up` 排进事件队列。
+///
+/// 左键仍按触摸注入（Android 应用对触摸的兼容性最好），右键/中键/侧键走鼠标源；
+/// 两个路径共用同一份按键掩码，拖动时 `move` 事件据此区分触摸拖动与鼠标拖动。
+unsafe fn handle_mouse_button(hwnd: HWND, button: u32, down: bool, lparam: LPARAM) {
+    // SAFETY: 调用方是窗口线程的消息处理，`hwnd` 与 `lparam` 都来自 Win32。
+    let Some(ctx) = (unsafe { window_ctx(hwnd) }) else {
+        return;
+    };
+    let before = ctx.shared.buttons.load(Ordering::SeqCst);
+    let after = if down {
+        before | button
+    } else {
+        before & !button
+    };
+    ctx.shared.buttons.store(after, Ordering::SeqCst);
+    // SAFETY: 捕获/释放的是当前窗口句柄，成对使用；释放时鼠标必定已不在任何按键上。
+    unsafe {
+        if down {
+            SetCapture(hwnd);
+        } else if after == 0 {
+            ReleaseCapture();
+        }
+    }
+    if let Some(host) = window_ctx_manager(ctx) {
+        let (x, y) = map_point(ctx, lo_word(lparam), hi_word(lparam));
+        host.push_pointer(
+            ctx.shared.id,
+            if down { "down" } else { "up" },
+            x,
+            y,
+            button,
+            after,
+        );
     }
 }
 
@@ -1366,19 +1497,42 @@ mod tests {
             true,
         );
         let id = host.create("com.example", "").unwrap();
-        host.push_pointer(id, "down", 12, 34, 0);
+        host.push_pointer(id, "down", 12, 34, 0, BUTTON_PRIMARY);
         host.push_key(id, 66, true);
-        host.push_wheel(id, 5, 6, -120);
+        host.push_wheel(id, 5, 6, -120, false);
         let events = host.drain_events(8);
         assert_eq!(events.len(), 3);
         assert_eq!(
             events[0],
             format!(
-                "{{\"window_id\":{id},\"kind\":\"pointer\",\"action\":\"down\",\"x\":12,\"y\":34,\"button\":0}}"
+                "{{\"window_id\":{id},\"kind\":\"pointer\",\"action\":\"down\",\"x\":12,\"y\":34,\"button\":0,\"buttons\":1}}"
             )
         );
         assert!(events[1].contains("\"kind\":\"key\""));
         assert!(events[2].contains("\"kind\":\"wheel\""));
+        assert!(events[2].contains("\"axis\":\"y\""));
+    }
+
+    #[test]
+    fn right_click_and_horizontal_wheel_serialize_for_event_poll() {
+        let host = WindowHost::new(
+            APP_WINDOW_WIDTH,
+            APP_WINDOW_HEIGHT,
+            APP_WINDOW_DPI,
+            None,
+            true,
+        );
+        let id = host.create("com.example", "").unwrap();
+        host.push_pointer(id, "hover", 20, 30, 0, 0);
+        host.push_pointer(id, "down", 20, 30, BUTTON_SECONDARY, BUTTON_SECONDARY);
+        host.push_pointer(id, "up", 20, 30, BUTTON_SECONDARY, 0);
+        host.push_wheel(id, 20, 30, 120, true);
+        let events = host.drain_events(8);
+        assert_eq!(events.len(), 4);
+        assert!(events[0].contains("\"action\":\"hover\""));
+        assert!(events[1].contains("\"button\":2,\"buttons\":2"));
+        assert!(events[2].contains("\"button\":2,\"buttons\":0"));
+        assert!(events[3].contains("\"axis\":\"x\""));
     }
 
     #[test]

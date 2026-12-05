@@ -513,6 +513,7 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
     let control_pipe = format!(r"\\.\pipe\openwsa-ctl-{run_id}");
     let console_pipe = format!(r"\\.\pipe\openwsa-console-{run_id}");
     let ime_pipe = format!(r"\\.\pipe\openwsa-ime-{run_id}");
+    let mouse_pipe = format!(r"\\.\pipe\openwsa-mouse-{run_id}");
     let command_pipe = format!(r"\\.\pipe\openwsa-cmd-{run_id}");
     let logcat_pipe = cfg
         .logcat
@@ -693,6 +694,14 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
         );
     }
 
+    // 单窗口模式：Display 0 的右键/中键/滚轮由 crosvm 窗口经命名管道交给客机代理，
+    // 左键仍走 crosvm 的 virtio 触摸。多窗口应用窗口有自己的 EVENT_POLL 路径。
+    // 旧 crosvm 不认识 OPENWSA_MOUSE_PIPE，按二进制里的标记字符串判断，避免让客机白白
+    // 以 20 ms 节奏长轮询。
+    let display0_input = !cfg.window_mode.is_multi() && crosvm_supports_mouse_bridge(&crosvm);
+    if !cfg.window_mode.is_multi() && !display0_input {
+        eprintln!("openwsa：crosvm 未包含鼠标桥补丁（0030），主窗口右键/滚轮不可用");
+    }
     let host_bridge = {
         let env = bridge::BridgeEnv::new(
             Some(run_dir.clone()),
@@ -700,9 +709,11 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
             cfg.host_proxy,
             windows,
             notify::Notifier::new().map(Arc::new),
-        );
+        )
+        .with_display0_input(display0_input);
         bridge::HostBridge::spawn(
             ime_pipe.clone(),
+            display0_input.then(|| mouse_pipe.clone()),
             command_pipe.clone(),
             &cfg.host_guid,
             shared_roots,
@@ -721,6 +732,9 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
     cmd.env("OPENWSA_IME_PIPE", &ime_pipe);
+    if display0_input {
+        cmd.env("OPENWSA_MOUSE_PIPE", &mouse_pipe);
+    }
     cmd.env(
         "OPENWSA_MIC_CAPTURE",
         if cfg.mic_capture { "1" } else { "0" },
@@ -1132,6 +1146,14 @@ fn wait_child_with_timeout(
         }
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// 只有带 `0030` 补丁的 crosvm 才认识 `OPENWSA_MOUSE_PIPE`，二进制里能找到这个标记。
+fn crosvm_supports_mouse_bridge(crosvm: &Path) -> bool {
+    const MARKER: &[u8] = b"OPENWSA_MOUSE_PIPE";
+    std::fs::read(crosvm)
+        .map(|bytes| bytes.windows(MARKER.len()).any(|window| window == MARKER))
+        .unwrap_or(false)
 }
 
 fn run_crosvm_control(crosvm: &Path, args: &[String]) -> Result<String, String> {
@@ -1697,5 +1719,19 @@ mod tests {
             "{serial_stuck}"
         );
         assert!(serial_stuck.contains("串口回退探测"), "{serial_stuck}");
+    }
+
+    #[test]
+    fn mouse_bridge_marker_detection() {
+        let dir = std::env::temp_dir().join(format!("openwsa-mouse-marker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let with = dir.join("with.exe");
+        std::fs::write(&with, b"....OPENWSA_MOUSE_PIPE....").unwrap();
+        let without = dir.join("without.exe");
+        std::fs::write(&without, b"....crosvm....").unwrap();
+        assert!(crosvm_supports_mouse_bridge(&with));
+        assert!(!crosvm_supports_mouse_bridge(&without));
+        assert!(!crosvm_supports_mouse_bridge(&dir.join("missing.exe")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

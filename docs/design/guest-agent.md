@@ -102,13 +102,24 @@
 | `WINDOW_CREATE` | 控制 | 宿主命令 | `window_id`,`package`,`activity`（可空）,`width`,`height`,`dpi` | 客机 `CMD_RESULT` 带 `window_id`、`display_id`；失败 `error=trusted_display_denied` 等，宿主据此把应用起回 `Display 0` |
 | `WINDOW_RESIZE` | 控制 | 宿主命令 | `window_id`,`width`,`height`,`dpi` | `VirtualDisplay.resize` 并重建 `ImageReader` 后 `CMD_RESULT`（带 `window_id`） |
 | `WINDOW_CLOSE` | 控制 | 宿主命令 | `window_id` | 释放虚拟显示、`ImageReader` 与帧队列后 `CMD_RESULT`（带 `window_id`） |
-| `EVENT_POLL` | 控制 | 客机请求 | `wait_ms`（上限 50） | `{"ok":true,"events":[{"window_id":N,"kind":"pointer\|key\|wheel","…":…}]}`；无事件时等满 `wait_ms` 返回空数组；没有窗口时立即返回 |
+| `EVENT_POLL` | 控制 | 客机请求 | `wait_ms`（上限 50） | `{"ok":true,"events":[{"window_id":N,"kind":"pointer\|key\|wheel","…":…}]}`；无事件时等满 `wait_ms` 返回空数组；没有窗口且未启用单窗口 `Display 0` 输入时立即返回 |
 | `FRAME_POLL` | 数据 | 客机请求 | `window_id`,`seq`,`width`,`height`,`stride`,`rect`,`bytes` + `bytes` 字节载荷 | `{"ok":true,"accepted":bool}`；窗口不存在或帧参数非法时 `accepted=false` |
 
 - **像素格式**：`ImageReader` 的 `RGBA_8888`，内存字节序 R、G、B、A；宿主转成 32 位 DIB（B、G、R、A）直接 `StretchDIBits`。载荷只含 `rect` 覆盖的像素，行宽 `stride` 由客机给出（当前等于 `rect` 宽度 × 4）。
 - **首帧与脏区**：新建或 `WINDOW_RESIZE` 之后第一帧必为整帧；之后按帧累积损坏矩形，能合并成一个包围盒就合并，面积超过整屏 60% 直接发整帧。全静态画面没有新帧，空载不占带宽，也不发“空轮询”。
 - **背压**：宿主窗口不存在或参数非法时回 `accepted:false`，客机丢掉这一帧、等下一帧，不重发旧帧；`seq` 单调递增，宿主丢掉序号不增的旧帧。
-- **输入**：坐标是虚拟显示像素空间（当前 1:1 映射窗口客户区），`kind=pointer` 带 `action`（`down`/`move`/`up`）、`x`、`y`、`button`；`kind=key` 带 Android `keycode` 与 `down`；`kind=wheel` 带 `x`、`y`、Windows 滚轮 `delta`。代理用 `INJECT_EVENTS` + `InputEvent.setDisplayId` 注入；两者都是系统 API，平台签名的代理可反射调用（`ApplicationInfo.isAllowedToUseHiddenApis()` 对平台签名放行）。
+- **输入**：坐标是虚拟显示像素空间（当前 1:1 映射窗口客户区）。`kind=pointer` 带 `action`（`hover`/`down`/`move`/`up`）、`x`、`y`、`button` 与 `buttons`：
+  - `button` 是本条事件涉及的键（`down`/`up` 有效，0 表示无），`buttons` 是事件处理后的按键掩码。取值用 Android `MotionEvent.BUTTON_*`：1 左键、2 右键、4 中键、8 后退、16 前进。
+  - 左键仍走触摸源（`SOURCE_TOUCHSCREEN`），兼容把点击当触摸的应用；右键、中键、侧键走鼠标源（`SOURCE_MOUSE`）。未按键的 `hover` 在宿主按 8 ms 合并后下发，`move` 只在有键按住时下发；代理据此区分悬停、触摸拖动与鼠标拖动。
+  - 右键的注入顺序与 scrcpy 一致：第一条按键按下产生 `ACTION_DOWN`，每个按下再发 `ACTION_BUTTON_PRESS`，每个松开发 `ACTION_BUTTON_RELEASE`，最后一个键松开后再发 `ACTION_UP`；`actionButton` 通过反射 `MotionEvent.setActionButton` 写入。缺了这一步 Chrome 等应用的右键菜单不工作。
+  - `kind=wheel` 带 `x`、`y`、Windows 滚轮 `delta` 与 `axis`（`y` 竖向 / `x` 横向）。宿主按 120 为一格累计，高精度滚轮/触摸板的小增量不会丢；代理用 `AXIS_VSCROLL`/`AXIS_HSCROLL` 注入，Windows 的正 delta 对应 Android 的向上/向右，不取反。
+  - 右键是否有可见效果取决于应用本身：Android 以触摸为主，只有实现了上下文菜单的应用（Chrome、部分文本编辑器等）会处理 `BUTTON_SECONDARY`/`ACTION_BUTTON_PRESS`；系统设置这类应用右键没有动作属于正常，不是注入失败。
+  - 代理用 `INJECT_EVENTS` + `InputEvent.setDisplayId` 注入；这些都是系统 API，平台签名的代理可反射调用（`ApplicationInfo.isAllowedToUseHiddenApis()` 对平台签名放行）。
+- **单窗口 `Display 0`**：默认 `openwsa run` 的主显示不属于上面的窗口会话，左键仍由 crosvm 的 virtio multi-touch 处理；crosvm 把窗口里的右键/中键/滚轮映射成客机像素坐标后写入 `OPENWSA_MOUSE_PIPE`（单窗口模式才设置），启动器把它转成 `window_id=0` 的 `EVENT_POLL` 事件：
+  - `kind=pointer` 的 `action` 只有 `down`/`up`（右键/中键），`button`/`buttons` 含义与窗口事件一致；左键不重复转发，避免与 virtio 触摸各注入一次。
+  - `kind=wheel` 的 `axis` 为 `y`，`delta` 以 120 为一格、正数向上；横向滚轮暂未从 crosvm 窗口转发。
+  - 启动器在单窗口启动时先排一条 `{"window_id":0,"kind":"input_ready"}`，代理收到后把事件长轮询从 0 改为 20 ms；没有这条事件时仍按原来的 500 ms 空闲节奏（多窗口模式不受影响）。
+  - 代理注入到 `Display 0`（`window_id=0` 没有 `WindowSession`）；注入失败与窗口路径共用同一套告警日志。
 - **DPI 与缩放**：宿主窗口缩放后由 `WM_TIMER` 去抖 150 ms 再发 `WINDOW_RESIZE`；拖动过程中只改窗口，不重建虚拟显示。DPI 目前随窗口尺寸保持创建时的值。
 - **虚拟显示标志**：`VIRTUAL_DISPLAY_FLAG_TRUSTED | SUPPORTS_TOUCH | OWN_CONTENT_ONLY | OWN_FOCUS | STEAL_TOP_FOCUS_DISABLED`，不设 `PUBLIC`（避免 `AUTO_MIRROR` 触发 `CAPTURE_VIDEO_OUTPUT`，也避免镜像主屏）。`OWN_FOCUS` 让虚拟显示保持自己的焦点与触摸模式，主屏被触摸时不会把这里的输入焦点清掉；`STEAL_TOP_FOCUS_DISABLED` 让它只接收带 `display_id` 的定向事件，不抢主屏的 top focus。显示是私有的、owner 为代理 uid；代理持有 `INTERNAL_SYSTEM_WINDOW`，`ActivityTaskSupervisor.isCallerAllowedToLaunchOnDisplay` 因此允许把应用起在上面。
 - **输入可用性**：`WINDOW_CREATE` 的 `CMD_RESULT` 带 `input_ok`。为 `false` 时窗口仍有画面但事件注入不可用（`INJECT_EVENTS` 未授予或隐藏 API 反射失败），宿主在 `windows.log` 记一行，避免只能翻客机 `logcat` 才知道“点不动”的原因。

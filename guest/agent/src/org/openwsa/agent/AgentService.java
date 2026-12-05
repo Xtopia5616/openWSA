@@ -112,7 +112,7 @@ public class AgentService extends Service {
                 } catch (RuntimeException e) {
                     Log.w(Agent.TAG, "event loop", e);
                 }
-                if (!windowHost.hasWindows()) {
+                if (!windowHost.needsPolling()) {
                     try {
                         Thread.sleep(500);
                     } catch (InterruptedException e) {

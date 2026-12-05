@@ -37,6 +37,8 @@ const MAX_COMMAND_RESULTS: usize = 64;
 
 const MAX_IME_QUEUE: usize = 256;
 const MAX_ALERT_QUEUE: usize = 64;
+/// `Display 0` 绝对鼠标事件的积压上限；输入只保留最近的一小段，避免客机停顿时无限堆积。
+const MAX_DISPLAY0_EVENTS: usize = 512;
 const MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// 单帧脏区载荷上限（864x1920 RGBA 约 6.6 MiB，留余量）。
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -514,6 +516,9 @@ pub struct BridgeEnv {
     pub host_proxy: bool,
     /// `--window-mode multi` 时为宿主窗口管理器；单窗口模式为 `None`。
     pub windows: Option<Arc<WindowHost>>,
+    /// 单窗口模式：`Display 0` 的鼠标事件来自 crosvm 的 `OPENWSA_MOUSE_PIPE`，
+    /// `EVENT_POLL` 要把它们和窗口事件一起下发，并按 20 ms 长轮询等待。
+    pub display0_input: bool,
     pub notifier: Option<Arc<Notifier>>,
     pub staged_apk: Mutex<Option<PathBuf>>,
     pub staged_drops: Mutex<(u64, VecDeque<StagedDrop>)>,
@@ -532,10 +537,17 @@ impl BridgeEnv {
             clipboard_enabled,
             host_proxy,
             windows,
+            display0_input: false,
             notifier,
             staged_apk: Mutex::new(None),
             staged_drops: Mutex::new((0, VecDeque::new())),
         }
+    }
+
+    /// 单窗口模式下启用 `Display 0` 的绝对坐标鼠标注入。
+    pub fn with_display0_input(mut self, enabled: bool) -> Self {
+        self.display0_input = enabled;
+        self
     }
 
     pub fn stage_drop(&self, path: PathBuf, name: String, size: u64) -> u64 {
@@ -606,6 +618,11 @@ pub struct BridgeState {
     pub apps: BTreeMap<String, GuestApp>,
     pub notifications: BTreeMap<String, String>,
     pub status: GuestStatus,
+    /// 单窗口模式：crosvm 窗口的右键/中键/滚轮经 `OPENWSA_MOUSE_PIPE` 送到这里，
+    /// 由客机代理注入 `Display 0`。事件是已经拼好的 `EVENT_POLL` JSON。
+    display0_events: VecDeque<String>,
+    /// `Display 0` 鼠标按键掩码，用来给 `pointer` 事件填 `buttons`。
+    display0_buttons: u32,
 }
 
 impl BridgeState {
@@ -642,6 +659,41 @@ impl BridgeState {
 
     pub fn drain_ime_commits(&mut self) -> Vec<ImeCommitEvent> {
         self.ime_commits.drain(..).collect()
+    }
+
+    /// 把 crosvm 窗口的右键/中键事件转成 `EVENT_POLL` 事件。`button` 用 Android
+    /// `MotionEvent.BUTTON_*`；`down` 决定掩码与动作。
+    pub fn push_display0_button(&mut self, button: u32, down: bool, x: i32, y: i32) {
+        let before = self.display0_buttons;
+        let after = if down {
+            before | button
+        } else {
+            before & !button
+        };
+        self.display0_buttons = after;
+        let action = if down { "down" } else { "up" };
+        self.push_display0_event(format!(
+            "{{\"window_id\":0,\"kind\":\"pointer\",\"action\":\"{action}\",\"x\":{x},\"y\":{y},\"button\":{button},\"buttons\":{after}}}"
+        ));
+    }
+
+    /// 把 crosvm 窗口的滚轮转成 `EVENT_POLL` 事件；`delta` 以 120 为一格、正数向上。
+    pub fn push_display0_wheel(&mut self, x: i32, y: i32, delta: i32) {
+        self.push_display0_event(format!(
+            "{{\"window_id\":0,\"kind\":\"wheel\",\"x\":{x},\"y\":{y},\"delta\":{delta},\"axis\":\"y\"}}"
+        ));
+    }
+
+    fn push_display0_event(&mut self, event: String) {
+        if self.display0_events.len() >= MAX_DISPLAY0_EVENTS {
+            self.display0_events.pop_front();
+        }
+        self.display0_events.push_back(event);
+    }
+
+    pub fn drain_display0_events(&mut self, max: usize) -> Vec<String> {
+        let count = max.min(self.display0_events.len());
+        self.display0_events.drain(..count).collect()
     }
 
     /// 记录客机主屏 `Display 0` 上出现的系统弹窗/授权对话框，避免主屏隐藏时用户无感知。
@@ -1404,13 +1456,18 @@ pub fn handle_control_request(line: &str, state: &Mutex<BridgeState>, env: &Brid
         "EVENT_POLL" => {
             let wait_ms = extract_json_u64(line, "wait_ms").unwrap_or(0).min(50);
             let has_windows = env.windows.as_ref().is_some_and(|host| host.has_windows());
+            let has_display0 = env.display0_input;
             let deadline = Instant::now() + Duration::from_millis(wait_ms);
             let mut events = Vec::new();
             loop {
                 if let Some(host) = &env.windows {
                     events = host.drain_events(64);
                 }
-                if !has_windows {
+                if has_display0 && events.len() < 64 {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    events.extend(guard.drain_display0_events(64 - events.len()));
+                }
+                if !has_windows && !has_display0 {
                     break;
                 }
                 if !events.is_empty() || Instant::now() >= deadline {
@@ -1847,6 +1904,46 @@ fn write_file_chunk(pipe: &mut File, path: &Path, offset: u64, len: usize) -> io
     Ok(())
 }
 
+/// 处理 crosvm 鼠标桥的行：右键/中键按键与滚轮，转成 `Display 0` 的 `EVENT_POLL` 事件。
+fn handle_mouse_bridge_line(line: &str, state: &Mutex<BridgeState>, env: &BridgeEnv) {
+    match extract_json_string(line, "type")
+        .unwrap_or_default()
+        .as_str()
+    {
+        "mouse_button" => {
+            let button = extract_json_u64(line, "button").unwrap_or(0) as u32;
+            if button == 0 {
+                return;
+            }
+            let down = extract_json_bool(line, "down").unwrap_or(false);
+            let x = extract_json_u64(line, "x").unwrap_or(0) as i32;
+            let y = extract_json_u64(line, "y").unwrap_or(0) as i32;
+            env.log_line(
+                "mouse.log",
+                &format!("button={button} down={down} x={x} y={y}"),
+            );
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_display0_button(button, down, x, y);
+        }
+        "mouse_wheel" => {
+            let delta = extract_json_f64(line, "delta").unwrap_or(0.0) as i32;
+            if delta == 0 {
+                return;
+            }
+            let x = extract_json_u64(line, "x").unwrap_or(0) as i32;
+            let y = extract_json_u64(line, "y").unwrap_or(0) as i32;
+            env.log_line("mouse.log", &format!("wheel delta={delta} x={x} y={y}"));
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_display0_wheel(x, y, delta);
+        }
+        _ => {}
+    }
+}
+
 /// 处理来自 crosvm `gpu_display_win` 窗口线程的事件行（焦点、激活、IME 上屏、文件拖放、DPI）。
 pub fn handle_display_bridge_line(line: &str, state: &Mutex<BridgeState>, env: &BridgeEnv) {
     let kind = extract_json_string(line, "type").unwrap_or_default();
@@ -1941,6 +2038,7 @@ pub fn handle_display_bridge_line(line: &str, state: &Mutex<BridgeState>, env: &
 
 pub struct HostBridge {
     ime_pipe: String,
+    mouse_pipe: Option<String>,
     control_pipe: String,
     data_pipe: String,
     video_pipe: String,
@@ -1954,6 +2052,7 @@ impl HostBridge {
     /// 启动 IME 管道接收器、双通道 vsock 宿主服务端与宿主命令管道。
     pub fn spawn(
         ime_pipe: String,
+        mouse_pipe: Option<String>,
         command_pipe: String,
         host_guid: &str,
         shared_roots: Vec<SharedRoot>,
@@ -1967,6 +2066,13 @@ impl HostBridge {
             super::video::VSOCK_VIDEO_PORT
         );
         let state = Arc::new(Mutex::new(BridgeState::default()));
+        if env.display0_input {
+            // 唤醒客机的事件长轮询：代理收到后把 wait_ms 提到 20 ms，之后鼠标事件才能低延迟下发。
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_display0_event("{\"window_id\":0,\"kind\":\"input_ready\"}".to_string());
+        }
         if let Some(windows) = &env.windows {
             windows.attach_state(Arc::clone(&state));
         }
@@ -2004,6 +2110,46 @@ impl HostBridge {
                             match reader.read_line(&mut line) {
                                 Ok(0) | Err(_) => break,
                                 Ok(_) => handle_display_bridge_line(&line, &st, &env_ime),
+                            }
+                        }
+                    }
+                })
+            {
+                threads.push(h);
+            }
+        }
+
+        // 1b. 单窗口鼠标桥：crosvm 窗口把右键/中键/滚轮写成 JSON 行，这里转给客机代理。
+        if let Some(pipe_name) = mouse_pipe.as_ref() {
+            let pipe_name = pipe_name.clone();
+            let stop_flag = Arc::clone(&stop);
+            let st = Arc::clone(&state);
+            let env_mouse = Arc::clone(&env);
+            if let Ok(h) = thread::Builder::new()
+                .name("openwsa-mouse-srv".into())
+                .spawn(move || {
+                    use std::os::windows::io::AsRawHandle;
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        let Ok(pipe) = create_pipe_server(&pipe_name, true) else {
+                            thread::sleep(Duration::from_millis(50));
+                            continue;
+                        };
+                        if accept_pipe_client(pipe.as_raw_handle()).is_err()
+                            || stop_flag.load(Ordering::Relaxed)
+                        {
+                            // SAFETY: 清理等待状态句柄。
+                            unsafe {
+                                DisconnectNamedPipe(pipe.as_raw_handle() as isize);
+                            }
+                            continue;
+                        }
+                        let mut reader = BufReader::new(pipe);
+                        let mut line = String::new();
+                        while !stop_flag.load(Ordering::Relaxed) {
+                            line.clear();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => handle_mouse_bridge_line(&line, &st, &env_mouse),
                             }
                         }
                     }
@@ -2149,6 +2295,7 @@ impl HostBridge {
 
         Self {
             ime_pipe,
+            mouse_pipe,
             control_pipe,
             data_pipe,
             video_pipe,
@@ -2165,6 +2312,9 @@ impl HostBridge {
             windows.close_all();
         }
         wake_pipe_accept(&self.ime_pipe);
+        if let Some(pipe) = &self.mouse_pipe {
+            wake_pipe_accept(pipe);
+        }
         wake_pipe_accept(&self.control_pipe);
         wake_pipe_accept(&self.data_pipe);
         wake_pipe_accept(&self.video_pipe);
@@ -2276,12 +2426,38 @@ mod tests {
     fn event_poll_returns_queued_window_input() {
         let host = WindowHost::new(480, 800, 240, None, true);
         let window_id = host.create("com.example", "").unwrap();
-        host.push_pointer(window_id, "down", 12, 34, 0);
+        host.push_pointer(window_id, "down", 12, 34, 0, 1);
         let env = BridgeEnv::new(None, false, false, Some(host), None);
         let state = Mutex::new(BridgeState::default());
         let reply = handle_control_request("{\"op\":\"EVENT_POLL\",\"wait_ms\":0}\n", &state, &env);
         assert!(reply.contains("\"kind\":\"pointer\""), "{reply}");
         assert!(reply.contains("\"window_id\":1"), "{reply}");
+    }
+
+    #[test]
+    fn display0_mouse_events_are_delivered_by_event_poll() {
+        let state = Mutex::new(BridgeState::default());
+        let env = BridgeEnv::for_tests(false).with_display0_input(true);
+        state
+            .lock()
+            .unwrap()
+            .push_display0_event("{\"window_id\":0,\"kind\":\"input_ready\"}".to_string());
+        handle_mouse_bridge_line(
+            "{\"type\":\"mouse_button\",\"button\":2,\"down\":true,\"x\":10,\"y\":20}\n",
+            &state,
+            &env,
+        );
+        handle_mouse_bridge_line(
+            "{\"type\":\"mouse_wheel\",\"delta\":120,\"x\":10,\"y\":20}\n",
+            &state,
+            &env,
+        );
+        let reply = handle_control_request("{\"op\":\"EVENT_POLL\",\"wait_ms\":0}\n", &state, &env);
+        assert!(reply.contains("\"kind\":\"input_ready\""), "{reply}");
+        assert!(reply.contains("\"action\":\"down\""), "{reply}");
+        assert!(reply.contains("\"button\":2,\"buttons\":2"), "{reply}");
+        assert!(reply.contains("\"kind\":\"wheel\""), "{reply}");
+        assert!(reply.contains("\"delta\":120"), "{reply}");
     }
 
     #[test]
@@ -2325,6 +2501,7 @@ mod tests {
 
         let bridge = HostBridge::spawn(
             ime_pipe.clone(),
+            None,
             command_pipe,
             &guid,
             vec![root],

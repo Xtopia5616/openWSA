@@ -24,6 +24,11 @@ final class WindowHost {
     private final DisplayManager displayManager;
     private final InputInjector input;
     private final Map<Long, WindowSession> sessions = new HashMap<>();
+    /**
+     * 单窗口模式：宿主通过 {@code input_ready} 通知它会把 crosvm 窗口的右键/中键/滚轮
+     * 发给 {@code window_id=0}（Display 0）。收到后事件线程改为 20 ms 长轮询。
+     */
+    private volatile boolean display0Input;
 
     WindowHost(Context ctx) {
         this.ctx = ctx;
@@ -92,7 +97,7 @@ final class WindowHost {
     void pollEvents() {
         boolean active;
         synchronized (this) {
-            active = !sessions.isEmpty();
+            active = display0Input || !sessions.isEmpty();
         }
         JSONObject request = new JSONObject();
         try {
@@ -121,30 +126,48 @@ final class WindowHost {
         if (input == null) {
             return;
         }
-        long windowId = event.optLong("window_id");
-        WindowSession session;
-        synchronized (this) {
-            session = sessions.get(windowId);
-        }
-        if (session == null) {
+        String kind = event.optString("kind");
+        if ("input_ready".equals(kind)) {
+            display0Input = true;
             return;
         }
-        String kind = event.optString("kind");
+        long windowId = event.optLong("window_id");
+        int displayId;
+        if (windowId == 0) {
+            // 单窗口模式的主显示：没有 WindowSession，直接注入 Display 0。
+            displayId = 0;
+        } else {
+            WindowSession session;
+            synchronized (this) {
+                session = sessions.get(windowId);
+            }
+            if (session == null) {
+                return;
+            }
+            displayId = session.displayId();
+        }
         switch (kind) {
             case "pointer":
-                input.pointer(session.displayId(), event.optString("action"),
-                        (float) event.optDouble("x"), (float) event.optDouble("y"));
+                input.pointer(displayId, event.optString("action"),
+                        (float) event.optDouble("x"), (float) event.optDouble("y"),
+                        event.optInt("button"), event.optInt("buttons"));
                 break;
             case "key":
-                input.key(session.displayId(), event.optInt("keycode"), event.optBoolean("down"));
+                input.key(displayId, event.optInt("keycode"), event.optBoolean("down"));
                 break;
             case "wheel":
-                input.wheel(session.displayId(), (float) event.optDouble("x"),
-                        (float) event.optDouble("y"), event.optInt("delta"));
+                input.wheel(displayId, (float) event.optDouble("x"),
+                        (float) event.optDouble("y"), event.optInt("delta"),
+                        "x".equals(event.optString("axis")));
                 break;
             default:
                 break;
         }
+    }
+
+    /** Whether the event thread should keep long-polling instead of sleeping 500 ms. */
+    synchronized boolean needsPolling() {
+        return display0Input || !sessions.isEmpty();
     }
 
     synchronized void closeAll() {
