@@ -457,7 +457,20 @@ fn spawn_ffmpeg(
         "0",
     ]);
     cmd.args(accel.ffmpeg_args());
-    cmd.args(["-f", input_format, "-i", "pipe:0"]);
+    // 低延迟解码：默认的帧级多线程会把输出推迟十几帧，而客机 Codec2 的输入池只有
+    // 几个缓冲，输入喂满后框架不再送访问单元、客机也不再 poll，双方互等（2026-12-05
+    // 实测：1080p 只送进 3 个访问单元、宿主一帧不出）。切片线程保持并行又及时吐帧；
+    // low_delay 关掉解码器的重排延迟。
+    cmd.args([
+        "-flags",
+        "low_delay",
+        "-threads",
+        "1",
+        "-f",
+        input_format,
+        "-i",
+        "pipe:0",
+    ]);
     cmd.args([
         "-an",
         "-sn",

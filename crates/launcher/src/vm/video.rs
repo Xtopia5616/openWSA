@@ -1042,6 +1042,8 @@ pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io:
     let mut decoder: Option<Decoder> = None;
     let mut submit_count = 0u32;
     let mut polled_first_frame = false;
+    // submit 里预取到的首帧，等下一次 VIDEO_POLL 直接发出去。
+    let mut stashed: Option<VideoFrame> = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
@@ -1098,6 +1100,7 @@ pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io:
                             json_escape(&backend_name)
                         );
                         decoder = Some(new_decoder);
+                        stashed = None;
                         pipe.write_all(resp.as_bytes())?;
                     }
                     Err(err) => {
@@ -1130,6 +1133,22 @@ pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io:
                 };
                 match active.submit(&payload, pts_us, size_hint) {
                     Ok(()) => {
+                        // OPENWSA_VIDEO_DUMP=1 时把每个连接的第一个访问单元原样落盘，
+                        // 便于离线复现宿主解码器收到的字节（诊断用，不影响正常运行）。
+                        if std::env::var_os("OPENWSA_VIDEO_DUMP").is_some()
+                            && submit_count < 80
+                            && let Some(dir) = &env.run_dir
+                        {
+                            static DUMP_SEQ: std::sync::atomic::AtomicU32 =
+                                std::sync::atomic::AtomicU32::new(0);
+                            let seq = DUMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let name = format!("video-au-{seq}.bin");
+                            let _ = std::fs::write(dir.join(&name), &payload);
+                            env.log_line(
+                                "video.log",
+                                &format!("dump {name} size={}", payload.len()),
+                            );
+                        }
                         // 前三次提交的尺寸足以判断客机送来的是访问单元还是整块输入缓冲
                         // （Codec2 的线性块容量可能是 max-input-size），逐帧记录会淹没日志。
                         if submit_count < 3 {
@@ -1138,6 +1157,20 @@ pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io:
                                 "video.log",
                                 &format!("submit #{submit_count} size={size}"),
                             );
+                        }
+                        // 首帧预取：ffmpeg 要看到下一个访问单元才肯输出第一帧，而客机在
+                        // 每次 submit 之后只 poll 约 30 ms。首帧没出来之前在这里等一小段
+                        // 并把帧存起来，紧接着的 VIDEO_POLL 立刻拿到，避免"客机输入池喂满
+                        // 就没人再 poll"的死锁（HEVC 1080p 实测）。
+                        if stashed.is_none()
+                            && !polled_first_frame
+                            && let Ok(Some(frame)) = active.poll(120)
+                        {
+                            env.log_line(
+                                "video.log",
+                                &format!("prefetch first frame bytes={}", frame.data.len()),
+                            );
+                            stashed = Some(frame);
                         }
                         write_json(pipe, "{\"ok\":true}")?
                     }
@@ -1156,7 +1189,12 @@ pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io:
                     write_json(pipe, "{\"ok\":false,\"error\":\"not_configured\"}")?;
                     continue;
                 };
-                match active.poll(wait_ms.min(200)) {
+                // submit 里预取到的首帧优先返回，不再碰解码器。
+                let polled = match stashed.take() {
+                    Some(frame) => Ok(Some(frame)),
+                    None => active.poll(wait_ms.min(200)),
+                };
+                match polled {
                     Ok(Some(frame)) => {
                         if !polled_first_frame {
                             polled_first_frame = true;
