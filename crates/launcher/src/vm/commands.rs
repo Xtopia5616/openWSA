@@ -354,6 +354,89 @@ fn handle_command_request(line: &str, state: &Mutex<BridgeState>, env: &BridgeEn
             );
             format!("{{\"ok\":true,\"command_id\":{id},\"drop_id\":{drop_id}}}\n")
         }
+        "CAMERA_STREAM_START" => {
+            let width = bridge::extract_json_u64(line, "width").unwrap_or(1280) as u32;
+            let height = bridge::extract_json_u64(line, "height").unwrap_or(720) as u32;
+            let fps = bridge::extract_json_u64(line, "fps")
+                .unwrap_or(30)
+                .clamp(1, 60) as u32;
+            let format = bridge::extract_json_string(line, "format")
+                .unwrap_or_else(|| "yuyv".to_string())
+                .to_ascii_lowercase();
+            let source = bridge::extract_json_string(line, "source")
+                .unwrap_or_else(|| "host".to_string())
+                .to_ascii_lowercase();
+            if source != "host" && source != "test" {
+                return error_response(&format!("bad_source:{source}"));
+            }
+            // 客机 V4l2Sink 只认 yuyv/mjpg；host 源目前只产出 YUYV（ffmpeg rawvideo
+            // 管道），mjpg 只对客机自带的 test 源有意义。
+            if format != "yuyv" {
+                return error_response(&format!("host_source_requires_yuyv:{format}"));
+            }
+            let device = bridge::extract_json_string(line, "device").filter(|d| !d.is_empty());
+            // 先停掉旧流（客机语义是"已在运行则按新参数重启"）。
+            if let Some(mut old) = env
+                .camera_stream
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                old.stop();
+            }
+            if source == "host" {
+                let cfg = super::camera::CameraStreamConfig {
+                    device,
+                    width,
+                    height,
+                    fps,
+                };
+                let mut stream = match super::camera::start_camera_stream(&cfg) {
+                    Ok(stream) => stream,
+                    Err(err) => return error_response(&format!("camera_start:{err}")),
+                };
+                // 设备名写错/被占用时 ffmpeg 会立刻退出：等第一帧再回报成功，
+                // 免得 CLI 说 ok 而客机 50 次拉不到帧才停。
+                if let Err(err) = stream.wait_first_frame(std::time::Duration::from_secs(3)) {
+                    stream.stop();
+                    return error_response(&format!("camera_start:{err}"));
+                }
+                *env.camera_stream.lock().unwrap_or_else(|e| e.into_inner()) = Some(stream);
+            }
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let id = guard.enqueue(HostCommand::CameraStreamStart {
+                width,
+                height,
+                format: format.clone(),
+                fps,
+                source: source.clone(),
+            });
+            env.log_line(
+                "commands.log",
+                &format!(
+                    "queue {id} CAMERA_STREAM_START {width}x{height}@{fps} {format} source={source}"
+                ),
+            );
+            format!(
+                "{{\"ok\":true,\"command_id\":{id},\"width\":{width},\"height\":{height},\"fps\":{fps},\"format\":{},\"source\":{}}}\n",
+                bridge::json_escape(&format),
+                bridge::json_escape(&source)
+            )
+        }
+        "CAMERA_STREAM_STOP" => {
+            if let Some(mut old) = env
+                .camera_stream
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                old.stop();
+            }
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let id = guard.enqueue(HostCommand::CameraStreamStop);
+            env.log_line("commands.log", &format!("queue {id} CAMERA_STREAM_STOP"));
+            format!("{{\"ok\":true,\"command_id\":{id}}}\n")
+        }
         _ => error_response(&format!("unknown_command:{op}")),
     }
 }
@@ -546,6 +629,76 @@ mod tests {
             &env,
         );
         assert!(reply.contains("window_mode_single"), "{reply}");
+    }
+
+    #[test]
+    fn camera_stream_start_test_source_queues_command_without_host_capture() {
+        // source=test 由客机自己生成色条：宿主只转发命令，不启动 ffmpeg 采集。
+        let env = BridgeEnv::for_tests(false);
+        let state = Mutex::new(BridgeState::default());
+        let reply = handle_command_request(
+            "{\"op\":\"CAMERA_STREAM_START\",\"width\":640,\"height\":480,\"fps\":15,\"format\":\"yuyv\",\"source\":\"test\"}\n",
+            &state,
+            &env,
+        );
+        assert!(reply.contains("\"ok\":true"), "{reply}");
+        {
+            let guard = state.lock().unwrap();
+            let Some((_, command)) = guard.commands.front() else {
+                panic!("没有入队 CAMERA_STREAM_START");
+            };
+            assert_eq!(command.op(), "CAMERA_STREAM_START");
+            let json = command.to_json(1);
+            assert!(json.contains("\"width\":640"), "{json}");
+            assert!(json.contains("\"height\":480"), "{json}");
+            assert!(json.contains("\"fps\":15"), "{json}");
+            assert!(json.contains("\"format\":\"yuyv\""), "{json}");
+            assert!(json.contains("\"source\":\"test\""), "{json}");
+        }
+        assert!(
+            env.camera_stream
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "test 源不应启动宿主采集"
+        );
+    }
+
+    #[test]
+    fn camera_stream_rejects_ffmpeg_unfriendly_source_and_format() {
+        // host 源只产出 YUYV；mjpg 只有客机 test 源有意义。错误要在下发命令前返回，
+        // 免得客机已开节点、宿主却供不出帧。
+        let env = BridgeEnv::for_tests(false);
+        let state = Mutex::new(BridgeState::default());
+        let bad_format = handle_command_request(
+            "{\"op\":\"CAMERA_STREAM_START\",\"format\":\"mjpg\",\"source\":\"host\"}\n",
+            &state,
+            &env,
+        );
+        assert!(
+            bad_format.contains("host_source_requires_yuyv"),
+            "{bad_format}"
+        );
+        let bad_source = handle_command_request(
+            "{\"op\":\"CAMERA_STREAM_START\",\"format\":\"yuyv\",\"source\":\"camera\"}\n",
+            &state,
+            &env,
+        );
+        assert!(bad_source.contains("bad_source"), "{bad_source}");
+        assert!(state.lock().unwrap().commands.is_empty());
+    }
+
+    #[test]
+    fn camera_stream_stop_is_idempotent() {
+        let env = BridgeEnv::for_tests(false);
+        let state = Mutex::new(BridgeState::default());
+        for _ in 0..2 {
+            let reply = handle_command_request("{\"op\":\"CAMERA_STREAM_STOP\"}\n", &state, &env);
+            assert!(reply.contains("\"ok\":true"), "{reply}");
+        }
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.commands.len(), 2);
+        assert_eq!(guard.commands.front().unwrap().1.op(), "CAMERA_STREAM_STOP");
     }
 
     #[test]

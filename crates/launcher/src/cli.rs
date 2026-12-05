@@ -434,7 +434,7 @@ fn parse_location(mut args: impl Iterator<Item = String>) -> Result<Command, Par
 fn parse_camera(mut args: impl Iterator<Item = String>) -> Result<Command, ParseError> {
     let sub = args.next().ok_or_else(|| ParseError::InvalidValue {
         flag: "camera".into(),
-        reason: "需要子动作 list | push [图片]".into(),
+        reason: "需要子动作 list | push [图片] | stream | stop".into(),
     })?;
     if matches!(sub.as_str(), "-h" | "--help") {
         return Err(ParseError::Help);
@@ -442,11 +442,34 @@ fn parse_camera(mut args: impl Iterator<Item = String>) -> Result<Command, Parse
     let mut command_pipe = None;
     let mut log_dir = None;
     let mut pos = None;
+    let mut device: Option<String> = None;
+    let mut width = 1280u32;
+    let mut height = 720u32;
+    let mut fps = 30u32;
+    let mut format = "yuyv".to_string();
+    let mut source = "host".to_string();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Err(ParseError::Help),
             "--command-pipe" => command_pipe = Some(next_value(&mut args, "--command-pipe")?),
             "--log-dir" => log_dir = Some(PathBuf::from(next_value(&mut args, "--log-dir")?)),
+            "--device" => device = Some(next_value(&mut args, "--device")?),
+            "--size" => {
+                let raw = next_value(&mut args, "--size")?;
+                let (w, h) =
+                    raw.split_once(['x', 'X'])
+                        .ok_or_else(|| ParseError::InvalidValue {
+                            flag: "--size".into(),
+                            reason: "格式是 WxH，例如 640x480".into(),
+                        })?;
+                width = parse_u32(w, "--size")?;
+                height = parse_u32(h, "--size")?;
+            }
+            "--width" => width = parse_u32(&next_value(&mut args, "--width")?, "--width")?,
+            "--height" => height = parse_u32(&next_value(&mut args, "--height")?, "--height")?,
+            "--fps" => fps = parse_u32(&next_value(&mut args, "--fps")?, "--fps")?,
+            "--format" => format = next_value(&mut args, "--format")?.to_ascii_lowercase(),
+            "--source" => source = next_value(&mut args, "--source")?.to_ascii_lowercase(),
             other if !other.starts_with('-') && pos.is_none() => pos = Some(PathBuf::from(other)),
             other => return Err(ParseError::Unknown(other.to_string())),
         }
@@ -454,10 +477,19 @@ fn parse_camera(mut args: impl Iterator<Item = String>) -> Result<Command, Parse
     let action = match sub.as_str() {
         "list" => CameraAction::List,
         "push" => CameraAction::Push { image: pos },
+        "stream" => CameraAction::Stream {
+            device,
+            width,
+            height,
+            fps,
+            format,
+            source,
+        },
+        "stop" => CameraAction::Stop,
         other => {
             return Err(ParseError::InvalidValue {
                 flag: "camera".into(),
-                reason: format!("支持 list | push，收到 '{other}'"),
+                reason: format!("支持 list | push | stream | stop，收到 '{other}'"),
             });
         }
     };
@@ -657,6 +689,9 @@ openwsa — OpenWSA 启动器
   openwsa snapshot take <目录>    保存运行时虚拟机快照（M5，--compress 可选）
   openwsa location [lat,lon|host|clear]  下发 Windows 定位或坐标给客机（M6）
   openwsa camera <list|push [图]> 枚举 Windows 摄像头或推送测试帧（M6）
+  openwsa camera stream [选项]     把宿主摄像头推成客机连续视频流（/dev/video10），
+                                  --device <名字> --size WxH --fps N --format yuyv --source host|test
+  openwsa camera stop             停止连续视频流并关闭客机摄像头节点
   openwsa video <list|probe <文件>>  枚举宿主解码后端，或解码一段 Annex-B 码流（M6）\n                                  probe 支持 --backend auto|mf|ffmpeg 与 --hwaccel auto|qsv|d3d11va|none
   openwsa keymap validate <toml>  校验 gameDroid 键位映射与公平模式（M7）
   openwsa tray [--log-dir <目录>] 启动宿主常驻托盘与快捷菜单（M4）
@@ -1010,6 +1045,70 @@ mod tests {
         assert!(matches!(
             parse_args(&["settings", "--print"]),
             Ok(Command::Settings(s)) if !s.open_ui
+        ));
+    }
+
+    #[test]
+    fn camera_stream_parses_device_size_and_source() {
+        let Ok(Command::Camera(cfg)) = parse_args(&[
+            "camera",
+            "stream",
+            "--device",
+            "Integrated Camera",
+            "--size",
+            "640x480",
+            "--fps",
+            "15",
+            "--format",
+            "mjpg",
+            "--source",
+            "test",
+            "--log-dir",
+            r"D:\run",
+        ]) else {
+            panic!("expected camera stream");
+        };
+        assert_eq!(cfg.log_dir.as_deref(), Some(Path::new(r"D:\run")));
+        match cfg.action {
+            CameraAction::Stream {
+                device,
+                width,
+                height,
+                fps,
+                format,
+                source,
+            } => {
+                assert_eq!(device.as_deref(), Some("Integrated Camera"));
+                assert_eq!((width, height, fps), (640, 480, 15));
+                assert_eq!(format, "mjpg");
+                assert_eq!(source, "test");
+            }
+            other => panic!("unexpected action {other:?}"),
+        }
+
+        // 默认值：1280x720@30、yuyv、host 源。
+        let Ok(Command::Camera(cfg)) = parse_args(&["camera", "stream"]) else {
+            panic!("expected default camera stream");
+        };
+        assert!(matches!(
+            cfg.action,
+            CameraAction::Stream {
+                device: None,
+                width: 1280,
+                height: 720,
+                fps: 30,
+                ref format,
+                ref source,
+            } if format == "yuyv" && source == "host"
+        ));
+
+        assert!(matches!(
+            parse_args(&["camera", "stop"]),
+            Ok(Command::Camera(cfg)) if matches!(cfg.action, CameraAction::Stop)
+        ));
+        assert!(matches!(
+            parse_args(&["camera", "stream", "--size", "640"]),
+            Err(ParseError::InvalidValue { flag, .. }) if flag == "--size"
         ));
     }
 }

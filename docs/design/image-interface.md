@@ -41,7 +41,7 @@
 | `FS_READ` / `FS_WRITE` | `path,offset,len` / `path,offset,bytes` | `bytes:N`+N 字节 / `written`（`offset=0` 先截断） |
 | `APK_INFO` / `APK_READ` | — / `offset,len` | `name,size` / `bytes`+载荷 |
 | `DROP_READ` | `drop_id,offset,len` | 拖放文件分块读取（`drop_id` 来自 `FILE_RECEIVE`） |
-| `CAMERA_PULL` | `seq,wait_ms` | 有新帧 `{ok,seq,bytes}`+整帧；无新帧 `bytes:0`；宿主不支持则报错、客机结束视频流（`agent/CameraStream.java:128-173`；**宿主侧尚未实现**） |
+| `CAMERA_PULL` | `seq,wait_ms` | 有新帧 `{ok,seq,bytes}`+整帧 YUYV；无新帧 `{ok,true,bytes:0}`；流未启动回 `{ok:false,error:"camera_not_started"}`、采集结束回 `摄像头采集中断: …`，客机计数 50 次后停流（`agent/CameraStream.java:128-173`；宿主 `bridge.rs` 的 `CAMERA_PULL` 分支，2026-12-06 实现） |
 | `FRAME_POLL` | `window_id,seq,width,height,stride,rect:[x,y,w,h],bytes` | 请求带 RGBA 载荷，应答 `accepted:bool`；非法/无窗口为 false，客机丢帧不重发 |
 
 分块与上限：客机 `CHUNK=1 MiB`（`agent/DataClient.java:14`），宿主单块 ≤**4 MiB**（`bridge.rs:40`），单帧 ≤**16 MiB**，超限帧也要把载荷读掉再回 `accepted:false`，否则整条数据通道错位（`bridge.rs:1747-1766`）。`FRAME_POLL` 像素为 `RGBA_8888`，`seq` 单调，首帧/缩放后首帧为整帧、之后只发脏区（ADR-0022）。冻结（多窗口首发默认关闭）。
@@ -126,5 +126,5 @@
 | `STATUS_REPORT` 的 `image_version/build_type/decoders` | **b12 新增**，客机+宿主已在工作区合入 | `agent/AgentService.java:270-289`；`bridge.rs:1502-1538` |
 | `DISPLAY_DENSITY` | **b12 新增**，客机+宿主已在工作区合入 | `bridge.rs:378-380,429-431`；`agent/CommandRouter.java:136,225-243` |
 | 四编码组件、`VIDEO_CONFIGURE` 扩 `vp9|av1`、`VIDEO_SUBMIT` 加 `width/height` | **b12 新增**：客机四组件、宿主四编码、协议文档、镜像预检/patch 均已在工作区合入，随 b12 镜像生效 | `codec2/Android.bp`；`codec2/OpenWsaVideoChannel.cpp:362-364`；`video.rs:1112-1120`；`video_ffmpeg.rs:137-290`；`aosp17.sh:917-946` |
-| `CAMERA_PULL` 宿主实现 | 客机侧已冻结；宿主**未实现**（当前 `unknown_data_op`，客机据此结束流），实现时按 1 节数据通道表中 `CAMERA_PULL` 的字段与语义 | `agent/CameraStream.java:128-173`；`bridge.rs:1768-1773` |
+| `CAMERA_PULL` 宿主实现 | **2026-12-06 已实现**：`openwsa camera stream` 启动 ffmpeg dshow 采集（缩放到客机要的尺寸，YUYV rawvideo），数据通道 `CAMERA_PULL` 按 `seq` 交付最新帧；`openwsa camera stop` 同时停宿主采集与客机流。宿主交付帧数/字节数记在 `<run_dir>/data.log`。**客机 Camera2 应用目前看不到 `/dev/video10`**：镜像里 `com.google.emulated.camera.provider.hal.v4l2.apex` 是 multi-install APEX，b13 的 apexd-bootstrap 以 `does not match expected multi-install APEX properties` 跳过它（见[宿主摄像头连续帧验收](../status/2026-12-06-camera-camera-pull-host.md)） | `camera.rs`、`bridge.rs`、`commands.rs`；`agent/CameraStream.java:128-173` |
 | user 变体无串口、开机/DPI 走代理 | **b12 新增**（ADR-0025 要求，启动器+代理工作区） | ADR-0025:25-32；`console.rs:1-7` |

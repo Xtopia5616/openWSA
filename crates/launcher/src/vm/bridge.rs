@@ -337,6 +337,16 @@ pub enum HostCommand {
         height: u32,
         size: u64,
     },
+    /// 客机连续视频流：打开 `/dev/video10` 并持续写帧（`source=host` 时帧由
+    /// 宿主数据通道 `CAMERA_PULL` 提供）。
+    CameraStreamStart {
+        width: u32,
+        height: u32,
+        format: String,
+        fps: u32,
+        source: String,
+    },
+    CameraStreamStop,
     LocationSet {
         fix: super::location::LocationFix,
     },
@@ -374,6 +384,8 @@ impl HostCommand {
             Self::ApkInstall { .. } => "APK_INSTALL",
             Self::FileReceive { .. } => "FILE_RECEIVE",
             Self::CameraFrame { .. } => "CAMERA_FRAME",
+            Self::CameraStreamStart { .. } => "CAMERA_STREAM_START",
+            Self::CameraStreamStop => "CAMERA_STREAM_STOP",
             Self::LocationSet { .. } => "LOCATION_SET",
             Self::LocationClear => "LOCATION_CLEAR",
             Self::Display0Focus => "DISPLAY0_FOCUS",
@@ -422,6 +434,18 @@ impl HostCommand {
                 "{{\"id\":{id},\"op\":\"CAMERA_FRAME\",\"drop_id\":{drop_id},\"name\":{},\"width\":{width},\"height\":{height},\"size\":{size}}}",
                 json_escape(name)
             ),
+            Self::CameraStreamStart {
+                width,
+                height,
+                format,
+                fps,
+                source,
+            } => format!(
+                "{{\"id\":{id},\"op\":\"CAMERA_STREAM_START\",\"width\":{width},\"height\":{height},\"format\":{},\"fps\":{fps},\"source\":{}}}",
+                json_escape(format),
+                json_escape(source)
+            ),
+            Self::CameraStreamStop => format!("{{\"id\":{id},\"op\":\"CAMERA_STREAM_STOP\"}}"),
             Self::LocationSet { fix } => format!(
                 "{{\"id\":{id},\"op\":\"LOCATION_SET\",\"lat\":{:.6},\"lon\":{:.6},\"alt\":{:.2},\"accuracy\":{:.2},\"speed\":{:.2},\"bearing\":{:.2}}}",
                 fix.lat, fix.lon, fix.alt, fix.accuracy, fix.speed, fix.bearing
@@ -522,6 +546,10 @@ pub struct BridgeEnv {
     pub notifier: Option<Arc<Notifier>>,
     pub staged_apk: Mutex<Option<PathBuf>>,
     pub staged_drops: Mutex<(u64, VecDeque<StagedDrop>)>,
+    /// 客机连续视频流（`CAMERA_STREAM_START source=host`）的宿主帧源。
+    /// `CAMERA_PULL` 从这里按需取最新一帧；`CAMERA_STREAM_STOP` 或新一次 START
+    /// 时替换/停止。
+    pub camera_stream: Mutex<Option<super::camera::CameraStreamHandle>>,
 }
 
 impl BridgeEnv {
@@ -541,6 +569,7 @@ impl BridgeEnv {
             notifier,
             staged_apk: Mutex::new(None),
             staged_drops: Mutex::new((0, VecDeque::new())),
+            camera_stream: Mutex::new(None),
         }
     }
 
@@ -1618,6 +1647,9 @@ fn handle_data_connection(
 ) -> io::Result<()> {
     env.log_line("data.log", "connection open");
     let mut reader = BufReader::new(pipe.try_clone()?);
+    // CAMERA_PULL 是 30 fps 级热路径：只记首条与每 300 条，避免 data.log 淹没。
+    let mut camera_pulls: u64 = 0;
+    let mut camera_frames: u64 = 0;
     loop {
         let mut header_line = String::new();
         let n = reader.read_line(&mut header_line)?;
@@ -1626,9 +1658,10 @@ fn handle_data_connection(
             return Ok(());
         }
         let op = extract_json_string(&header_line, "op").unwrap_or_default();
-        // FRAME_POLL 在多窗口下是 30 fps 的热路径，不逐帧记录；其余请求很少，记下来
-        // 才能在“装 APK 卡住”这类问题里区分是客机没发、还是宿主没回。
-        if op != "FRAME_POLL" {
+        // FRAME_POLL 在多窗口下是 30 fps 的热路径，CAMERA_PULL 在摄像头流下是
+        // ~10 fps 的热路径：都不逐条记录，否则 data.log 会被淹没；其余请求很少，
+        // 记下来才能在"装 APK 卡住"这类问题里区分是客机没发、还是宿主没回。
+        if op != "FRAME_POLL" && op != "CAMERA_PULL" {
             env.log_line("data.log", &format!("op {op} {}", header_line.trim()));
         }
         let path_arg = extract_json_string(&header_line, "path").unwrap_or_default();
@@ -1821,6 +1854,54 @@ fn handle_data_connection(
                     };
                     let response = format!("{{\"ok\":true,\"accepted\":{accepted}}}\n");
                     pipe.write_all(response.as_bytes())?;
+                }
+            }
+            "CAMERA_PULL" => {
+                // 客机连续视频流（source=host）：客机带上次拿到的 seq 来拉"更新的帧"，
+                // 宿主回 `{"ok":true,"bytes":N,"seq":S}` + N 字节 YUYV 载荷；没有新帧
+                // 回 bytes:0（客机等 5 ms 再拉，不重发旧帧）。未启动时回错误码
+                // `camera_not_started`，客机按协议计数并在 50 次失败后停流。
+                let seq = extract_json_u64(&header_line, "seq").unwrap_or(0);
+                let wait_ms = extract_json_u64(&header_line, "wait_ms")
+                    .unwrap_or(0)
+                    .min(1_000);
+                camera_pulls += 1;
+                if camera_pulls == 1 || camera_pulls.is_multiple_of(300) {
+                    env.log_line(
+                        "data.log",
+                        &format!("camera pulls={camera_pulls} seq={seq} wait_ms={wait_ms}"),
+                    );
+                }
+                let session = env.camera_stream.lock().unwrap_or_else(|e| e.into_inner());
+                let pulled = match session.as_ref() {
+                    Some(stream) => stream.pull(seq, wait_ms),
+                    None => Err("camera_not_started".to_string()),
+                };
+                drop(session);
+                match pulled {
+                    Ok(Some((frame_seq, payload))) => {
+                        camera_frames += 1;
+                        if camera_frames == 1 || camera_frames.is_multiple_of(150) {
+                            env.log_line(
+                                "data.log",
+                                &format!(
+                                    "camera frames={camera_frames} seq={frame_seq} bytes={}",
+                                    payload.len()
+                                ),
+                            );
+                        }
+                        let resp = format!(
+                            "{{\"ok\":true,\"bytes\":{},\"seq\":{frame_seq}}}\n",
+                            payload.len()
+                        );
+                        pipe.write_all(resp.as_bytes())?;
+                        pipe.write_all(&payload)?;
+                    }
+                    Ok(None) => pipe.write_all(b"{\"ok\":true,\"bytes\":0}\n")?,
+                    Err(err) => {
+                        let resp = format!("{{\"ok\":false,\"error\":{}}}\n", json_escape(&err));
+                        pipe.write_all(resp.as_bytes())?;
+                    }
                 }
             }
             _ => {

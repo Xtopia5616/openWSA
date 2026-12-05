@@ -1,13 +1,26 @@
 //! 宿主摄像头转发（M6）：通过 Windows Media Foundation 枚举视频采集设备，
-//! 并支持通过 5001 数据通道向客机推送静态/实时帧。
+//! 支持 `openwsa camera push` 推送静态帧，也支持客机连续视频流
+//! （`CAMERA_STREAM_START(source=host)` → 数据通道 `CAMERA_PULL`）的实时帧源。
+//!
+//! 实时帧源用 ffmpeg 的 dshow 采集（与视频解码同一条"外部 ffmpeg 子进程"边界，
+//! 见 ADR-0024）：`ffmpeg -f dshow -i video=<设备> -vf scale=W:H -pix_fmt
+//! yuyv422 -f rawvideo pipe:1`。输出尺寸由 `scale` 强制到客机要的 v4l2 尺寸，
+//! 这样客机 `V4l2Sink` 拿到的 YUYV 帧长恰好 `W*H*2`（它按这个长度校验）。
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 use super::bridge::json_escape;
+use super::video_ffmpeg::resolve_ffmpeg;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CameraDeviceInfo {
@@ -256,6 +269,288 @@ pub fn devices_to_json(devices: &[CameraDeviceInfo]) -> String {
     format!("[{}]", items.join(","))
 }
 
+// ---------------------------------------------------------------------------
+// 连续帧源：客机 `CAMERA_STREAM_START(source=host)` 时由数据通道 `CAMERA_PULL`
+// 按需取"比客机 seq 新"的最新一帧。
+// ---------------------------------------------------------------------------
+
+/// 抓流的配置。`width`/`height` 是**输出**尺寸（不是摄像头原生分辨率）：
+/// 原生格式/分辨率不合用时由 ffmpeg 的 `scale` 滤镜转成 YUYV 的 W×H。
+#[derive(Clone, Debug)]
+pub struct CameraStreamConfig {
+    pub device: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+impl CameraStreamConfig {
+    pub fn frame_bytes(&self) -> usize {
+        (self.width as usize) * (self.height as usize) * 2
+    }
+}
+
+struct LatestFrame {
+    seq: u64,
+    data: Vec<u8>,
+}
+
+struct StreamState {
+    latest: Mutex<LatestFrame>,
+    ready: Condvar,
+    stop: AtomicBool,
+    error: Mutex<Option<String>>,
+    child: Mutex<Option<Child>>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl StreamState {
+    fn first_error(&self) -> Option<String> {
+        self.error.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn latest_seq(&self) -> u64 {
+        self.latest.lock().unwrap_or_else(|e| e.into_inner()).seq
+    }
+}
+
+/// 一个正在运行的摄像头帧源。`pull()` 取帧，`stop()`/Drop 结束采集。
+pub struct CameraStreamHandle {
+    state: Arc<StreamState>,
+}
+
+impl CameraStreamHandle {
+    fn from_reader(
+        mut reader: impl Read + Send + 'static,
+        frame_bytes: usize,
+        child: Option<Child>,
+        stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    ) -> Self {
+        let state = Arc::new(StreamState {
+            latest: Mutex::new(LatestFrame {
+                seq: 0,
+                data: Vec::new(),
+            }),
+            ready: Condvar::new(),
+            stop: AtomicBool::new(false),
+            error: Mutex::new(None),
+            child: Mutex::new(child),
+            stderr_tail,
+        });
+        let thread_state = Arc::clone(&state);
+        std::thread::Builder::new()
+            .name("openwsa-camera-capture".into())
+            .spawn(move || {
+                let mut scratch = vec![0u8; frame_bytes];
+                loop {
+                    if thread_state.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match reader.read_exact(&mut scratch) {
+                        Ok(()) => {
+                            {
+                                let mut latest = thread_state
+                                    .latest
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                latest.seq += 1;
+                                latest.data.clear();
+                                latest.data.extend_from_slice(&scratch);
+                            }
+                            thread_state.ready.notify_all();
+                        }
+                        Err(err) => {
+                            if !thread_state.stop.load(Ordering::Relaxed) {
+                                let tail = thread_state
+                                    .stderr_tail
+                                    .lock()
+                                    .map(|lines| {
+                                        lines.iter().cloned().collect::<Vec<_>>().join(" | ")
+                                    })
+                                    .unwrap_or_default();
+                                let message = if tail.is_empty() {
+                                    format!("摄像头采集中断: {err}")
+                                } else {
+                                    format!("摄像头采集中断: {err}: {tail}")
+                                };
+                                *thread_state.error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(message);
+                                thread_state.ready.notify_all();
+                            }
+                            return;
+                        }
+                    }
+                }
+            })
+            .expect("无法创建摄像头采集线程");
+        Self { state }
+    }
+
+    /// 取比 `after_seq` 新的一帧，最多等 `wait_ms`（上限 1 s，与客机 `wait_ms`
+    /// 的用法一致：30 fps 约 66 ms）。帧是"取走"的——同一个帧不会发给两次
+    /// `CAMERA_PULL`；客机慢时直接跳到最新帧，不补帧。流结束/采集失败返回错误，
+    /// 客机据此计数并在 50 次失败后停流。
+    pub fn pull(&self, after_seq: u64, wait_ms: u64) -> Result<Option<(u64, Vec<u8>)>, String> {
+        let deadline = Instant::now() + Duration::from_millis(wait_ms.min(1000));
+        loop {
+            if let Some(err) = self.state.first_error() {
+                return Err(err);
+            }
+            {
+                let mut latest = self.state.latest.lock().unwrap_or_else(|e| e.into_inner());
+                if latest.seq > after_seq && !latest.data.is_empty() {
+                    let seq = latest.seq;
+                    let data = std::mem::take(&mut latest.data);
+                    return Ok(Some((seq, data)));
+                }
+            }
+            if self.state.stop.load(Ordering::Relaxed) {
+                return Err("摄像头流已停止".to_string());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            let guard = self.state.latest.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self.state.ready.wait_timeout(guard, remaining);
+        }
+    }
+
+    /// 等第一帧（启动校验用）；`CAMERA_STREAM_START` 在拿到它之前不回报成功，
+    /// 否则设备名写错/被占用时 CLI 会误报 ok。
+    pub fn wait_first_frame(&self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(err) = self.state.first_error() {
+                return Err(err);
+            }
+            if self.state.latest_seq() > 0 {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(
+                    "摄像头 3 秒内没有出帧（设备被占用、设备名不对或格式不支持）".to_string(),
+                );
+            }
+            let guard = self.state.latest.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self
+                .state
+                .ready
+                .wait_timeout(guard, remaining.min(Duration::from_millis(50)));
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.state.stop.store(true, Ordering::Relaxed);
+        if let Some(mut child) = self
+            .state
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.state.ready.notify_all();
+    }
+}
+
+impl Drop for CameraStreamHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// 启动摄像头连续帧源（ffmpeg dshow → rawvideo yuyv422 管道）。
+///
+/// 返回时只保证进程已启动；用 [`CameraStreamHandle::wait_first_frame`] 等首帧。
+pub fn start_camera_stream(cfg: &CameraStreamConfig) -> Result<CameraStreamHandle, String> {
+    if cfg.width < 16 || cfg.height < 16 || cfg.width > 4096 || cfg.height > 4096 {
+        return Err(format!(
+            "摄像头流尺寸不合法: {}x{}（要求 16..=4096）",
+            cfg.width, cfg.height
+        ));
+    }
+    let ffmpeg = resolve_ffmpeg().ok_or_else(|| {
+        "没有找到 ffmpeg：摄像头连续帧用 ffmpeg 的 dshow 采集（设置 OPENWSA_FFMPEG 或放进 PATH）"
+            .to_string()
+    })?;
+    let device = match cfg.device.as_deref() {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ => {
+            let devices = enumerate_cameras()?;
+            devices
+                .into_iter()
+                .next()
+                .map(|d| d.name)
+                .ok_or_else(|| "本机没有可用的摄像头".to_string())?
+        }
+    };
+    let scale = format!("scale={}:{}", cfg.width, cfg.height);
+    let mut command = Command::new(&ffmpeg);
+    command
+        .args([
+            "-hide_banner",
+            "-nostats",
+            "-loglevel",
+            "error",
+            "-f",
+            "dshow",
+            "-i",
+        ])
+        .arg(format!("video={device}"))
+        .args([
+            "-vf",
+            &scale,
+            "-pix_fmt",
+            "yuyv422",
+            "-an",
+            "-sn",
+            "-dn",
+            "-r",
+            &cfg.fps.to_string(),
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    eprintln!("camera capture: {command:?}");
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("启动 ffmpeg 抓摄像头（{device}）失败: {e}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ffmpeg 没有 stdout".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "ffmpeg 没有 stderr".to_string())?;
+    let tail = Arc::new(Mutex::new(VecDeque::new()));
+    let tail_reader = Arc::clone(&tail);
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            if let Ok(mut lines) = tail_reader.lock() {
+                if lines.len() >= 8 {
+                    lines.pop_front();
+                }
+                lines.push_back(line);
+            }
+        }
+    });
+    Ok(CameraStreamHandle::from_reader(
+        stdout,
+        cfg.frame_bytes(),
+        Some(child),
+        tail,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,5 +568,144 @@ mod tests {
         // 本机可能有摄像头也可能没有，但 Media Foundation 初始化与枚举必须安全返回而不崩溃。
         let res = enumerate_cameras();
         assert!(res.is_ok(), "enumerate_cameras failed: {:?}", res.err());
+    }
+
+    /// 测试用帧源：按 `Read` 语义从通道取帧，模拟摄像头 stdout 的节奏。
+    struct ChannelReader {
+        rx: std::sync::mpsc::Receiver<Vec<u8>>,
+        pending: Vec<u8>,
+        offset: usize,
+    }
+
+    impl Read for ChannelReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.offset >= self.pending.len() {
+                match self.rx.recv() {
+                    Ok(frame) => {
+                        self.pending = frame;
+                        self.offset = 0;
+                    }
+                    Err(_) => return Ok(0),
+                }
+            }
+            let n = (self.pending.len() - self.offset).min(buf.len());
+            buf[..n].copy_from_slice(&self.pending[self.offset..self.offset + n]);
+            self.offset += n;
+            Ok(n)
+        }
+    }
+
+    fn fake_stream(frame_bytes: usize) -> (std::sync::mpsc::Sender<Vec<u8>>, CameraStreamHandle) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = ChannelReader {
+            rx,
+            pending: Vec::new(),
+            offset: 0,
+        };
+        let handle = CameraStreamHandle::from_reader(
+            reader,
+            frame_bytes,
+            None,
+            Arc::new(Mutex::new(VecDeque::new())),
+        );
+        (tx, handle)
+    }
+
+    #[test]
+    fn camera_pull_serves_only_newer_frames_and_latest_wins() {
+        const FRAME: usize = 4 * 2 * 2; // 4x2 YUYV
+        let (tx, mut handle) = fake_stream(FRAME);
+
+        let frame1: Vec<u8> = (0..FRAME as u8).collect();
+        tx.send(frame1.clone()).unwrap();
+        handle
+            .wait_first_frame(Duration::from_secs(2))
+            .expect("第一帧应就绪");
+        let (seq, data) = handle.pull(0, 100).expect("pull").expect("应有新帧");
+        assert_eq!(data, frame1);
+        assert_eq!(seq, 1);
+
+        // 没有更新的帧：等到超时返回空，而不是重发上一帧。
+        let started = Instant::now();
+        assert!(handle.pull(1, 60).expect("pull").is_none());
+        assert!(started.elapsed() >= Duration::from_millis(40));
+
+        // 客机慢时直接跳到最新帧（不补帧），seq 单调递增。采集线程与 pull 并发：
+        // 第二次 pull 可能先拿到 frame2、下一次才拿到 frame3，两种都不算错。
+        let frame2: Vec<u8> = (100..100 + FRAME as u8).collect();
+        let frame3: Vec<u8> = (0..FRAME).map(|i| i as u8 ^ 0x5a).collect();
+        tx.send(frame2.clone()).unwrap();
+        tx.send(frame3.clone()).unwrap();
+        let (mut seq, mut data) = handle.pull(1, 500).expect("pull").expect("应有新帧");
+        assert!((seq == 2 && data == frame2) || (seq == 3 && data == frame3));
+        while seq < 3 {
+            let (next_seq, next_data) = handle.pull(seq, 500).expect("pull").expect("应有新帧");
+            assert_eq!(next_seq, seq + 1);
+            seq = next_seq;
+            data = next_data;
+        }
+        assert_eq!(seq, 3);
+        assert_eq!(data, frame3);
+
+        // 采集端断开：pull 报错（客机据此计数，50 次后停流）。
+        drop(tx);
+        let err = loop {
+            match handle.pull(3, 200) {
+                Ok(Some(_)) => continue,
+                Ok(None) => continue,
+                Err(err) => break err,
+            }
+        };
+        assert!(err.contains("摄像头采集中断"), "{err}");
+        handle.stop();
+    }
+
+    #[test]
+    fn camera_stream_start_fails_loudly_when_the_source_exits() {
+        // 读端立即 EOF：等价于 ffmpeg 启动失败（设备名错/被占用），
+        // wait_first_frame 必须把 stderr 尾巴带出来，而不是一直等到超时。
+        let reader = std::io::Cursor::new(Vec::<u8>::new());
+        let mut tail = VecDeque::new();
+        tail.push_back("Could not find video device with name [nope]".to_string());
+        let handle = CameraStreamHandle::from_reader(reader, 64, None, Arc::new(Mutex::new(tail)));
+        let err = handle
+            .wait_first_frame(Duration::from_secs(2))
+            .expect_err("应报采集失败");
+        assert!(err.contains("Could not find video device"), "{err}");
+    }
+
+    #[test]
+    fn captures_real_camera_when_available() {
+        // 参考机上有实体摄像头时做一次真实采集；没有 ffmpeg/摄像头/设备被占用就跳过，
+        // 不让 CI 因环境差异挂掉。
+        let Ok(devices) = enumerate_cameras() else {
+            eprintln!("跳过：Media Foundation 不可用");
+            return;
+        };
+        if devices.is_empty() {
+            eprintln!("跳过：本机没有摄像头");
+            return;
+        }
+        let cfg = CameraStreamConfig {
+            device: None,
+            width: 320,
+            height: 240,
+            fps: 30,
+        };
+        let Ok(mut handle) = start_camera_stream(&cfg) else {
+            eprintln!("跳过：ffmpeg dshow 抓流启动失败");
+            return;
+        };
+        if let Err(err) = handle.wait_first_frame(Duration::from_secs(6)) {
+            eprintln!("跳过：摄像头没有出帧（{}）", err);
+            handle.stop();
+            return;
+        }
+        let frame = handle
+            .pull(0, 2_000)
+            .expect("pull")
+            .expect("wait_first_frame 之后应能取到帧");
+        assert_eq!(frame.1.len(), cfg.frame_bytes());
+        handle.stop();
     }
 }

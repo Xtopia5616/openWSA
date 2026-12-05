@@ -211,7 +211,21 @@ pub struct LocationConfig {
 #[derive(Clone, Debug)]
 pub enum CameraAction {
     List,
-    Push { image: Option<PathBuf> },
+    Push {
+        image: Option<PathBuf>,
+    },
+    /// `camera stream`：让运行中的实例开始把宿主摄像头推成客机的连续视频流
+    /// （客机 `CAMERA_STREAM_START` + 宿主 `CAMERA_PULL`）。
+    Stream {
+        device: Option<String>,
+        width: u32,
+        height: u32,
+        fps: u32,
+        format: String,
+        source: String,
+    },
+    /// `camera stop`：停止连续视频流并关闭客机 `/dev/video10`。
+    Stop,
 }
 
 #[derive(Clone, Debug)]
@@ -1503,6 +1517,63 @@ pub fn camera(cfg: CameraConfig) -> ExitCode {
                 }
                 Err(err) => {
                     eprintln!("openwsa camera push 失败：{err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        CameraAction::Stream {
+            device,
+            width,
+            height,
+            fps,
+            format,
+            source,
+        } => {
+            let pipe = match resolve_command_pipe_or_exit(
+                cfg.command_pipe,
+                cfg.log_dir.as_deref(),
+                "camera",
+            ) {
+                Ok(p) => p,
+                Err(code) => return code,
+            };
+            let req = format!(
+                "{{\"op\":\"CAMERA_STREAM_START\",\"width\":{width},\"height\":{height},\"fps\":{fps},\"format\":{},\"source\":{}{}}}",
+                bridge::json_escape(&format),
+                bridge::json_escape(&source),
+                device
+                    .as_deref()
+                    .filter(|d| !d.is_empty())
+                    .map(|d| format!(",\"device\":{}", bridge::json_escape(d)))
+                    .unwrap_or_default()
+            );
+            match commands::send_request(&pipe, &req) {
+                Ok(resp) => {
+                    println!("{resp}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("openwsa camera stream 失败：{err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        CameraAction::Stop => {
+            let pipe = match resolve_command_pipe_or_exit(
+                cfg.command_pipe,
+                cfg.log_dir.as_deref(),
+                "camera",
+            ) {
+                Ok(p) => p,
+                Err(code) => return code,
+            };
+            match commands::send_request(&pipe, "{\"op\":\"CAMERA_STREAM_STOP\"}") {
+                Ok(resp) => {
+                    println!("{resp}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("openwsa camera stop 失败：{err}");
                     ExitCode::from(1)
                 }
             }
