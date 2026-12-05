@@ -44,8 +44,8 @@ DefineParam(mActualInputDelay, C2_PARAMKEY_INPUT_DELAY)
 
 - 构建机上已经没有 AOSP 树：实例 `i-6wefrbu40sgfbfoxhtga` 与它的数据盘都已释放（`DescribeInstances`/`DescribeDisks` 在 ap-northeast-1 返回空，账号里只剩 cn-beijing 一台无关的小实例）。重新拉一套 AOSP 17 + 编译不是本轮的代价。
 - APEX 必须签名才能装：`pm install --apex` 会校验 APEX 签名与 payload 的 vbmeta，不能只换 `.so`。
-- 本地重打包在原理上可行，工具也齐（从 b12 的 `super.img` 解出 system 的 EROFS，取 `com.android.media.swcodec.apex`，`deapexer` 解 payload 的 ext4，换 `.so`，`avbtool` 重算 hash tree，`apksigner` 用仓库里已有的 testkey 重签 APEX），但这是一次性交付、不是可复现流水线，且 `user` 变体没有 shell，下发还得靠代理。本轮没有继续做。
-- 结论：改动就位，等下一次能出镜像或 APEX 时验证；验证点看 logcat 里 `CCodecConfig` 的 `input.delay.value` 是否变成 8、HEVC 是否 `fallback=false` 且解出全部帧。
+- 本地重打包能拼出 APEX，但装不上，见§七：APEX 的签名证书是构建期按模块名生成的（`CN=com.android.media.swcodec`），不是平台 testkey，私钥随构建机一起没了。
+- 结论：改动就位，等下一次能出镜像时验证；运行期验证用§七的 bind-mount 方式做过了，机制本身是通的。
 
 ## 五、宿主临时策略（同日落地）
 
@@ -62,3 +62,30 @@ DefineParam(mActualInputDelay, C2_PARAMKEY_INPUT_DELAY)
 宿主把输出帧按**提交顺序**配给工作项（`pending_pts` 队列），而 ffmpeg 按**显示顺序**输出。实测：喂 6 个访问单元，出来的第 2 帧是整片的显示序第 1 帧（B 帧），不是解码序第 2 帧。所以带 B 帧的码流交付的 `pts_us` 是解码序的，非单调——播放器上表现为抖动/音画不同步，验收的 `monotonic` 判据也会挂。这条与槽位修复无关，对 AVC-with-B 帧同样成立。
 
 修法方向（都在宿主侧，不需要镜像）：解析 HEVC 的 POC（SPS 的 `log2_max_pic_order_cnt_lsb` + slice header）按显示序排 `pts_us`；或者用第二路 `-f framecrc` 拿到每个输出帧的源包序号再映射；或者把码流塞进带 pts 的容器喂 ffmpeg。第一种最稳，但要一个小的位流解析器加测试。
+
+## 七、运行期验证与 APEX 交付的结论（2026-12-05 晚）
+
+构建机没了之后，用**二进制补丁 + 运行期 bind mount** 在真实镜像上验了一遍：
+
+- 环境：b13 `userdebug` 的 dist zip 重新 `assemble_cvd` + `prepare-whp.py` 导出，WHP、`--gpu 2d`、2 vCPU / 3 GB。
+- 做法：构建期没有 AOSP 树，所以没有重编 `.so`；把 b12 那份 `libcodec2_soft_openwsa_hevcdec.so` 在 `0xf6ec` 的 5 字节 `call noInputLatency` 就地改成 5 字节 NOP（这是整个修复唯一要改的调用点）。补丁过的 `.so` 放进一块 8 MB 的 ext4 探针盘，用 `--block` 挂进客机，`mount --bind` 覆盖 `/apex/com.android.media.swcodec/lib64/libcodec2_soft_openwsa_hevcdec.so`（`sha256sum` 前后都是补丁文件的 `54497d7e…`），`kill -9` 掉旧 `media.swcodec` 后跑 `videotest`。
+- 结果（`.artifacts/accept-hevc-fix4/`，`logcat.log` 的 `OpenWsaVideoTest: codec=` 行）：
+
+| 编码 | 组件 | 帧数 | 首帧 CRC | fallback | monotonic |
+|---|---|---|---|---|---|
+| AVC | `c2.openwsa.avc.decoder` | 60 | `19cf45c8` | false | true |
+| HEVC | `c2.openwsa.hevc.decoder` | **8** | **`07531065`** | **false** | **false** |
+| VP9 | `c2.openwsa.vp9.decoder` | 30 | `cd8beebb` | false | true |
+| AV1 | `c2.openwsa.av1.decoder` | 30 | `d384a351` | false | true |
+
+HEVC 第一次真正走宿主组件解出帧，首帧 CRC 与系统软解基线（`07531065`）一致，说明解码本身是对的；槽位从 4 提到 12 解决了"4 个访问单元就双方互等"的死锁。
+
+**还剩两个宿主侧缺陷**（都不是镜像/槽位的事）：
+
+1. **只出 8 帧**：12 个槽位正好被填满，宿主侧 12 帧队列 + 4 帧读线程通道填满后，`VIDEO_SUBMIT` 阻塞在写 ffmpeg 的 stdin 上；客机在 submit 返回前无法 poll，于是"输入不流动 → 不解码 → 不出帧 → 不还输入缓冲"再次互等（8 = 12 - 5 + 1，正好是槽位数减解码器首帧延迟）。修法：宿主把 submit 改成非阻塞（自己排队，写管道间隙继续 poll 并回帧），或让组件在 submit 期间也能 poll。
+2. **`monotonic=false`**：§六的显示序/提交序错位，HEVC 带 B 帧必然踩到。
+
+**APEX 交付不可行**：`apksigner verify --print-certs` 显示这个 APEX 的签名证书是 `CN=com.android.media.swcodec, OU=Android, O=Android`（不是平台 testkey），payload 的 vbmeta 也由同一把构建期生成的密钥签（`avbtool info_image` 的 `Public key (sha1): 7d3d3fc4…`、`Prop: apex.key -> com.android.media.swcodec`）。`apexd` 的更新校验要求新 APEX 与已装的同钥（`apex_file.cpp` 的 `GetBundledPublicKey` 校验 payload、`apexd.cpp:965` 用 `ApexFileRepository::GetPublicKey(manifest.name())` 比对），AOSP 公开的 testkey 里没有这一把。所以本地重打包的 APEX 装不上；能装的只有同一把私钥签的包，而私钥在构建机上。
+
+结论：**组件修复成立且已验证；交付要么重出镜像（改动已在仓库），要么在 userdebug 上用这条 bind-mount 路径做实验**。`user` 变体没有 shell 也没有 root，不适用。
+
