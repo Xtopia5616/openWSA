@@ -156,3 +156,28 @@ HEVC 第一次真正走宿主组件解出帧，首帧 CRC 与系统软解基线�
 重打包脚本留在 `.work/apex-rebuild/`（不入库）。
 
 
+
+## 十一、待修：两个宿主侧缺陷的记录（2026-12-05，暂不动代码）
+
+交付链路已完成（组件修复 + APEX 可安装/可激活/重启保持），但 HEVC 真正可用还差两处，都在宿主侧、都不需要动镜像：
+
+### 1. HEVC 只解出 8 帧就停
+
+- 现象：`frames=8`，首帧 `first_frame_ms≈2516`、CRC `07531065` 正确，之后不再出帧直到应用超时（AVC/VP9/AV1 分别 60/30/30 帧正常）。
+- 机理：组件报 `input.delay=8` 后框架给 12 个输入槽；12 个访问单元喂满后，宿主侧 12 帧输出队列 + 4 帧读线程通道（`video_ffmpeg.rs` 的 `sync_channel(4)`）被填满，`VIDEO_SUBMIT` 阻塞在写 ffmpeg 的 stdin 上；客机在 submit 返回之前不会 poll（`process()` 里 poll 在 submit 之后），于是"输入不流动 → 不解码 → 不出帧 → 不还输入缓冲"再次互等。8 = 12 槽 − 5（解码器首帧延迟）+ 1。
+- 修法（宿主侧，二选一）：
+  1. `VIDEO_SUBMIT` 改成非阻塞：访问单元先进宿主自己的队列，由写线程分块写 stdin，写的同时继续 poll 并把帧回给客机；队列有界、满了才回 `{"ok":false,"error":"busy"}`（组件已有重试逻辑）。
+  2. 或者把"读线程通道 + 帧队列"与输入写解耦（单独线程写 stdin，reader 一直排空），并让 `VIDEO_POLL` 有帧就立即返回；组件侧不动。
+- 判据：同一 `videotest` 下 HEVC `frames` 达到 30、`fallback=false`、首帧 CRC 不变。
+
+### 2. `monotonic=false`（pts 与显示顺序错位）
+
+- 现象：HEVC 交付的 `pts_us` 非单调；AVC/VP9/AV1 单调（这些片源无 B 帧或宿主的输出顺序恰好与提交序一致）。
+- 机理：宿主按提交顺序把输出帧配给工作项（`video.rs` 的 `pending_pts` FIFO），而 ffmpeg 按**显示顺序**输出；HEVC 有 B 帧（实测喂 6 个访问单元，第 2 个输出是整片的显示序第 1 帧），于是显示序的画面被贴上解码序的时间戳。对 AVC-with-B 帧同样成立，是宿主桥的独立缺陷。
+- 修法（宿主侧）：
+  1. 解析 HEVC 的 POC（SPS 的 `log2_max_pic_order_cnt_lsb` + slice header 的 `pic_order_cnt_lsb`，按 GOP 排序）把 `pending_pts` 按显示序重排——最稳，但要一个小的位流解析器加测试；
+  2. 或用第二路 `-f framecrc` 拿到每个输出帧的源包序号再映射（Windows 下多一路管道较麻烦）；
+  3. 或把码流封进带 pts 的容器喂 ffmpeg（NUT/TS 解析成本高）。
+- 判据：HEVC `monotonic=true`，且首帧 CRC 仍为 `07531065`。
+
+两处都改完后，HEVC 才算"连续可播"。当前状态与证据：`.artifacts/accept-hevc-clean1`（安装/激活）、`.artifacts/accept-hevc-clean2`（重启后 videotest）、`.artifacts/accept-hevc-apex26`（同一缺陷在更早的候选包上复现）。
