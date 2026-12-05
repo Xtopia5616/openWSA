@@ -272,7 +272,12 @@ def start_netshell(con: "Console", host_ip: str, timeout: float = 240.0) -> NetS
     """
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    listener.bind((host_ip, 0))
+    # `host_ip` 是客机侧要连的地址（crosvm slirp 下是 10.0.2.2），不是宿主的本地地址：
+    # 直接 bind 它会得到 WinError 10049。宿主侧监听所有网卡，客机仍连 host_ip。
+    try:
+        listener.bind(("", 0))
+    except OSError:
+        listener.bind((host_ip, 0))
     listener.listen(4)
     port = listener.getsockname()[1]
     # 整段放后台：ttyS0 上的 console shell 立刻回到提示符，重发这一行也无害。
