@@ -105,15 +105,13 @@ pub fn available_accels(ffmpeg: &Path) -> Vec<String> {
 /// 把 `auto` 解析成具体加速器；没有硬件加速时退 `None`。
 pub fn resolve_accel(ffmpeg: &Path, requested: HwAccel) -> HwAccel {
     match requested {
+        // 默认走 ffmpeg 软件解码：QSV/D3D11 能在这台机器上解文件，但在 vsock 流式路径上
+        // 首帧要攒更多访问单元（硬件解码器的输出延迟更大），客机输入池喂满后双方互等，
+        // 四个组件会一起回退系统软解（2026-12-05 实测）。验收与日常默认都用软件；
+        // 需要硬件时用 OPENWSA_VIDEO_HWACCEL=qsv（或 d3d11va）显式指定。
         HwAccel::Auto => {
-            let available = available_accels(ffmpeg);
-            if available.iter().any(|a| a == "qsv") {
-                HwAccel::Qsv
-            } else if available.iter().any(|a| a == "d3d11va") {
-                HwAccel::D3d11va
-            } else {
-                HwAccel::None
-            }
+            let _ = ffmpeg;
+            HwAccel::None
         }
         other => other,
     }
