@@ -144,6 +144,7 @@
 - **像素与裁剪**：宿主只回 NV12。解码器给出的高度可能按 16 对齐（1080p 为 1088），组件按 Codec2 的 `C2StreamPictureSizeInfo` 把多余的行裁掉，再按 `stride` 逐行拷进 `C2GraphicBlock`。
 - **CSD 与输入归一化**：真实播放器经 MediaCodec 交付的是 avcC/hvcC 配置记录 + 长度前缀的 NAL，客机组件先把它们归一化成 Annex-B（参数集加起始码、每个 NAL 前加 `00 00 00 01`）再提交，所以宿主 `-f h264|hevc` 永远只看到 Annex-B；已经是 Annex-B 的输入原样通过。`avc`/`hevc` 把归一化后的 CSD 缓存后附到首个访问单元前；`vp9` 丢弃 CSD；`av1` 把 CSD 原样（通常是 av1C，首字节 `0x81`）附到首个访问单元前，宿主剥掉 4 字节 av1C 头、把其后的配置 OBU 与访问单元一起写进 IVF 帧。`VIDEO_CONFIGURE` 的 `csd_base64` 仍可选，两者都没有时宿主在第一个 `VIDEO_SUBMIT` 的载荷里自己找。
 - **错误与回退**：连接失败、`VIDEO_CONFIGURE` 失败或连续 5 秒取不到帧时，组件把这一路标记为不可用并返回 `C2_NOT_FOUND`；宿主侧只影响这条连接，不重启 VM。宿主日志写 `<run_dir>/video.log`（`configure codec=avc hardware=… backend=…`）。
+- **HEVC 默认不接**：冻结镜像的客机组件只拿到 4 个输入槽位，而宿主 ffmpeg 的 HEVC 解码器要 5 个访问单元才吐第一帧，组件收满 4 个后既不出帧也不报错（播放器会一直等）。所以宿主对 `hevc` 的 `VIDEO_CONFIGURE` 默认回 `{"ok":false,"error":"hevc declined: …"}`，组件在 init 时返回 `C2_NOT_FOUND`，应用立刻落到 `c2.android.hevc.decoder`；装了客机组件修好的镜像/APEX 之后用 `OPENWSA_VIDEO_HEVC=1` 打开。根因与验证见[HEVC 输入槽位](../status/2026-12-05-hevc-input-slots.md)。
 - **后端**：`auto` 有 ffmpeg 就用 ffmpeg（可硬解），否则退 Media Foundation（[ADR-0024](../adr/0024-ffmpeg-video-backend.md)）。参考机上 MF 只有软解且软解在 EOS 前不出帧，所以**流式播放必须走 ffmpeg 后端**；`hardware:true` 表示 ffmpeg 用了 qsv/d3d11va。ffmpeg 的输出尺寸按显示尺寸（1080p 为 1080，不补 1088），时间戳取自已提交的 `pts_us` 升序队列。
 
 ## 4. 客机组件

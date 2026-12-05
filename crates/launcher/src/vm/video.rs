@@ -207,6 +207,29 @@ fn no_ffmpeg_error() -> String {
     "没有找到 ffmpeg：设置 OPENWSA_FFMPEG、放到 openwsa.exe 同目录或加进 PATH".to_string()
 }
 
+/// b12 冻结镜像的客机组件只拿到 4 个输入槽位（`CCodecBufferChannel::start` 的
+/// `inputDelay + pipelineDelay + kSmoothnessFactor`，镜像里 `input.delay` 被
+/// `noInputLatency()` 钉成 0），而宿主 ffmpeg 的 HEVC 解码器要攒够 5 个访问单元才吐第一帧。
+/// 组件收下 4 个访问单元后既不出帧也不报错，播放器就一直等（黑屏）；只有像 videotest 那样
+/// 自己换候选解码器的应用才会回退。
+const HEVC_DECLINED: &str = "hevc declined: this image allocates 4 input slots, the host decoder needs 5 access units for the first frame; set OPENWSA_VIDEO_HEVC=1 for an image with the component fix";
+
+/// 宿主是否把 HEVC 交给本机解码。默认关闭：组件在 init 时拿到 `ok:false` 会返回
+/// C2_NOT_FOUND，应用立刻落到 `c2.android.hevc.decoder`，HEVC 至少能正常播放。
+/// 换了客机组件报 8（框架给 12 个槽位）的镜像/APEX 之后用 `OPENWSA_VIDEO_HEVC=1` 打开。
+fn hevc_host_decode_enabled() -> bool {
+    std::env::var("OPENWSA_VIDEO_HEVC")
+        .map(|value| env_flag_is_on(&value))
+        .unwrap_or(false)
+}
+
+fn env_flag_is_on(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "on" | "true" | "yes"
+    )
+}
+
 #[derive(Clone, Debug)]
 pub struct VideoFrame {
     pub pts_us: i64,
@@ -1057,6 +1080,15 @@ pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io:
                     write_json(pipe, "{\"ok\":false,\"error\":\"bad_codec\"}")?;
                     continue;
                 };
+                // 冻结镜像的 4 个输入槽位接不住宿主 HEVC 的首帧延迟，见 HEVC_DECLINED。
+                if codec == VideoCodec::Hevc && !hevc_host_decode_enabled() {
+                    env.log_line("video.log", HEVC_DECLINED);
+                    write_json(
+                        pipe,
+                        &format!("{{\"ok\":false,\"error\":{}}}", json_escape(HEVC_DECLINED)),
+                    )?;
+                    continue;
+                }
                 let backend = extract_json_string(&line, "backend")
                     .and_then(|value| VideoBackend::parse(&value))
                     .unwrap_or(VideoBackend::Auto);
@@ -2379,6 +2411,16 @@ mod tests {
         assert!(!VideoCodec::Hevc.is_ivf());
         assert!(VideoCodec::Vp9.is_ivf());
         assert!(VideoCodec::Av1.is_ivf());
+    }
+
+    #[test]
+    fn hevc_policy_flag_parsing() {
+        for value in ["1", "on", "ON", "true", " yes "] {
+            assert!(env_flag_is_on(value), "{value}");
+        }
+        for value in ["0", "off", "", "no", "disabled"] {
+            assert!(!env_flag_is_on(value), "{value}");
+        }
     }
 
     #[test]
