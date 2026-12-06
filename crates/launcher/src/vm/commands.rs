@@ -369,11 +369,12 @@ fn handle_command_request(line: &str, state: &Mutex<BridgeState>, env: &BridgeEn
             if source != "host" && source != "test" {
                 return error_response(&format!("bad_source:{source}"));
             }
-            // 客机 V4l2Sink 只认 yuyv/mjpg；host 源目前只产出 YUYV（ffmpeg rawvideo
-            // 管道），mjpg 只对客机自带的 test 源有意义。
-            if format != "yuyv" {
-                return error_response(&format!("host_source_requires_yuyv:{format}"));
-            }
+            // 客机 V4l2Sink 只认 yuyv/mjpg；镜像里的 V4L2 外接摄像头 HAL 只接受
+            // MJPEG（YUYV 会被 ExternalCameraDevice 过滤掉），所以 host 源两种都产出。
+            let payload = match super::camera::CameraFormat::parse(&format) {
+                Some(payload) => payload,
+                None => return error_response(&format!("bad_format:{format}")),
+            };
             let device = bridge::extract_json_string(line, "device").filter(|d| !d.is_empty());
             // 先停掉旧流（客机语义是"已在运行则按新参数重启"）。
             if let Some(mut old) = env
@@ -390,6 +391,7 @@ fn handle_command_request(line: &str, state: &Mutex<BridgeState>, env: &BridgeEn
                     width,
                     height,
                     fps,
+                    format: payload,
                 };
                 let mut stream = match super::camera::start_camera_stream(&cfg) {
                     Ok(stream) => stream,
@@ -665,20 +667,17 @@ mod tests {
     }
 
     #[test]
-    fn camera_stream_rejects_ffmpeg_unfriendly_source_and_format() {
-        // host 源只产出 YUYV；mjpg 只有客机 test 源有意义。错误要在下发命令前返回，
-        // 免得客机已开节点、宿主却供不出帧。
+    fn camera_stream_rejects_unknown_format_and_source() {
+        // 格式只认 yuyv/mjpg（客机 V4l2Sink 的两种），源只认 host/test。
+        // 错误要在下发命令前返回，免得客机已开节点、宿主却供不出帧。
         let env = BridgeEnv::for_tests(false);
         let state = Mutex::new(BridgeState::default());
         let bad_format = handle_command_request(
-            "{\"op\":\"CAMERA_STREAM_START\",\"format\":\"mjpg\",\"source\":\"host\"}\n",
+            "{\"op\":\"CAMERA_STREAM_START\",\"format\":\"nv12\",\"source\":\"test\"}\n",
             &state,
             &env,
         );
-        assert!(
-            bad_format.contains("host_source_requires_yuyv"),
-            "{bad_format}"
-        );
+        assert!(bad_format.contains("bad_format"), "{bad_format}");
         let bad_source = handle_command_request(
             "{\"op\":\"CAMERA_STREAM_START\",\"format\":\"yuyv\",\"source\":\"camera\"}\n",
             &state,

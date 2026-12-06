@@ -39,7 +39,7 @@
 | 客机节点 | **通过**。`/dev/video10` = `crw-rw-rw- system camera`（b13 镜像的 DAC 修复生效） |
 | 采集失败计数 | **0**。`data.log` 无 `camera_not_started`/采集中断；客机日志无 `camera pull failing` |
 
-## 四、还剩镜像侧一件事：Camera2 应用看不到 `/dev/video10`
+## 四、镜像侧的边界（后续已查明，见下一份记录）
 
 验收同时暴露了一个**与宿主无关的镜像缺口**：b13 启动时 `apexd-bootstrap` 跳过了外接摄像头 provider 的 APEX：
 
@@ -49,12 +49,9 @@ apexd-bootstrap: Skipping APEX at path .../com.google.emulated.camera.provider.h
                  because it does not match expected multi-install APEX properties
 ```
 
-因此只有 Cuttlefish 的内置 emulated provider 在跑（camera id 0/1/2），`dumpsys media.camera` 里没有 `video10`/`external` 条目；`com.android.camera2` 打开的是内置模拟摄像头，看不到我们写进 loopback 节点的帧。同一个 multi-install 机制还跳过了 gatekeeper/hwcomposer/keymint 的几个 `*_cf_*` APEX——这是这套 WHP 桌面产品没有触发 multi-install 激活的共性问题。
+因此只有 Cuttlefish 的内置 emulated provider 在跑（camera id 0/1/2），`dumpsys media.camera` 里没有 `video10`/`external` 条目；`com.android.camera2` 打开的是内置模拟摄像头，看不到我们写进 loopback 节点的帧。同一个 multi-install 机制还跳过了 gatekeeper/hwcomposer/keymint 的几个 `*_cf_*` APEX。
 
-宿主侧能力已完整（帧确实进了 `/dev/video10`，见上表）。要在 Camera2 应用里真正看到画面，需要下一轮镜像：
-
-1. 让 `com.google.emulated.camera.provider.hal.v4l2.apex` 作为 multi-install APEX 被激活（对照 Cuttlefish 的 `multi_install` 产品配置/属性），或把 v4l2 外部摄像头 provider 直接放进 vendor；
-2. 激活后重跑同一脚本：`dumpsys media.camera` 应列出 external/video10，`com.android.camera2` 应能切到外接摄像头看到宿主摄像头画面（协议与宿主侧不用再动）。
+当时的结论是"下一轮镜像把 v4l2 provider 放进 vendor，宿主协议不用再动"。**这条结论不完整**：把 APEX 选择翻到 `.v4l2` 之后，provider 仍然枚举不到节点——它只接受 MJPEG，而且要在有生产者之后重新扫描。宿主侧因此补了 MJPEG 输出，见[客机 Camera2 看见宿主摄像头的两个硬条件](2026-12-06-camera-provider-mjpeg.md)。
 
 ## 五、复现与产物
 

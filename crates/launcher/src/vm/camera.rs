@@ -3,9 +3,16 @@
 //! （`CAMERA_STREAM_START(source=host)` → 数据通道 `CAMERA_PULL`）的实时帧源。
 //!
 //! 实时帧源用 ffmpeg 的 dshow 采集（与视频解码同一条"外部 ffmpeg 子进程"边界，
-//! 见 ADR-0024）：`ffmpeg -f dshow -i video=<设备> -vf scale=W:H -pix_fmt
-//! yuyv422 -f rawvideo pipe:1`。输出尺寸由 `scale` 强制到客机要的 v4l2 尺寸，
-//! 这样客机 `V4l2Sink` 拿到的 YUYV 帧长恰好 `W*H*2`（它按这个长度校验）。
+//! 见 ADR-0024），两种载荷：
+//!
+//! - `yuyv`：`-pix_fmt yuyv422 -f rawvideo pipe:1`，定长帧 `W*H*2`；
+//! - `mjpg`：`-q:v 5 -pix_fmt yuvj420p -f mjpeg pipe:1`，变长 JPEG 帧，按
+//!   SOI（FF D8）/ EOI（FF D9）切分。
+//!
+//! 输出尺寸由 `scale` 强制到客机要的 v4l2 尺寸。`mjpg` 是 Camera2 能看见这个
+//! 节点的前提：镜像里的 V4L2 外接摄像头 HAL 只认 `V4L2_PIX_FMT_MJPEG`（和 Z16），
+//! YUYV 会在 `ExternalCameraDevice::initSupportedFormatsLocked` 被过滤掉，节点
+//! 因此初始化失败（见 docs/status/2026-12-06-camera-provider-apex.md）。
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -274,19 +281,50 @@ pub fn devices_to_json(devices: &[CameraDeviceInfo]) -> String {
 // 按需取"比客机 seq 新"的最新一帧。
 // ---------------------------------------------------------------------------
 
+/// 客机 `V4l2Sink` 认的两种载荷格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CameraFormat {
+    /// 未压缩 YUYV 4:2:2，定长 `W*H*2`。
+    Yuyv,
+    /// JPEG（MJPEG 流），变长，按 SOI/EOI 切帧。
+    Mjpeg,
+}
+
+impl CameraFormat {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.to_ascii_lowercase().as_str() {
+            "yuyv" => Some(Self::Yuyv),
+            "mjpg" | "mjpeg" => Some(Self::Mjpeg),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Yuyv => "yuyv",
+            Self::Mjpeg => "mjpg",
+        }
+    }
+}
+
 /// 抓流的配置。`width`/`height` 是**输出**尺寸（不是摄像头原生分辨率）：
-/// 原生格式/分辨率不合用时由 ffmpeg 的 `scale` 滤镜转成 YUYV 的 W×H。
+/// 原生格式/分辨率不合用时由 ffmpeg 的 `scale` 滤镜转成要的 W×H。
 #[derive(Clone, Debug)]
 pub struct CameraStreamConfig {
     pub device: Option<String>,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub format: CameraFormat,
 }
 
 impl CameraStreamConfig {
-    pub fn frame_bytes(&self) -> usize {
-        (self.width as usize) * (self.height as usize) * 2
+    /// YUYV 的定长帧长；MJPEG 变长，没有固定值。
+    pub fn frame_bytes(&self) -> Option<usize> {
+        match self.format {
+            CameraFormat::Yuyv => Some((self.width as usize) * (self.height as usize) * 2),
+            CameraFormat::Mjpeg => None,
+        }
     }
 }
 
@@ -322,7 +360,7 @@ pub struct CameraStreamHandle {
 impl CameraStreamHandle {
     fn from_reader(
         mut reader: impl Read + Send + 'static,
-        frame_bytes: usize,
+        splitter: FrameSplitter,
         child: Option<Child>,
         stderr_tail: Arc<Mutex<VecDeque<String>>>,
     ) -> Self {
@@ -341,13 +379,13 @@ impl CameraStreamHandle {
         std::thread::Builder::new()
             .name("openwsa-camera-capture".into())
             .spawn(move || {
-                let mut scratch = vec![0u8; frame_bytes];
+                let mut carry = Vec::new();
                 loop {
                     if thread_state.stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    match reader.read_exact(&mut scratch) {
-                        Ok(()) => {
+                    match next_frame(&mut reader, splitter, &mut carry) {
+                        Ok(frame) => {
                             {
                                 let mut latest = thread_state
                                     .latest
@@ -355,7 +393,7 @@ impl CameraStreamHandle {
                                     .unwrap_or_else(|e| e.into_inner());
                                 latest.seq += 1;
                                 latest.data.clear();
-                                latest.data.extend_from_slice(&scratch);
+                                latest.data.extend_from_slice(&frame);
                             }
                             thread_state.ready.notify_all();
                         }
@@ -463,7 +501,89 @@ impl Drop for CameraStreamHandle {
     }
 }
 
-/// 启动摄像头连续帧源（ffmpeg dshow → rawvideo yuyv422 管道）。
+/// 从 ffmpeg 管道里切帧的方式：YUYV 定长，MJPEG 变长。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameSplitter {
+    Fixed(usize),
+    Jpeg,
+}
+
+const JPEG_SOI: [u8; 2] = [0xFF, 0xD8];
+const JPEG_EOI: [u8; 2] = [0xFF, 0xD9];
+/// 一帧 JPEG 的上限。ffmpeg 的 640x480@q5 约 20–40 KB，留足余量但防止
+/// 数据流错位时无限增长（客机侧也按 4 MB 上限校验）。
+const MAX_JPEG_FRAME: usize = 8 * 1024 * 1024;
+
+fn next_frame<R: Read>(
+    reader: &mut R,
+    splitter: FrameSplitter,
+    carry: &mut Vec<u8>,
+) -> std::io::Result<Vec<u8>> {
+    match splitter {
+        FrameSplitter::Fixed(len) => {
+            let mut frame = vec![0u8; len];
+            reader.read_exact(&mut frame)?;
+            Ok(frame)
+        }
+        FrameSplitter::Jpeg => read_jpeg_frame(reader, carry),
+    }
+}
+
+fn find_marker(haystack: &[u8], marker: [u8; 2]) -> Option<usize> {
+    haystack.windows(2).position(|w| w == marker)
+}
+
+/// 从 MJPEG 字节流里切出一帧完整 JPEG（含 SOI 与 EOI）。
+///
+/// 熵编码段里的 0xFF 后面一定跟 0x00（字节填充），所以 `FF D9` 只会是真正的
+/// EOI 标记，直接扫描即可；SOI 之前的多余字节（容器头、错位残渣）丢弃。
+fn read_jpeg_frame<R: Read>(reader: &mut R, carry: &mut Vec<u8>) -> std::io::Result<Vec<u8>> {
+    loop {
+        match find_marker(carry, JPEG_SOI) {
+            Some(0) => {}
+            Some(start) => {
+                carry.drain(..start);
+            }
+            None => {
+                // 保留末尾的 0xFF：SOI 可能被读边界劈成两半。
+                let keep = usize::from(carry.last() == Some(&0xFF));
+                let drop = carry.len() - keep;
+                carry.drain(..drop);
+            }
+        }
+        let eoi = if carry.len() >= 2 {
+            find_marker(&carry[2..], JPEG_EOI)
+        } else {
+            None
+        };
+        if let Some(end) = eoi {
+            let len = 2 + end + 2;
+            let frame = carry[..len].to_vec();
+            carry.drain(..len);
+            return Ok(frame);
+        }
+        if carry.len() > MAX_JPEG_FRAME {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "MJPEG 流里没有找到帧结束标记（已积压 {} 字节）",
+                    carry.len()
+                ),
+            ));
+        }
+        let mut chunk = [0u8; 64 * 1024];
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "ffmpeg 输出结束",
+            ));
+        }
+        carry.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// 启动摄像头连续帧源（ffmpeg dshow → rawvideo YUYV 或 MJPEG 管道）。
 ///
 /// 返回时只保证进程已启动；用 [`CameraStreamHandle::wait_first_frame`] 等首帧。
 pub fn start_camera_stream(cfg: &CameraStreamConfig) -> Result<CameraStreamHandle, String> {
@@ -504,17 +624,23 @@ pub fn start_camera_stream(cfg: &CameraStreamConfig) -> Result<CameraStreamHandl
         .args([
             "-vf",
             &scale,
-            "-pix_fmt",
-            "yuyv422",
             "-an",
             "-sn",
             "-dn",
             "-r",
             &cfg.fps.to_string(),
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ])
+        ]);
+    match cfg.format {
+        CameraFormat::Yuyv => {
+            command.args(["-pix_fmt", "yuyv422", "-f", "rawvideo", "pipe:1"]);
+        }
+        CameraFormat::Mjpeg => {
+            // yuvj420p 是 ffmpeg 的 mjpeg 编码器直接接受的像素格式；q=5 大约
+            // 20–60 KB/帧（640x480），局域网 vsock 上足够。
+            command.args(["-pix_fmt", "yuvj420p", "-q:v", "5", "-f", "mjpeg", "pipe:1"]);
+        }
+    }
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -543,9 +669,13 @@ pub fn start_camera_stream(cfg: &CameraStreamConfig) -> Result<CameraStreamHandl
             }
         }
     });
+    let splitter = match cfg.format {
+        CameraFormat::Yuyv => FrameSplitter::Fixed(cfg.frame_bytes().expect("YUYV 是定长帧")),
+        CameraFormat::Mjpeg => FrameSplitter::Jpeg,
+    };
     Ok(CameraStreamHandle::from_reader(
         stdout,
-        cfg.frame_bytes(),
+        splitter,
         Some(child),
         tail,
     ))
@@ -596,6 +726,16 @@ mod tests {
     }
 
     fn fake_stream(frame_bytes: usize) -> (std::sync::mpsc::Sender<Vec<u8>>, CameraStreamHandle) {
+        fake_stream_with(FrameSplitter::Fixed(frame_bytes))
+    }
+
+    fn fake_mjpeg_stream() -> (std::sync::mpsc::Sender<Vec<u8>>, CameraStreamHandle) {
+        fake_stream_with(FrameSplitter::Jpeg)
+    }
+
+    fn fake_stream_with(
+        splitter: FrameSplitter,
+    ) -> (std::sync::mpsc::Sender<Vec<u8>>, CameraStreamHandle) {
         let (tx, rx) = std::sync::mpsc::channel();
         let reader = ChannelReader {
             rx,
@@ -604,7 +744,7 @@ mod tests {
         };
         let handle = CameraStreamHandle::from_reader(
             reader,
-            frame_bytes,
+            splitter,
             None,
             Arc::new(Mutex::new(VecDeque::new())),
         );
@@ -660,6 +800,61 @@ mod tests {
         handle.stop();
     }
 
+    fn jpeg_frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0xFF, 0xD8];
+        frame.extend_from_slice(payload);
+        frame.extend_from_slice(&[0xFF, 0xD9]);
+        frame
+    }
+
+    #[test]
+    fn mjpeg_stream_splits_frames_on_soi_and_eoi() {
+        let (tx, mut handle) = fake_mjpeg_stream();
+        let first = jpeg_frame(b"first-frame-payload");
+        let second = jpeg_frame(&[0x11u8; 300]);
+
+        // 第一帧完整、第二帧先只发一个字节（SOI 的前半），确认切帧不会把两帧粘在一起。
+        let mut blob = first.clone();
+        blob.extend_from_slice(&second[..1]);
+        tx.send(blob).unwrap();
+        handle
+            .wait_first_frame(Duration::from_secs(2))
+            .expect("第一帧应就绪");
+        let (seq, data) = handle.pull(0, 500).expect("pull").expect("应有新帧");
+        assert_eq!(data, first);
+
+        // 补上第二帧剩下的字节：SOI 跨块也能拼回来。
+        tx.send(second[1..].to_vec()).unwrap();
+        let (seq2, data2) = handle.pull(seq, 500).expect("pull").expect("应有新帧");
+        assert_eq!(data2, second);
+        assert_eq!(seq2, seq + 1);
+        handle.stop();
+    }
+
+    #[test]
+    fn mjpeg_stream_drops_bytes_before_the_soi_marker() {
+        let (tx, mut handle) = fake_mjpeg_stream();
+        let frame = jpeg_frame(b"payload");
+        let mut blob = vec![0x00, 0xFF, 0x00, 0x42];
+        blob.extend_from_slice(&frame);
+        tx.send(blob).unwrap();
+        handle
+            .wait_first_frame(Duration::from_secs(2))
+            .expect("应跳过垃圾字节并切出帧");
+        let (_, data) = handle.pull(0, 500).expect("pull").expect("应有新帧");
+        assert_eq!(data, frame);
+        handle.stop();
+    }
+
+    #[test]
+    fn camera_format_parses_the_two_supported_payloads() {
+        assert_eq!(CameraFormat::parse("YUYV"), Some(CameraFormat::Yuyv));
+        assert_eq!(CameraFormat::parse("mjpg"), Some(CameraFormat::Mjpeg));
+        assert_eq!(CameraFormat::parse("mjpeg"), Some(CameraFormat::Mjpeg));
+        assert_eq!(CameraFormat::parse("nv12"), None);
+        assert_eq!(CameraFormat::Mjpeg.as_str(), "mjpg");
+    }
+
     #[test]
     fn camera_stream_start_fails_loudly_when_the_source_exits() {
         // 读端立即 EOF：等价于 ffmpeg 启动失败（设备名错/被占用），
@@ -667,7 +862,12 @@ mod tests {
         let reader = std::io::Cursor::new(Vec::<u8>::new());
         let mut tail = VecDeque::new();
         tail.push_back("Could not find video device with name [nope]".to_string());
-        let handle = CameraStreamHandle::from_reader(reader, 64, None, Arc::new(Mutex::new(tail)));
+        let handle = CameraStreamHandle::from_reader(
+            reader,
+            FrameSplitter::Fixed(64),
+            None,
+            Arc::new(Mutex::new(tail)),
+        );
         let err = handle
             .wait_first_frame(Duration::from_secs(2))
             .expect_err("应报采集失败");
@@ -691,6 +891,7 @@ mod tests {
             width: 320,
             height: 240,
             fps: 30,
+            format: CameraFormat::Yuyv,
         };
         let Ok(mut handle) = start_camera_stream(&cfg) else {
             eprintln!("跳过：ffmpeg dshow 抓流启动失败");
@@ -705,7 +906,49 @@ mod tests {
             .pull(0, 2_000)
             .expect("pull")
             .expect("wait_first_frame 之后应能取到帧");
-        assert_eq!(frame.1.len(), cfg.frame_bytes());
+        assert_eq!(frame.1.len(), cfg.frame_bytes().expect("YUYV 定长"));
+        handle.stop();
+    }
+
+    #[test]
+    fn captures_real_mjpeg_camera_when_available() {
+        // MJPEG 路径是 Camera2 能看见 v4l2 节点的前提，所以这里也做一次真实采集，
+        // 确认 ffmpeg 的 mjpeg 参数与切帧在真设备上成立。
+        let Ok(devices) = enumerate_cameras() else {
+            eprintln!("跳过：Media Foundation 不可用");
+            return;
+        };
+        if devices.is_empty() {
+            eprintln!("跳过：本机没有摄像头");
+            return;
+        }
+        let cfg = CameraStreamConfig {
+            device: None,
+            width: 320,
+            height: 240,
+            fps: 15,
+            format: CameraFormat::Mjpeg,
+        };
+        let Ok(mut handle) = start_camera_stream(&cfg) else {
+            eprintln!("跳过：ffmpeg dshow 抓流启动失败");
+            return;
+        };
+        if let Err(err) = handle.wait_first_frame(Duration::from_secs(6)) {
+            eprintln!("跳过：摄像头没有出帧（{}）", err);
+            handle.stop();
+            return;
+        }
+        let frame = handle
+            .pull(0, 2_000)
+            .expect("pull")
+            .expect("wait_first_frame 之后应能取到帧");
+        assert!(
+            frame.1.starts_with(&[0xFF, 0xD8]),
+            "不是 JPEG：{:02x?}",
+            &frame.1[..4.min(frame.1.len())]
+        );
+        assert!(frame.1.ends_with(&[0xFF, 0xD9]), "JPEG 没有 EOI 结尾");
+        assert!(frame.1.len() < 1024 * 1024, "单帧过大：{}", frame.1.len());
         handle.stop();
     }
 }
