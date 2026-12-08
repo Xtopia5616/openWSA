@@ -39,7 +39,9 @@ $out = Join-Path $root 'build'
 # Reuse the agent's debug key: this app is only a debug tool, and a stable signer
 # keeps reinstall (`pm install -r`) simple across rebuilds.
 $keystore = Join-Path $repo 'guest\agent\build\debug.keystore'
-if (-not (Test-Path $keystore)) { throw "Missing debug keystore: $keystore" }
+if (-not (Test-Path $keystore)) {
+    throw "Missing debug keystore: $keystore (run guest/agent/build-agent.ps1 first)"
+}
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 foreach ($d in 'classes', 'dex') {
     New-Item -ItemType Directory -Force (Join-Path $out $d) | Out-Null

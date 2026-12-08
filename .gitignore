@@ -25,5 +25,9 @@ slirp_capture.pcap
 /.work/
 /.work-robocopy.log
 
-# APEX install helper build output (one-off debug APK).
+# APK 与探针的构建产物：对应 build-*.ps1 都能重新生成，debug keystore 首次使用时自动生成。
+/guest/agent/build/
+/guest/audiotest/build/
+/guest/videotest/build/
 /guest/apexinstall/build/
+/tools/dev/*/build/

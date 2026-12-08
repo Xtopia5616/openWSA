@@ -84,7 +84,7 @@
 ### 1. 镜像内建的四条解耦机制
 
 1. **`OpenWSAAgent` 同源 `platform` 密钥签名 + 带提示的热更新**
-   - 本地 [build-agent.ps1](../../guest/agent/build-agent.ps1) 直接使用与镜像相同的 AOSP 公开 `platform` 密钥（[platform.pk8](../../tools/dev/saf-probe/keys/platform.pk8) / [platform.x509.pem](../../tools/dev/saf-probe/keys/platform.x509.pem)）签名。
+   - 本地 [build-agent.ps1](../../guest/agent/build-agent.ps1) 直接使用与镜像相同的 AOSP 公开 `platform` 密钥（[platform.pk8](../../tools/dev/android-test-keys/platform.pk8) / [platform.x509.pem](../../tools/dev/android-test-keys/platform.x509.pem)）签名。
    - `STATUS_REPORT` 新增 `agent_version`（`versionCode`）上报。当宿主启动器检测到内置 `OpenWSAAgent.apk` 版本高于客机当前运行版本时，**在 CLI / GUI 向用户弹出升级提示并由用户确认**，确认后通过 `APK_INSTALL` 通道在 `user` / `userdebug` 两种变体上完成覆盖安装（代理自带 `INSTALL_PACKAGES` 特权，避免无提示重启代理造成连接意外中断）。
 2. **受控系统属性触发器与运行时可调参数（Thin-Guest 原则）**
    - 在设备树 init `.rc` 与 `sepolicy` 中为 `openwsa_agent` 预留受控属性触发器（摄像头 provider 重启、`openwsa_sharefs` FUSE 服务启停等），避免日后为加一条 `on property:` 重编镜像。

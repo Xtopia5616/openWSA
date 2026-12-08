@@ -51,6 +51,15 @@ $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $patchDir = Join-Path $repo 'vmm/crosvm'
 $cache = Join-Path $repo 'tools/m0/cache'
+
+# cargo 的 build script（crosvm 的 proto 生成）会把临时目录建在 $TMP 下。仓外的
+# 临时目录在受控环境（Defender 受控文件夹、受限令牌、非交互会话）里会报
+# "os error 5 拒绝访问"，构建在 proto 阶段就失败，且每次随机挂在不同 crate 上。
+# 统一指到仓内，构建可复现。
+$tmpRoot = Join-Path $repo '.m0/tmp'
+New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
+$env:TMP = $tmpRoot
+$env:TEMP = $tmpRoot
 if (-not $ProtocDir) { $ProtocDir = Join-Path $cache 'protoc' }
 $protocVersion = '21.12'
 $protocSha = '71852A30CF62975358EDFCBBFF93086E8857A079C8E4D6904881AA968D65C7F9'

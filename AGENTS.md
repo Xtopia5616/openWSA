@@ -80,3 +80,5 @@ m services
 | 日志 | `/data/builder/logs/`（`final-build.sh` 默认写 `build-final.log`，`fetch-dist.py` 盯的就是它） |
 | 构建命令 | 封版双变体：`su - builder -c 'setsid nohup /data/builder/openwsa/tools/cloud/final-build.sh >/dev/null 2>&1 &'`；单轮增量用 `tools/cloud/build-image.sh` |
 | 收尾 | `python tools/cloud/fetch-dist.py --log /data/builder/logs/build-final.log --dest .artifacts/image-final --seed-bundle .artifacts/image-final/seed-bundle.tar.gz --stop` |
+
+没有云实例时走本机 WSL2：`tools/cloud/windows-build-host.ps1` 把 Windows 主机准备成 WSL2 构建机（OpenSSH/Tailscale、可选功能、Ubuntu、依赖与 `repo`），`tools/cloud/final-build-local.sh` 顺序跑两个变体——每个变体之间把 dist 移出 `out/` 并删树。默认输入路径：`~/openwsa-aosp17`、`~/openwsa-kernel-dist`、`~/openwsa-agent-prebuilts`、`~/.cache/openwsa/microg`；准备与回退细节见 [tools/cloud/README.md](tools/cloud/README.md#本机封版没有云实例)。

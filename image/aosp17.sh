@@ -896,7 +896,7 @@ if [[ $product == "$openwsa_product" ]]; then
         grep -Fq -- "$arg" <<< "$board_cmdline" ||
             die "BOARD_KERNEL_CMDLINE is missing $arg (ADR-0011)"
     done
-    for arg in v4l2loopback.exclusive_caps=1 v4l2loopback.video_nr=10; do
+    for arg in v4l2loopback.exclusive_caps=1 v4l2loopback.video_nr=10 v4l2loopback.max_buffers=4; do
         grep -Fq -- "$arg" <<< "$board_cmdline" ||
             die "BOARD_KERNEL_CMDLINE is missing $arg (camera bridge)"
     done

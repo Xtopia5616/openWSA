@@ -67,6 +67,13 @@ try {
 
 Write-Host '== sign =='
 $keystore = Join-Path $root 'debug.keystore'
+if (-not (Test-Path $keystore)) {
+    & (Join-Path $jbr 'bin\keytool.exe') -genkeypair -keystore $keystore `
+        -storepass android -keypass android -alias androiddebugkey `
+        -dname 'CN=Android Debug,O=Android,C=US' -keyalg RSA -keysize 2048 `
+        -validity 10000 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'keytool failed' }
+}
 $env:JAVA_HOME = $jbr
 if (-not (Test-Path $keystore)) {
 & (Join-Path $jbr 'bin\keytool.exe') -genkeypair -keystore $keystore `

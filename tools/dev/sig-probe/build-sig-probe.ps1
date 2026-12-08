@@ -19,6 +19,7 @@ foreach ($tool in @(
     (Join-Path $buildTools 'zipalign.exe'),
     (Join-Path $buildTools 'apksigner.bat'),
     (Join-Path $jbr 'bin\javac.exe'),
+    (Join-Path $jbr 'bin\keytool.exe'),
     $androidJar)) {
     if (-not (Test-Path $tool)) { throw "Missing tool: $tool" }
 }
@@ -64,7 +65,7 @@ try {
 }
 
 Write-Host '== sign =='
-$keystore = Join-Path $root 'debug.keystore'
+$keystore = Join-Path $out 'debug.keystore'
 $env:JAVA_HOME = $jbr
 if (-not (Test-Path $keystore)) {
     & (Join-Path $jbr 'bin\keytool.exe') -genkeypair -keystore $keystore `

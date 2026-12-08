@@ -80,6 +80,41 @@ fn parse_u64(val: &str, flag: &str) -> Result<u64, ParseError> {
     })
 }
 
+/// 解析 `--camera-auto-size` 的 `WxH`。
+///
+/// 必须横向（`h <= w`）：外接摄像头 HAL 在 `VIDIOC_ENUM_FRAMESIZES` 里直接丢弃
+/// `height > width` 的档位（`ExternalCameraDevice.cpp`），给竖屏尺寸的结果是 HAL
+/// 一档都不报、客机相机应用看不到镜头。宽高取偶数是为了 MJPEG 的 4:2:0 色度抽样。
+fn parse_camera_auto_size(raw: &str) -> Result<(u32, u32), ParseError> {
+    let (w, h) = raw
+        .split_once(['x', 'X'])
+        .ok_or_else(|| ParseError::InvalidValue {
+            flag: "--camera-auto-size".into(),
+            reason: "格式是 WxH，例如 1280x720".into(),
+        })?;
+    let width = parse_u32(w, "--camera-auto-size")?;
+    let height = parse_u32(h, "--camera-auto-size")?;
+    if !(160..=4096).contains(&width) || !(120..=4096).contains(&height) {
+        return Err(ParseError::InvalidValue {
+            flag: "--camera-auto-size".into(),
+            reason: format!("宽高范围是 160x120..4096x4096，收到 {width}x{height}"),
+        });
+    }
+    if height > width {
+        return Err(ParseError::InvalidValue {
+            flag: "--camera-auto-size".into(),
+            reason: format!("外接摄像头 HAL 只接受横向尺寸（高 ≤ 宽），收到 {width}x{height}"),
+        });
+    }
+    if width % 2 != 0 || height % 2 != 0 {
+        return Err(ParseError::InvalidValue {
+            flag: "--camera-auto-size".into(),
+            reason: format!("宽高必须是偶数，收到 {width}x{height}"),
+        });
+    }
+    Ok((width, height))
+}
+
 fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Command, ParseError> {
     let mut cfg = RunConfig::default();
     while let Some(arg) = args.next() {
@@ -131,6 +166,12 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Command, ParseErr
             "--no-clipboard" => cfg.clipboard_enabled = false,
             "--mic" => cfg.mic_capture = true,
             "--no-mic" => cfg.mic_capture = false,
+            "--camera-auto" => cfg.camera_auto = true,
+            "--no-camera-auto" => cfg.camera_auto = false,
+            "--camera-auto-size" => {
+                let raw = next_value(&mut args, "--camera-auto-size")?;
+                cfg.camera_auto_size = parse_camera_auto_size(&raw)?;
+            }
             "--host-proxy" => cfg.host_proxy = true,
             "--restore" => cfg.restore = Some(PathBuf::from(next_value(&mut args, "--restore")?)),
             "--fixed-memory" | "--lock-guest-memory" => cfg.fixed_memory = true,
@@ -787,6 +828,13 @@ run 常用选项:
   --guest-ime                     禁用宿主 IME 上屏桥并切回客机输入法
   --no-clipboard                  禁用双向剪贴板桥接
   --no-mic                        禁用宿主麦克风采集（默认开启 virtio-snd 采集）
+  --camera-auto                   启动完成后自动把宿主摄像头推成客机视频流（默认关闭；
+                                  打开后物理摄像头指示灯常亮。不用它时，客机相机应用
+                                  需要先在宿主执行 openwsa camera stream）
+  --camera-auto-size <WxH>        自动开启的分辨率（默认 1280x720，16:9）。外接摄像头
+                                  HAL 只报“生产者 S_FMT 成的那个尺寸”，所以这里出多大
+                                  客机就只有多大；必须是横向且偶数。1280x720 铺满整宽；
+                                  960x960（1:1）会让相机应用反复重开会话，不建议日常用
   --host-proxy                    把 Windows 代理同步到客机（默认关闭；仅当代理在
                                   客机可达的 10.0.2.2 上监听时打开，否则联机探测会失败）
   --restore <目录>                从快照恢复运行（M5）
@@ -1128,6 +1176,58 @@ mod tests {
     }
 
     #[test]
+    fn camera_auto_defaults_off_and_is_opt_in() {
+        // 默认不占摄像头：物理指示灯不能因为没加参数就常亮。
+        assert!(matches!(
+            parse_args(&["run"]),
+            Ok(Command::Run(cfg)) if !cfg.camera_auto
+        ));
+        assert!(matches!(
+            parse_args(&["run", "--camera-auto"]),
+            Ok(Command::Run(cfg)) if cfg.camera_auto
+        ));
+        assert!(matches!(
+            parse_args(&["run", "--camera-auto", "--no-camera-auto"]),
+            Ok(Command::Run(cfg)) if !cfg.camera_auto
+        ));
+    }
+
+    #[test]
+    fn camera_auto_size_defaults_to_720p_and_is_overridable() {
+        // 16:9 铺满客机预览宽度；1:1 的 960x960 实测会让相机应用反复重开会话。
+        assert!(matches!(
+            parse_args(&["run", "--camera-auto"]),
+            Ok(Command::Run(cfg)) if cfg.camera_auto_size == (1280, 720)
+        ));
+        assert!(matches!(
+            parse_args(&["run", "--camera-auto", "--camera-auto-size", "1920x1080"]),
+            Ok(Command::Run(cfg)) if cfg.camera_auto_size == (1920, 1080)
+        ));
+        assert!(matches!(
+            parse_args(&["run", "--camera-auto-size", "640x480"]),
+            Ok(Command::Run(cfg)) if cfg.camera_auto_size == (640, 480)
+        ));
+    }
+
+    #[test]
+    fn camera_auto_size_rejects_portrait_and_odd_sizes() {
+        // 外接摄像头 HAL 在 VIDIOC_ENUM_FRAMESIZES 里丢弃 h > w 的档位：竖屏尺寸会让
+        // HAL 一档都不报、相机应用看不到镜头，所以在命令行就拒绝。
+        assert!(matches!(
+            parse_args(&["run", "--camera-auto-size", "720x1280"]),
+            Err(ParseError::InvalidValue { flag, .. }) if flag == "--camera-auto-size"
+        ));
+        assert!(matches!(
+            parse_args(&["run", "--camera-auto-size", "1281x721"]),
+            Err(ParseError::InvalidValue { flag, .. }) if flag == "--camera-auto-size"
+        ));
+        assert!(matches!(
+            parse_args(&["run", "--camera-auto-size", "1280"]),
+            Err(ParseError::InvalidValue { flag, .. }) if flag == "--camera-auto-size"
+        ));
+    }
+
+    #[test]
     fn camera_stream_parses_device_size_and_source() {
         let Ok(Command::Camera(cfg)) = parse_args(&[
             "camera",
@@ -1165,7 +1265,7 @@ mod tests {
             other => panic!("unexpected action {other:?}"),
         }
 
-        // 默认值：1280x720@30、mjpg、host 源（与 V4L2 外接摄像头 HAL 对齐）。
+        // 默认值：1280x720@30、mjpg、host 源（与 --camera-auto-size 的默认档一致）。
         let Ok(Command::Camera(cfg)) = parse_args(&["camera", "stream"]) else {
             panic!("expected default camera stream");
         };

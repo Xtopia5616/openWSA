@@ -3,10 +3,10 @@
 #   pwsh tools/dev/saf-probe/build-saf-probe.ps1
 #   pwsh tools/dev/saf-probe/build-saf-probe.ps1 -KeyDir <含 platform.pk8/platform.x509.pem 的目录>
 #
-# 不指定 -KeyDir 时先看 tools/dev/saf-probe/keys/，再退到 AOSP 测试密钥目录。
+# 不指定 -KeyDir 时用挂到仓库里的 AOSP 测试密钥目录 tools/dev/android-test-keys。
 # 产物 build/safprobe.apk 用平台密钥签名，装上后可以拿到 MANAGE_DOCUMENTS。
 param(
-    [string]$KeyDir = (Join-Path $PSScriptRoot 'keys')
+    [string]$KeyDir = (Join-Path $PSScriptRoot '..\android-test-keys')
 )
 
 $ErrorActionPreference = 'Stop'

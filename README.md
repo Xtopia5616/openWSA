@@ -4,6 +4,8 @@ OpenWSA 让安卓应用在 Windows 11 上以接近原生的性能运行：每个
 
 项目定位为 Windows Subsystem for Android（WSA）停止服务后的开源继任者。系统镜像自建，虚拟化底座选用可裁剪的 VMM，性能目标为同一台机器上原生 Windows 成绩的 90%（CPU 跑分）与 80%（GPU 跑分）。项目不做商业发行版。OpenWSA 为工作名，正式名称在首个公开版本前确定。
 
+> **当前状态：0.1.0，源码与镜像流水线公开，尚无成品发行包。** 项目在 2026-12-10 开源。启动器、crosvm 补丁栈、自建 AOSP 17 镜像与客机代理都能从头构建；从 clone 到第一次启动需要一次 AOSP 同步与一次镜像构建（云构建机每个变体约 2.5 小时）。启动器的环境探测与图形界面不依赖镜像，可以立即运行。功能完成度见 [路线图](docs/roadmap.md)，逐项证据见 [进度与交接](docs/status/2026-12-10-handoff.md)，本轮改动见 [CHANGELOG](CHANGELOG.md)。
+
 M0、M1、M2 与 M5、M8 已完成，M3/M4 桌面集成与启动器正收口，M6/M7 已完成大部分端到端验证。M1 在 Intel Arc B390 上验证了 gfxstream 的 Vulkan 与 GLES 通路，按四项标准选定 crosvm 为虚拟化底座；参考机的 Google Play Games PC 对照标记为无法启动，不计入完成判定。
 
 ## 已定决策
@@ -62,6 +64,7 @@ M0、M1、M2 与 M5、M8 已完成，M3/M4 桌面集成与启动器正收口，M
 | M0：crosvm 与 gameDroid VMM 的 WHP 基线 | 已完成。两个 VMM 在 WHP 上启动同一镜像，多核时钟达标，启动时间和空闲 CPU 已记录，crosvm 已采集 VM exit。最终交替 Geekbench 5 复测中，crosvm 的单核 / 多核中位数为 942 / 1777，gameDroid 为 893 / 1844。见 [M0 基线记录](docs/status/2026-11-25-m0-baseline.md) |
 | M1：gfxstream 与 VMM 底座定案 | 已完成，2026-11-29 收口。Intel 上两种 VMM 通过 Vulkan 与 GLES，已有 AVD 和原生 Windows 的 GLES 对照。crosvm 已验证 scanout 热插拔、受限 GPU 子进程和 WHP 回报页复用；四项标准已满足，[ADR-0002](docs/adr/0002-vmm-base-selection.md) 已定案 crosvm。参考机的 Google Play Games PC 对照标记为无法启动，不再尝试。参考机之外的显卡由 [GPU 兼容性矩阵](docs/gpu-compatibility.md)跟踪。见 [M1 VMM 评估](docs/status/2026-11-26-m1-vmm.md) |
 | M2 自建镜像流水线 | 已完成（2026-12-02）。干净版本号的最终 `openwsa` 内核已在本地 WSL2 完成合批编译与校验（`6.12.74-android16-6-g5d97738d6b33`，无 `-dirty` 后缀）；`openwsa_x86_64` 桌面镜像在云构建机完成整包构建，含 131 个自编内核模块，Digitalis 以源码方式合入，产物下载后 SHA-256 复核通过。WHP 验收通过：`sys.boot_completed` 28.48 秒、`desktop` 特征、dm-verity `enforcing`、`cpufreq` 与 `cpuidle` 为空、退出码全 0，GPU 读回探针 `VULKAN=PASS`（Arc B390）与 `GLES=PASS`（ANGLE 3.2），ARM64-only 探针实测翻译执行。见 [云端构建记录](docs/status/2026-12-02-m2-cloud-build.md)、[Digitalis 接入记录](docs/status/2026-12-02-digitalis-integration.md) 与 [系统镜像构建](image/README.md) |
+| 封版镜像（两个变体） | 已完成（2026-12-09/10）。`user` 与 `userdebug` 各在自建云构建机上整包构建（每个变体约 2.5 小时），11 项启动判据全部通过：API 37、`dm-verity` 与 `SELinux` 均 enforcing、Vulkan 与 GLES 3.2 走宿主 Intel Arc B390、VMM 与宿主管道退出码全 0。内核 `6.12.74-android16-6-g17d50baab172`。见 [user 验收](docs/status/2026-12-09-user-acceptance.md)、[userdebug 验收](docs/status/2026-12-09-userdebug-acceptance.md) |
 
 参考机器（Intel Arc 核显、WHP 已启用）的探测结果记录在 [docs/status/2026-11-25-environment.md](docs/status/2026-11-25-environment.md)。这台机器也是显卡适配的验收基线，其他显卡的结果记录在 [GPU 兼容性矩阵](docs/gpu-compatibility.md)。
 
@@ -73,9 +76,9 @@ M0、M1、M2 与 M5、M8 已完成，M3/M4 桌面集成与启动器正收口，M
 - 已启用“Windows 虚拟机监控程序平台”功能（WHP；未开启时可通过安装脚本、`openwsa setup --enable-whp` 或图形界面一键提权启用）
 - 从源码构建时需要 Rust 1.100 或更高，MSVC 工具链（版本由 `rust-toolchain.toml` 固定，rustup 会自动安装）
 
-### 方式一：一键安装与自动配置（推荐）
+### 方式一：一键安装与自动配置（需要有镜像）
 
-安装脚本同时支持**发行包解压目录**（同目录含 `openwsa.exe`、`crosvm.exe`、`gfxstream_backend.dll`、`media/`）与**源码仓库**（支持 `-AutoBuild` 自动编译）：
+项目还没有发布成品安装包，下面的脚本在**发行包解压目录**（同目录含 `openwsa.exe`、`crosvm.exe`、`gfxstream_backend.dll`、`media/`）或**源码仓库**（支持 `-AutoBuild` 自动编译）上都能用。仓库里不含镜像：需要先按 [构建指南](docs/building.md) 与 [系统镜像构建](image/README.md) 跑通一次镜像构建，再用 `image/aosp17.sh` 导出的 `media/` 目录安装。
 
 ```powershell
 # 自动探测组件、检查/提权开启 WHP、部署到 %LOCALAPPDATA%\OpenWSA、注册开始菜单与 .apk 关联，
@@ -88,9 +91,13 @@ M0、M1、M2 与 M5、M8 已完成，M3/M4 桌面集成与启动器正收口，M
 
 安装完成后，从开始菜单打开 **OpenWSA** 即可使用。首次启动图形化启动器时，若尚未存在 `%LOCALAPPDATA%\OpenWSA\settings.toml`，启动器也会自动按本机硬件生成推荐配置，并在概览页展示启动前就绪检查清单；缺少 WHP 或组件路径时可直接按弹窗引导一键处理。
 
-### 方式二：命令行直接运行与引导
+### 方式二：命令行直接运行与引导（不需要镜像）
+
+克隆之后先做两件事：编启动器，看本机是否满足条件。
 
 ```powershell
+git clone https://github.com/Xtopia5616/openWSA.git
+cd openWSA
 cargo build --workspace
 cargo run -p openwsa-launcher                       # 图形化启动器（等价于双击 openwsa.exe）
 cargo run -p openwsa-launcher -- setup --auto       # 首次使用引导：就绪检查 + 按硬件写入推荐配置
@@ -98,6 +105,7 @@ cargo run -p openwsa-launcher -- setup --enable-whp # WHP 未开启时通过 UAC
 cargo run -p openwsa-launcher -- doctor             # 只做环境探测
 ```
 
+要真正启动安卓应用，还需要 crosvm（[构建说明](docs/building.md#vmmcrosvm-windows-分支)）、gfxstream 渲染器与一次镜像构建（[构建指南](docs/building.md#系统镜像m2)、[系统镜像构建](image/README.md)）。代理 APK 不进版本库，镜像构建前先跑 `pwsh guest/agent/build-agent.ps1`。
 `openwsa.exe` 一个文件承担两种入口：不带参数时打开图形化启动器（含启动前就绪清单、实例控制、应用列表、智能推荐配置、设备工具、环境诊断与一键启用 WHP、运行日志，并支持拖放 `.apk` 安装），带子命令时按命令行工具运行。`openwsa-gui.exe` 是同实现的 windows 子系统入口，供需要零控制台窗口的快捷方式使用。
 
 启动器使用 `eframe`（`egui` + `glow`）与 `rfd` 实现图形化界面与原生文件选择框，并用 `windows-sys` 处理注册表、管道 I/O、多窗口渲染与系统托盘集成。需要离线构建时，在有网络的机器上先执行 `bash tools/dev/vendor.sh` 把依赖取到 `vendor/` 并写 `.cargo/config.toml`，之后就能用 `cargo build --workspace --offline` 构建；`vendor/` 不进版本库，CI 每次都会跑一遍这条路径。
@@ -141,27 +149,23 @@ Vulkan       加载器可用，2 个物理设备
 | `vmm` | crosvm 分支说明、补丁与启动脚本（源码在独立仓库） | BSD-3-Clause |
 | `tools/installer`、`tools/compat`、`tools/m0`–`tools/m7` | 安装引导、兼容性测试平台与里程碑验证脚本 | GPL-3.0-or-later |
 | `tools/cloud` | 云构建机带宽、构建与产物回传脚本 | Apache-2.0 |
-| `docs/design`、`docs/adr` | 技术路线、设计记录与架构决策记录 | GPL-3.0-or-later |
-| `.github` | CI 与协作模板 | — |
+| `tools/dev` | 离线构建、文档链接检查、平台测试密钥与验收探针 | GPL-3.0-or-later |
+| `docs` | 文档索引、技术路线、设计记录、ADR 与过程记录 | GPL-3.0-or-later |
+| `.github` | CI、Dependabot 与协作模板 | — |
+
+只登记源码与文档。APK、`.class`、`classes.dex`、`debug.keystore` 与 `build/` 下的产物都由脚本现编，见[构建指南](docs/building.md#客机代理与探针-apk)；`tools/dev/android-test-keys` 里的 AOSP 公开 `test-keys` 附有 [NOTICE](tools/dev/android-test-keys/NOTICE.md)。
 
 ## 文档
 
-- [技术路线（第三版）](docs/design/technical-route-v3.md)
-- [路线图与任务清单](docs/roadmap.md)
-- [M0 基线记录](docs/status/2026-11-25-m0-baseline.md)
-- [M0 交接记录](docs/status/2026-11-25-m0-handoff.md)：现状、这轮的改动与未完成项
-- [M1 VMM 评估](docs/status/2026-11-26-m1-vmm.md)
-- [M2 启动与镜像构建验收](docs/status/2026-11-28-m2-cuttlefish-whp.md)
-- [架构决策记录](docs/adr/README.md)
-- [构建指南](docs/building.md)
-- [系统镜像构建](image/README.md)
-- [GPU 兼容性矩阵](docs/gpu-compatibility.md)
-- [应用兼容性报告](docs/compat/COMPATIBILITY.md)
-- [环境探测记录](docs/status/2026-11-25-environment.md)
-- [M0 脚本与 crosvm 说明](tools/m0/README.md)
-- [云构建机工具](tools/cloud/README.md)
-- [安全模型与漏洞报告](SECURITY.md)
-- [贡献指南](CONTRIBUTING.md)
+完整索引见 [docs/README.md](docs/README.md)。常用入口：
+
+- [路线图与任务清单](docs/roadmap.md)、[进度与交接](docs/status/2026-12-10-handoff.md)
+- [技术路线（第三版）](docs/design/technical-route-v3.md)、[架构决策记录](docs/adr/README.md)
+- [构建指南](docs/building.md)、[系统镜像构建](image/README.md)、[云构建机工具](tools/cloud/README.md)
+- [封版镜像验收](docs/status/2026-12-09-user-acceptance.md)（user）与 [userdebug](docs/status/2026-12-09-userdebug-acceptance.md)
+- [M0 基线记录](docs/status/2026-11-25-m0-baseline.md)、[M1 VMM 评估](docs/status/2026-11-26-m1-vmm.md)、[M2 启动与镜像构建验收](docs/status/2026-11-28-m2-cuttlefish-whp.md)
+- [GPU 兼容性矩阵](docs/gpu-compatibility.md)、[应用兼容性报告](docs/compat/COMPATIBILITY.md)
+- [变更记录](CHANGELOG.md)、[安全模型与漏洞报告](SECURITY.md)、[贡献指南](CONTRIBUTING.md)、[行为准则](CODE_OF_CONDUCT.md)
 
 ## 许可证
 
@@ -174,7 +178,7 @@ Vulkan       加载器可用，2 个物理设备
 | crosvm 分支（独立仓库） | BSD-3-Clause |
 | 内核改动 | GPL-2.0 |
 
-根目录 `LICENSE` 为 GPL-3.0 全文。分发镜像或二进制时按许可证要求提供对应源码；提交代码需要 DCO 签署（`git commit -s`）。
+根目录 `LICENSE` 为 GPL-3.0 全文。分发镜像或二进制时，按对应许可证提供源码。提交代码需要 DCO 签署：提交时加 `-s`，然后运行 `python tools/dev/check-signoff.py --range origin/main..HEAD` 自查，CI 也会检查每个提交的 `Signed-off-by`。全文见 [DCO](DCO)。
 
 ## 参与
 

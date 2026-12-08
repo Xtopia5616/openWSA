@@ -139,7 +139,9 @@ final class CameraStream {
 
     private void runHostPull(V4l2Sink sink, int fps, AtomicBoolean stop) throws IOException, InterruptedException {
         final int expectRaw = sink.rawFrameBytes();
-        final int waitMs = Math.max(20, 2000 / fps);
+        // 拉帧间隔按目标帧率算：以前写的是 2000/fps（30fps → 66ms），实际只能拉到约 15 帧/秒，
+        // 预览明显发涩。CAMERA_PULL 的 wait_ms 只是最长等待，有帧时立刻返回，所以 1:1 拉不会空转。
+        final int waitMs = Math.max(10, 1000 / fps);
         long seq = 0;
         int failures = 0;
         boolean warnedSize = false;

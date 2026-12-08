@@ -1,5 +1,5 @@
 diff --git a/gpu_display/src/gpu_display_win/mouse_input_manager.rs b/gpu_display/src/gpu_display_win/mouse_input_manager.rs
-index a85319a..ce04dd7 100644
+index a85319a..fc87541 100644
 --- a/gpu_display/src/gpu_display_win/mouse_input_manager.rs
 +++ b/gpu_display/src/gpu_display_win/mouse_input_manager.rs
 @@ -3,10 +3,13 @@
@@ -24,7 +24,7 @@ index a85319a..ce04dd7 100644
      mouse_mode: MouseMode,
      /// Used to transform coordinates from the host window space to the virtual device space
      transform: Transform2D<f64, HostWindowSpace, VirtualDisplaySpace>,
-@@ -101,6 +105,10 @@ pub(crate) struct MouseInputManager {
+@@ -101,6 +105,12 @@ pub(crate) struct MouseInputManager {
      virtual_display_box: Box2D<f64, VirtualDisplaySpace>,
      viewport: Option<Viewport>,
      primary_touch_down: bool,
@@ -32,10 +32,12 @@ index a85319a..ce04dd7 100644
 +    last_pos: Option<Point2D<i32, HostWindowSpace>>,
 +    /// OpenWSA 绝对坐标鼠标桥：客机代理负责注入，宿主只把客机坐标写进命名管道。
 +    bridge_tx: Option<mpsc::SyncSender<String>>,
++    /// OpenWSA 鼠标桥诊断：滚轮日志只记前几条，避免每秒几十条刷满 syslog。
++    bridge_wheel_logs: u32,
  }
  
  impl MouseInputManager {
-@@ -119,11 +127,14 @@ impl MouseInputManager {
+@@ -119,11 +129,15 @@ impl MouseInputManager {
              display_event_dispatcher,
              mouse_pos: None,
              accumulated_wheel_delta: 0,
@@ -47,10 +49,11 @@ index a85319a..ce04dd7 100644
              primary_touch_down: false,
 +            last_pos: None,
 +            bridge_tx: start_mouse_bridge_sender(),
++            bridge_wheel_logs: 0,
          }
      }
  
-@@ -478,27 +489,87 @@ impl MouseInputManager {
+@@ -478,30 +492,117 @@ impl MouseInputManager {
          }
      }
  
@@ -90,19 +93,26 @@ index a85319a..ce04dd7 100644
 +        down: bool,
 +    ) {
 +        if self.mouse_mode != MouseMode::Touchscreen {
++            info!(
++                "openwsa mouse bridge: 按键 {button} down={down} 未转发（当前不是 Touchscreen 模式）"
++            );
              return;
          }
 -        let deivce_kind = match self.mouse_mode {
 -            MouseMode::Relative => EventDeviceKind::Mouse,
 -            MouseMode::Touchscreen => return,
 +        let Some(guest) = self.to_guest_point(pos) else {
++            info!("openwsa mouse bridge: 按键 {button} down={down} 未转发（坐标转换失败）");
 +            return;
          };
 -        self.display_event_dispatcher.dispatch(
 -            window,
 -            &[virtio_input_event::wheel(scaled_delta as i32)],
 -            deivce_kind,
--        );
++        info!(
++            "openwsa mouse bridge: 按键 {button} down={down} 客户区=({},{}) 客机=({},{})",
++            pos.x, pos.y, guest.x, guest.y
+         );
 +        self.send_bridge_event(format!(
 +            "{{\"type\":\"mouse_button\",\"button\":{button},\"down\":{down},\"x\":{},\"y\":{}}}\n",
 +            guest.x, guest.y
@@ -126,12 +136,27 @@ index a85319a..ce04dd7 100644
 +            return;
 +        }
 +        let Some(pos) = cursor_pos.or(self.last_pos) else {
++            if self.bridge_wheel_logs < 5 {
++                self.bridge_wheel_logs += 1;
++                info!("openwsa mouse bridge: 滚轮 delta={delta} 未转发（没有光标位置）");
++            }
 +            return;
 +        };
 +        self.last_pos = Some(pos);
 +        let Some(guest) = self.to_guest_point(pos) else {
 +            return;
 +        };
++        if self.bridge_wheel_logs < 5 {
++            self.bridge_wheel_logs += 1;
++            info!(
++                "openwsa mouse bridge: 滚轮 axis={axis} delta={delta} 客户区=({},{}) 客机=({},{}) viewport={}",
++                pos.x,
++                pos.y,
++                guest.x,
++                guest.y,
++                self.viewport.is_some()
++            );
++        }
 +        self.send_bridge_event(format!(
 +            "{{\"type\":\"mouse_wheel\",\"axis\":\"{axis}\",\"delta\":{},\"x\":{},\"y\":{}}}\n",
 +            delta * WHEEL_DELTA as i32,
@@ -147,7 +172,22 @@ index a85319a..ce04dd7 100644
      }
  
      pub(crate) fn set_viewport(&mut self, viewport: Viewport) {
-@@ -552,27 +623,31 @@ impl MouseInputManager {
++        info!(
++            "openwsa mouse bridge: viewport x={} y={} {}x{}",
++            viewport.x, viewport.y, viewport.width, viewport.height
++        );
+         self.viewport = Some(viewport);
+     }
+ 
+@@ -509,6 +610,7 @@ impl MouseInputManager {
+         &mut self,
+         transform: Transform2D<f64, HostWindowSpace, VirtualDisplaySpace>,
+     ) {
++        info!("openwsa mouse bridge: 更新 host->guest 变换 {transform:?}");
+         self.transform = transform;
+     }
+ 
+@@ -552,27 +654,43 @@ impl MouseInputManager {
                  // Safe because `l_param` comes from the window message and should contain valid
                  // numbers.
                  let (x, y) = get_x_y_from_lparam(*l_param);
@@ -179,6 +219,12 @@ index a85319a..ce04dd7 100644
 +                let (x, y) = get_x_y_from_lparam(*l_param);
 +                let pos = Point2D::<_, HostWindowSpace>::new(x, y);
 +                self.last_pos = Some(pos);
++                info!(
++                    "openwsa mouse bridge: 收到 WM_RBUTTON{}，客户区=({},{})",
++                    if *is_down { "DOWN" } else { "UP" },
++                    x,
++                    y
++                );
 +                self.handle_mouse_button_right(window, *is_down);
 +                self.forward_mouse_button(pos, 2, *is_down);
              }
@@ -188,12 +234,18 @@ index a85319a..ce04dd7 100644
 +                let (x, y) = get_x_y_from_lparam(*l_param);
 +                let pos = Point2D::<_, HostWindowSpace>::new(x, y);
 +                self.last_pos = Some(pos);
++                info!(
++                    "openwsa mouse bridge: 收到 WM_MBUTTON{}，客户区=({},{})",
++                    if *is_down { "DOWN" } else { "UP" },
++                    x,
++                    y
++                );
 +                self.handle_mouse_button_middle(window, *is_down);
 +                self.forward_mouse_button(pos, 4, *is_down);
              }
              MouseMessage::ForwardMouseButton { is_down } => {
                  self.handle_mouse_button_forward(window, *is_down)
-@@ -593,7 +668,16 @@ impl MouseInputManager {
+@@ -593,7 +711,16 @@ impl MouseInputManager {
                  }
  
                  let z_delta = GET_WHEEL_DELTA_WPARAM(*w_param);
@@ -211,7 +263,7 @@ index a85319a..ce04dd7 100644
              }
              MouseMessage::SetCursor => {
                  return if self.should_capture_cursor(window) {
-@@ -699,6 +783,35 @@ fn get_x_y_from_lparam(l_param: LPARAM) -> (i32, i32) {
+@@ -699,6 +826,64 @@ fn get_x_y_from_lparam(l_param: LPARAM) -> (i32, i32) {
      (GET_X_LPARAM(l_param), GET_Y_LPARAM(l_param))
  }
  
@@ -220,18 +272,46 @@ index a85319a..ce04dd7 100644
 +/// 和输入法桥一样，crosvm 侧只负责连宿主预先建好的命名管道；连接失败就丢弃这一行，
 +/// 不阻塞窗口线程。只有设置了 `OPENWSA_MOUSE_PIPE` 时才启动。
 +fn start_mouse_bridge_sender() -> Option<mpsc::SyncSender<String>> {
-+    let pipe_path = std::env::var_os("OPENWSA_MOUSE_PIPE").filter(|v| !v.is_empty())?;
++    let Some(pipe_path) = std::env::var_os("OPENWSA_MOUSE_PIPE").filter(|v| !v.is_empty()) else {
++        info!("openwsa mouse bridge: 未设置 OPENWSA_MOUSE_PIPE，右键/滚轮不转发");
++        return None;
++    };
++    info!(
++        "openwsa mouse bridge: 目标管道 {}",
++        pipe_path.to_string_lossy()
++    );
++    let path_for_log = pipe_path.clone();
 +    let (tx, rx) = mpsc::sync_channel::<String>(256);
 +    if std::thread::Builder::new()
 +        .name("openwsa-mouse-bridge".to_string())
 +        .spawn(move || {
 +            let mut pipe: Option<std::fs::File> = None;
++            let mut failures: u64 = 0;
 +            while let Ok(line) = rx.recv() {
 +                if pipe.is_none() {
-+                    pipe = OpenOptions::new().write(true).open(&pipe_path).ok();
++                    match OpenOptions::new().write(true).open(&pipe_path) {
++                        Ok(writer) => {
++                            failures = 0;
++                            pipe = Some(writer);
++                            info!(
++                                "openwsa mouse bridge: 已连接 {}",
++                                path_for_log.to_string_lossy()
++                            );
++                        }
++                        Err(err) => {
++                            failures += 1;
++                            if failures == 1 || failures % 100 == 0 {
++                                warn!(
++                                    "openwsa mouse bridge: 连接失败 {}（{err}），第 {failures} 次",
++                                    path_for_log.to_string_lossy()
++                                );
++                            }
++                        }
++                    }
 +                }
 +                if let Some(writer) = pipe.as_mut() {
 +                    if writer.write_all(line.as_bytes()).is_err() || writer.flush().is_err() {
++                        warn!("openwsa mouse bridge: 写入失败，断开后下次重连");
 +                        pipe = None;
 +                    }
 +                }
@@ -239,6 +319,7 @@ index a85319a..ce04dd7 100644
 +        })
 +        .is_err()
 +    {
++        warn!("openwsa mouse bridge: 发送线程创建失败，右键/滚轮不转发");
 +        return None;
 +    }
 +    Some(tx)

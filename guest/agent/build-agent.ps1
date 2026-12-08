@@ -1,19 +1,21 @@
 # Build the OpenWSA guest agent APK (docs/design/guest-agent.md section 6).
 #
-#   pwsh guest/agent/build-agent.ps1 [-KeyDir <dir>] [-DebugSign]
+#   pwsh guest/agent/build-agent.ps1 [-KeyDir <dir>] [-DebugSign] [-NoPrebuilts]
 #
 # Produces guest/agent/build/openwsa-agent.apk (x86_64 native lib only), signed by
-# default with the AOSP public platform key (tools/dev/saf-probe/keys) so local builds
-# can overwrite-install over the frozen system priv-app via APK_INSTALL.
+# default with the AOSP public platform key (tools/dev/android-test-keys) so local builds
+# can overwrite-install over the frozen system priv-app via APK_INSTALL. On success the
+# prebuilt bundle for `aosp17.sh stage --agent` is written too (.artifacts/openwsa-agent-prebuilts).
 param(
     [string]$KeyDir,
-    [switch]$DebugSign
+    [switch]$DebugSign,
+    [switch]$NoPrebuilts
 )
 $ErrorActionPreference = 'Stop'
 
 $root = $PSScriptRoot
 $repo = (Resolve-Path (Join-Path $root '..\..')).Path
-if (-not $KeyDir) { $KeyDir = Join-Path $repo 'tools\dev\saf-probe\keys' }
+if (-not $KeyDir) { $KeyDir = Join-Path $repo 'tools\dev\android-test-keys' }
 
 $sdk = Join-Path $env:LOCALAPPDATA 'Android\Sdk'
 $buildTools = Join-Path $sdk 'build-tools\37.0.0'
@@ -49,7 +51,8 @@ foreach ($tool in @(
 
 $out = Join-Path $root 'build'
 # Keep the debug signing key across rebuilds: the output directory is wiped below, and a
-# regenerated key would change the APK's signer on every build for no reason.
+# regenerated key would change the APK's signer on every build for no reason. A key that
+# is missing (fresh clone, cleaned tree) is generated on demand; other test APKs reuse it.
 $keystoreFile = Join-Path $out 'debug.keystore'
 $keystoreBytes = if (Test-Path $keystoreFile) { [System.IO.File]::ReadAllBytes($keystoreFile) } else { $null }
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
@@ -57,6 +60,13 @@ foreach ($d in 'lib\x86_64', 'classes', 'dex', 'gen', 'res-compiled') {
     New-Item -ItemType Directory -Force (Join-Path $out $d) | Out-Null
 }
 if ($keystoreBytes) { [System.IO.File]::WriteAllBytes($keystoreFile, $keystoreBytes) }
+if (-not $keystoreBytes) {
+    & (Join-Path $jbr 'bin\keytool.exe') -genkeypair -keystore $keystoreFile `
+        -storepass android -keypass android -alias androiddebugkey `
+        -dname 'CN=OpenWSA Agent Debug,O=OpenWSA,C=US' -keyalg RSA -keysize 2048 `
+        -validity 10000 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'keytool failed' }
+}
 
 Write-Host '== native library (x86_64 only) =='
 $lib = Join-Path $out 'lib\x86_64\libopenwsa_agent.so'
@@ -156,3 +166,12 @@ $badging = & $aapt2 dump badging $signed 2>&1
 $badging | Where-Object { $_ -match '^package:|native-code' }
 if (($badging -join "`n") -notmatch "native-code: 'x86_64'") { throw 'APK missing x86_64 native code' }
 Write-Host "signed APK: $signed ($((Get-Item $signed).Length) bytes)"
+
+# Also write the `aosp17.sh stage --agent` bundle, so a fresh checkout can build the
+# launcher (which looks for guest/agent/build/openwsa-agent.apk) and an image from the
+# same two scripts without keeping binaries in Git. -NoPrebuilts skips this, and the
+# bundle can be produced later on its own with make-agent-prebuilts.ps1.
+if (-not $NoPrebuilts) {
+    & (Join-Path $root 'make-agent-prebuilts.ps1')
+    if ($LASTEXITCODE -ne 0) { throw 'make-agent-prebuilts.ps1 failed' }
+}

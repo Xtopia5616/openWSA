@@ -45,7 +45,9 @@ foreach ($d in 'classes', 'dex', 'assets') {
 Copy-Item $Apex (Join-Path $assets 'swcodec.apex')
 
 $keystore = Join-Path $repo 'guest\agent\build\debug.keystore'
-if (-not (Test-Path $keystore)) { throw "Missing debug keystore: $keystore" }
+if (-not (Test-Path $keystore)) {
+    throw "Missing debug keystore: $keystore (run guest/agent/build-agent.ps1 first)"
+}
 
 Write-Host '== package resources and assets =='
 $aapt2 = Join-Path $buildTools 'aapt2.exe'
