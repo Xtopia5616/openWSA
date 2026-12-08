@@ -6,7 +6,8 @@
 # staged kernel, runs stage/preflight once (recorded by a stamp file), then runs
 # the build, which is resumable. When the previous run did not finish (the
 # .openwsa-building marker is still there), it also repairs the empty objects and
-# half-written jars a hard stop leaves behind; on a normal resume that walk of out/
+# half-written jars a hard stop leaves behind, and restores the AOSP projects the
+# interrupted preflight/build left patched; on a normal resume that walk of out/
 # is skipped, which saves about three minutes.
 #
 # Preflight runs the fail-fast compiles as part of `--soong` (`m
@@ -21,10 +22,17 @@
 #   # ninja continues from the existing out/.
 set -euo pipefail
 
-# Print a terminal marker on any failure, the same one the per-batch scripts print. A
+# Print a terminal marker on any failure, the same one final-build.sh prints. A
 # preflight failure otherwise leaves the log ending in an Error line with nothing a
 # watcher can match, and the fetch-dist wait would sit there until its timeout.
 trap 'echo "===== ABORTED $(date -Is) ====="' ERR
+
+abort() {
+    # Explicit exits do not fire the ERR trap; keep the watcher contract for them too.
+    echo "$*" >&2
+    echo "===== ABORTED $(date -Is) ====="
+    exit 1
+}
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$root"
@@ -115,6 +123,12 @@ fi
 if [[ -z ${OPENWSA_AOSP_PATCH_DIR:-} && -d $root/image/patches ]]; then
     export OPENWSA_AOSP_PATCH_DIR=$root/image/patches
 fi
+# Normalise the patch root so the interrupted-run repair can strip it as a string
+# prefix; a trailing slash or a relative path would silently match no project.
+if [[ -n ${OPENWSA_AOSP_PATCH_DIR:-} ]]; then
+    OPENWSA_AOSP_PATCH_DIR=$(realpath -m -- "$OPENWSA_AOSP_PATCH_DIR")
+    export OPENWSA_AOSP_PATCH_DIR
+fi
 
 # preflight and build must see the same environment: Soong records CC_WRAPPER and
 # USE_CCACHE, and re-plans the whole build graph when either flips between runs.
@@ -126,8 +140,7 @@ export OPENWSA_CCACHE=${OPENWSA_CCACHE:-1}
 # fine because the previous process is gone and the lock is free.
 exec 9>"$source_dir/.openwsa-build.lock"
 if ! flock -n 9; then
-    echo "another build is already running for $source_dir" >&2
-    exit 1
+    abort "another build is already running for $source_dir"
 fi
 
 stamp_for() {
@@ -200,6 +213,37 @@ for path in bad:
         pass
 print(f"removed {len(bad)} corrupt zip-like intermediates")
 PY
+    # preflight and build apply the repo's per-project patches (and the microG patch) to
+    # a clean checkout and restore them on a normal exit. A hard stop leaves those
+    # projects dirty and the next preflight fails at `git apply --check`; restore them
+    # here, in the same interrupted-run branch as the other repairs.
+    patch_projects=()
+    if [[ -n ${OPENWSA_AOSP_PATCH_DIR:-} && -d $OPENWSA_AOSP_PATCH_DIR ]]; then
+        patch_root=$(realpath -m -- "$OPENWSA_AOSP_PATCH_DIR")
+        while IFS= read -r dir; do
+            rel=${dir#"$patch_root"/}
+            if [[ $rel != "$dir" && -n $rel ]]; then
+                patch_projects+=("$rel")
+            fi
+        done < <(find "$patch_root" -type f -name '*.patch' -printf '%h\n' | sort -u)
+    fi
+    if [[ -d $root/image/microg/patches ]]; then
+        patch_projects+=(frameworks/base)
+    fi
+    # decouple_native_bridge_props() rewrites this project's product makefile for the
+    # NativeBridge switch and registers it as patched too (image/aosp17.sh).
+    patch_projects+=(frameworks/libs/binary_translation)
+    declare -A restored=()
+    for proj in "${patch_projects[@]}"; do
+        [[ -d $source_dir/$proj/.git ]] || continue
+        [[ -z ${restored[$proj]:-} ]] || continue
+        restored[$proj]=1
+        if [[ -n $(git -C "$source_dir/$proj" status --porcelain 2>/dev/null) ]]; then
+            echo "restoring patched project: $proj"
+            git -C "$source_dir/$proj" reset --hard -q
+            git -C "$source_dir/$proj" clean -fdq
+        fi
+    done
     rm -f -- "$marker"
 fi
 date -Is >"$marker"
@@ -276,10 +320,9 @@ for v in "${variants[@]}"; do
             dist=$candidate
         fi
     done
-    [[ -n $dist ]] || { echo "no completed dist for variant $v" >&2; exit 1; }
+    [[ -n $dist ]] || abort "no completed dist for variant $v"
     if [[ -n $before ]] && grep -qxF -- "$dist" <<< "$before"; then
-        echo "dist for variant $v is an old directory, not this build's: $dist" >&2
-        exit 1
+        abort "dist for variant $v is an old directory, not this build's: $dist"
     fi
     variant_dist=$source_dir/out/dist-$v
     rm -rf -- "$variant_dist"
@@ -294,4 +337,4 @@ for variant_dist in "${final_dists[@]}"; do
     echo "dist ($(basename -- "$variant_dist")): $variant_dist"
     ls -lh -- "$variant_dist"
 done
-echo "===== build complete $(date -Is) ====="
+echo "===== ${OPENWSA_COMPLETE_MARKER:-build complete} $(date -Is) ====="

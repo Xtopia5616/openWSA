@@ -1,0 +1,48 @@
+# CNB 探针：把下面内容放到一个 cnb.cool 仓库根目录的 .cnb.yml，推一次即可。
+# 目的：在真实构建节点上量出官方文档没写的四个值——
+#   1) 节点盘容量（源码 119 GiB + out ~300 GB 能不能放下）
+#   2) 到 googlesource 的同步速度
+#   3) 容器里能不能用 user namespace（不能则 nsjail 失效，trusty 目标必挂）
+#   4) 实际可用内存与核数是否等于声明值
+# 成本：32 核 × 约 5 分钟 ≈ 2.7 核时，在每月 160 核时免费额度内。
+
+main:
+  push:
+    - runner:
+        tags: cnb:arch:amd64
+        cpus: 32
+      docker:
+        image: ubuntu:24.04
+      stages:
+        - name: cpu-mem-disk
+          script: |
+            echo "== cpu =="; nproc; grep -c ^processor /proc/cpuinfo
+            echo "== mem =="; free -h; awk '/MemTotal/{printf "MemTotal: %.0f GiB\n",$2/1048576}' /proc/meminfo
+            echo "== disk =="; df -hT / /workspace 2>/dev/null; df -hT $(pwd)
+            echo "== mount =="; findmnt -T $(pwd) -o TARGET,SOURCE,FSTYPE,SIZE 2>/dev/null || true
+            echo "== kernel =="; uname -a
+
+        - name: userns
+          script: |
+            if unshare -Ur true 2>/dev/null; then
+              echo "userns: OK"
+            else
+              echo "userns: BLOCKED (nsjail 会失效)"
+            fi
+            cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || echo "no unprivileged_userns_clone knob"
+
+        - name: net
+          script: |
+            echo "== googlesource =="
+            curl -s -o /dev/null -w "manifest %.0f B/s\n" --max-time 30 \
+              https://android.googlesource.com/platform/manifest/+/refs/heads/main?format=TEXT || echo "manifest FAIL"
+            echo "== 100MB 吞吐 =="
+            curl -s -o /dev/null -w "speed %.2f MB/s\n" --max-time 120 \
+              "https://speed.cloudflare.com/__down?bytes=100000000" || echo "speed FAIL"
+            echo "== 到腾讯内网/公网基线 =="
+            curl -s -o /dev/null -w "baidu %.0f B/s\n" --max-time 30 https://www.baidu.com || true
+
+        - name: sudo-root
+          script: |
+            id
+            sudo -n true 2>/dev/null && echo "sudo: OK" || echo "sudo: 不可用（容器里可能本来就是 root）"

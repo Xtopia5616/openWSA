@@ -12,7 +12,9 @@ OpenWSA 的 AOSP 构建跑在阿里云 ECS 上，`InternetChargeType=PayByTraffi
 
 ## 构建机环境要求
 
-Ubuntu 24.04 默认 `kernel.apparmor_restrict_unprivileged_userns=1`，非 root 用户建不了 mount namespace。表现为每条编译都打印 `Build sandboxing disabled due to nsjail error`，并在 Trusty 目标（`trusty_security_vm_x86_64.elf`，直接调 nsjail、无降级路径）上以 `mount('/', '/', MS_REC|MS_PRIVATE): Permission denied` 失败。修法：
+新实例从零准备：先把仓库按文件 rsync 到 `/data/builder/openwsa`（脚本本身在仓库里），再 `sudo bash /data/builder/openwsa/tools/cloud/prep-build-host.sh --apply`：它写 sysctl、补依赖包、建 `builder` 账户与 `/data` 目录、配文件句柄与 inotify 限额，并把 root 的 authorized_keys 复制给 `builder`。不带 `--apply` 只检查。数据盘要 ≥600 GB 的独立 ext4 挂 `/data`（双变体封版轮会同时存在两套 `out/` 与两套 dist）；`/data` 不是独立挂载时脚本直接失败，不做格式化或挂载。
+
+Ubuntu 24.04 默认 `kernel.apparmor_restrict_unprivileged_userns=1`，非 root 用户建不了 mount namespace。表现为每条编译都打印 `Build sandboxing disabled due to nsjail error`，并在 Trusty 目标（`trusty_security_vm_x86_64.elf`，直接调 nsjail、无降级路径）上以 `mount('/', '/', MS_REC|MS_PRIVATE): Permission denied` 失败。`prep-build-host.sh` 会写下面这份配置；手工修法相同：
 
 ```bash
 printf 'kernel.apparmor_restrict_unprivileged_userns=0\nkernel.unprivileged_userns_clone=1\n' \
@@ -24,7 +26,7 @@ sysctl --system
 
 ## 全量编译前的 fail-fast 检查（强制）
 
-框架或产品级改动会让 Soong 重新规划近十万步、跑一个半小时。下面两项各只要几分钟，现在由 `image/aosp17.sh preflight --soong` 自动执行（脚本里的 failfast 段），`run-aosp-build.sh` 与 `tools/cloud/build-image.sh` 走的都是 `--soong`，正常构建不必手工再跑一遍。只有在跳过了 preflight 的场合才需要单独执行——续跑时 `.staged-ok` / `.openwsa-staged` 存在会跳过 stage 与 preflight，或手工只跑了不带 `--soong` 的 preflight：
+框架或产品级改动会让 Soong 重新规划近十万步、跑一个半小时。下面两项各只要几分钟，现在由 `image/aosp17.sh preflight --soong` 自动执行（脚本里的 failfast 段），`tools/cloud/build-image.sh`（以及封版轮的 `final-build.sh`）走的都是 `--soong`，正常构建不必手工再跑一遍。只有在跳过了 preflight 的场合才需要单独执行——续跑时 `.staged-ok` / `.openwsa-staged` 存在会跳过 stage 与 preflight，或手工只跑了不带 `--soong` 的 preflight：
 
 ```bash
 # 1. SELinux：video_device 之类的 neverallow 只有在策略编译时才暴露
@@ -41,11 +43,12 @@ m services
 
 ## 构建中断的处理
 
-实例被停机或断电会留下三类残留，续跑前必须处理：
+实例被停机或断电会留下四类残留。`tools/cloud/build-image.sh` 在 `.openwsa-building` 标记存在时会把它们一次处理掉；手工续跑则按下面逐项检查：
 
-1. **0 字节中间产物**：`out/` 下的 `.o`、`.a`、`.so` 被写成空文件，ninja 仍视为最新，随后在无关模块上以 `undefined symbol` 链接失败（实测先报 AIDL 的 `BnInterceptor`，再报 perfetto 符号）。`run-aosp-build.sh` 在构建前会自动删除这些空文件。
-2. **截断的 zip/jar 中间件**：metalava 的 `stubs.jar`、`*-stubs.srcjar`、combined jar 等被写成半截文件，ninja 视为最新，构建在 `zip: not a valid zip file` 处失败。续跑脚本会逐块 `testzip` 掉 12 小时内损坏的 zip 类产物。
-3. **未完成的 stage / preflight**：`/data/builder/logs/.staged-ok` 存在时跳过 stage 与 preflight；强制重跑前先删掉。
+1. **0 字节中间产物**：`out/` 下的 `.o`、`.a`、`.so` 被写成空文件，ninja 仍视为最新，随后在无关模块上以 `undefined symbol` 链接失败（实测先报 AIDL 的 `BnInterceptor`，再报 perfetto 符号）。`build-image.sh` 在构建前会自动删除这些空文件。
+2. **截断的 zip/jar 中间件**：metalava 的 `stubs.jar`、`*-stubs.srcjar`、combined jar 等被写成半截文件，ninja 视为最新，构建在 `zip: not a valid zip file` 处失败。续跑脚本会逐块 `testzip` 掉上一轮时间戳之后的 zip 类产物。
+3. **未完成的 stage / preflight**：`.openwsa-staged`（或按变体的 `.openwsa-staged.<variant>`）存在时跳过 stage 与 preflight；强制重跑前先删掉。
+4. **未复位的 per-project 补丁**：`preflight`/`build` 在整轮期间给 `image/patches` 的项目（`system/sepolicy`、`device/google/cuttlefish`、`frameworks/av`、`packages/modules/Connectivity`、`build/make`）以及 microG 的 `frameworks/base`、`frameworks/libs/binary_translation`（NativeBridge 解耦）打补丁/改写，正常退出会复位；硬停后这些项目是脏的，下一次 `preflight` 在 `git apply --check` 处失败。`build-image.sh` 与 `tools/cloud/final-build.sh` 会 `git reset --hard` + `clean -fdq` 复位它们。
 
 排查手法：`find out -type f \( -name '*.o' -o -name '*.a' -o -name '*.so' \) -size 0 | wc -l`，非 0 就先清理。
 
@@ -62,13 +65,18 @@ m services
 
 | 事项 | 值 |
 |---|---|
-| 实例 | `i-6wefrbu40sgfbfoxhtga`，ap-northeast-1c |
-| 登录 | `ssh -i <key> root@<ip>`；公网 IP 每次停机再启动都可能变化（已见过 `8.216.106.29`、`8.211.185.45`），以控制台为准 |
-| 计费 | 公网按使用流量计费，峰值带宽按需调整。**不要选固定带宽**：编译数小时无流量也按小时收费 |
+| 实例 | 原 `i-6wefrbu40sgfbfoxhtga` 已于 2026-12-06 释放；新实例 ID 由 `OPENWSA_ECS_INSTANCE`（或 `--instance`）传给脚本，脚本不再有默认值 |
+| 地域 | `ap-northeast-1`，可用 `OPENWSA_ECS_REGION` 覆盖 |
+| 登录 | `ssh -i <key> root@<ip>`；密钥用 `OPENWSA_SSH_KEY` 传给 `fetch-dist.py`。公网 IP 每次停机再启动都会变，以控制台为准 |
+| 计费 | 公网按使用流量计费，峰值带宽由用户设定后不再改动。**不要选固定带宽**：编译数小时无流量也按小时收费 |
 | 实例类型 | 抢占式：2026-12-03 收到过 `PreemptibleInstanceInterruption` 事件并被硬停，续跑脚本按中断处理 |
 | 实例内权限 | 无 AccessKey，依赖实例 RAM 角色；未挂角色时元数据 `ram/security-credentials/` 返回 404，此时无法调带宽或停机 |
+| 建机 | 控制台：Ubuntu 24.04、64 GB 内存、数据盘 ≥600 GB、PayByTraffic。先把仓库 rsync 到 `/data/builder/openwsa`，再 `sudo bash /data/builder/openwsa/tools/cloud/prep-build-host.sh --apply`：建 `builder`、复制 root 的 SSH 授权、把仓库交给 builder |
+| 同步源码 | `OPENWSA_DIGITALIS_SOURCE=1 OPENWSA_REPO_JOBS=4 bash image/aosp17.sh sync /data/builder/openwsa-aosp17`（约 119 GiB，30 Mbps 下 9–10 小时） |
+| 上传 | 仓库按文件 rsync（排除 `target/`、`.artifacts/`、`.work/`，不要 `git clone`，未提交的新文件会丢）；另传 `kernel-dist/`、`agent-prebuilts/`、`microg-cache/` 到 `/data/builder/` |
 | 构建目录 | `/data/builder`（独立 ext4 数据盘挂在 `/data`） |
 | AOSP 源码 | `/data/builder/openwsa-aosp17` |
 | 内核产物 | `/data/builder/kernel-dist` |
-| 日志 | `/data/builder/logs/`（`live.log` 为 60 秒采样的进度曲线） |
-| 续跑命令 | `su - builder -c 'setsid nohup /data/builder/run-aosp-build.sh >/dev/null 2>&1 &'` |
+| 日志 | `/data/builder/logs/`（`final-build.sh` 默认写 `build-final.log`，`fetch-dist.py` 盯的就是它） |
+| 构建命令 | 封版双变体：`su - builder -c 'setsid nohup /data/builder/openwsa/tools/cloud/final-build.sh >/dev/null 2>&1 &'`；单轮增量用 `tools/cloud/build-image.sh` |
+| 收尾 | `python tools/cloud/fetch-dist.py --log /data/builder/logs/build-final.log --dest .artifacts/image-final --seed-bundle .artifacts/image-final/seed-bundle.tar.gz --stop` |

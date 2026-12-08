@@ -4,6 +4,7 @@
 
 import importlib.util
 import unittest
+import unittest.mock
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parent.parent / "ecs-bandwidth.py"
@@ -75,9 +76,21 @@ class SignatureTests(unittest.TestCase):
 
 
 class ArgumentTests(unittest.TestCase):
-    def test_defaults_point_at_the_openwsa_instance(self) -> None:
-        self.assertEqual(ecs.DEFAULT_INSTANCE, "i-6wefrbu40sgfbfoxhtga")
-        self.assertEqual(ecs.DEFAULT_REGION, "ap-northeast-1")
+    def test_instance_defaults_to_the_environment(self) -> None:
+        # The old i-6wefrbu40sgfbfoxhtga was released; a hard-coded default would point
+        # every command at a dead instance.
+        with unittest.mock.patch.dict("os.environ", {"OPENWSA_ECS_INSTANCE": "i-env"}, clear=False):
+            self.assertEqual(ecs.default_instance(), "i-env")
+
+    def test_instance_is_required_without_the_environment(self) -> None:
+        with unittest.mock.patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(ecs.default_instance(), "")
+
+    def test_region_default_and_override(self) -> None:
+        with unittest.mock.patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(ecs.default_region(), "ap-northeast-1")
+        with unittest.mock.patch.dict("os.environ", {"OPENWSA_ECS_REGION": "cn-beijing"}, clear=False):
+            self.assertEqual(ecs.default_region(), "cn-beijing")
 
 
 if __name__ == "__main__":

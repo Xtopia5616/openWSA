@@ -55,9 +55,9 @@ jobs:
       - name: Check shell scripts
         run: |
           bash -n image/aosp17.sh image/kernel.sh image/lib.sh tools/dev/vendor.sh \
-            tools/cloud/build-image.sh
+            tools/cloud/*.sh
           shellcheck -x image/aosp17.sh image/kernel.sh image/lib.sh tools/dev/vendor.sh \
-            tools/cloud/build-image.sh
+            tools/cloud/*.sh
 
       - name: Test image Python helpers
         run: python3 -m unittest discover -s image/tests -v

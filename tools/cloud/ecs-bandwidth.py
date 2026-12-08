@@ -17,7 +17,10 @@ Examples:
     python3 tools/cloud/ecs-bandwidth.py show
     python3 tools/cloud/ecs-bandwidth.py stop
     python3 tools/cloud/ecs-bandwidth.py start --wait-ssh
-    python3 tools/cloud/ecs-bandwidth.py set 20 --instance i-6wefrbu40sgfbfoxhtga
+    OPENWSA_ECS_INSTANCE=i-xxx python3 tools/cloud/ecs-bandwidth.py set 20
+
+The instance id comes from --instance or OPENWSA_ECS_INSTANCE: the previous instance
+i-6wefrbu40sgfbfoxhtga was released on 2026-12-06 and is not a default any more.
 
 Standard library only, so it runs on a bare build machine.
 """
@@ -38,10 +41,18 @@ import urllib.parse
 import urllib.request
 import uuid
 
-DEFAULT_INSTANCE = "i-6wefrbu40sgfbfoxhtga"
-DEFAULT_REGION = "ap-northeast-1"
 DEFAULT_INSTANCE_TYPE_API = "2014-05-26"
+DEFAULT_REGION = "ap-northeast-1"
 METADATA = "http://100.100.100.200/latest/meta-data"
+
+
+def default_instance() -> str:
+    """Instance id from the environment; the previous one was released on 2026-12-06."""
+    return os.environ.get("OPENWSA_ECS_INSTANCE", "")
+
+
+def default_region() -> str:
+    return os.environ.get("OPENWSA_ECS_REGION", DEFAULT_REGION)
 
 
 def percent_encode(value: object) -> str:
@@ -209,8 +220,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=["show", "set", "stop", "start"])
     parser.add_argument("mbps", nargs="?", type=int, help="public bandwidth in Mbps, for set")
-    parser.add_argument("--instance", default=DEFAULT_INSTANCE)
-    parser.add_argument("--region", default=DEFAULT_REGION)
+    parser.add_argument("--instance", default=None,
+                        help="instance id (default: $OPENWSA_ECS_INSTANCE; the old "
+                             "i-6wefrbu40sgfbfoxhtga was released on 2026-12-06)")
+    parser.add_argument("--region", default=None, help="region id (default: $OPENWSA_ECS_REGION or ap-northeast-1)")
     parser.add_argument("--force", action="store_true", help="force stop, for stop")
     parser.add_argument(
         "--wait-ssh",
@@ -219,6 +232,11 @@ def main() -> int:
     )
     parser.add_argument("--timeout", type=int, default=300, help="seconds to wait with --wait-ssh")
     args = parser.parse_args()
+
+    args.instance = args.instance or default_instance()
+    args.region = args.region or default_region()
+    if not args.instance:
+        parser.error("no instance id: pass --instance or set OPENWSA_ECS_INSTANCE")
 
     if args.command == "show":
         show(args.instance, args.region)

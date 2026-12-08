@@ -59,6 +59,25 @@ class StartTimeTests(unittest.TestCase):
     def test_missing_start_line_is_zero(self) -> None:
         self.assertEqual(fetch_dist.last_start_epoch("no marker here\n"), 0.0)
 
+    def test_the_last_start_line_wins(self) -> None:
+        # A resumed run appends a second start line to the same log; the stale-dist guard
+        # must use the newest run, not the first one.
+        text = (
+            "===== build start 2026-12-04T02:00:00+08:00 =====\n"
+            "===== build start 2026-12-04T05:00:00+08:00 =====\n"
+        )
+        self.assertEqual(fetch_dist.find_start_epoch(text), fetch_dist.find_start_epoch(
+            "===== build start 2026-12-04T05:00:00+08:00 =====\n"
+        ))
+
+    def test_inner_wrapper_banner_is_not_completion(self) -> None:
+        # final-build.sh renames build-image.sh's banner so fetch-dist keeps waiting for
+        # the outer "final build complete" marker.
+        text = "===== build-image complete 2026-12-04T08:00:00+08:00 =====\n"
+        self.assertEqual(fetch_dist.log_state(text), "running")
+        text = "===== final build complete 2026-12-04T08:10:00+08:00 =====\n"
+        self.assertEqual(fetch_dist.log_state(text), "complete")
+
 
 class CurrentRunTests(unittest.TestCase):
     def test_a_previous_run_completion_does_not_end_the_wait(self) -> None:
@@ -106,6 +125,50 @@ class ReuseTests(unittest.TestCase):
 
     def test_ignores_missing_roots(self) -> None:
         self.assertIsNone(fetch_dist.find_reusable("x", "0" * 64, [Path("does-not-exist")]))
+
+
+class DistLayoutTests(unittest.TestCase):
+    def test_both_dist_layouts_are_recognised(self) -> None:
+        # build-image.sh --variants moves out/m2-dist.* to out/dist-<variant>; both are
+        # products this tool must fetch.
+        self.assertTrue(fetch_dist.is_dist_dir_name("m2-dist.AbC123"))
+        self.assertTrue(fetch_dist.is_dist_dir_name("dist-user"))
+        self.assertTrue(fetch_dist.is_dist_dir_name("dist-userdebug"))
+        self.assertFalse(fetch_dist.is_dist_dir_name("dist"))
+        self.assertFalse(fetch_dist.is_dist_dir_name("m2-dist"))
+        self.assertFalse(fetch_dist.is_dist_dir_name("super.img"))
+
+    def test_stale_directories_are_dropped(self) -> None:
+        entries = [
+            (100.0, "/out/dist-userdebug"),
+            (50.0, "/out/dist-user"),
+            (10.0, "/out/m2-dist.old"),
+        ]
+        self.assertEqual(fetch_dist.split_dists(entries, 60.0), ["/out/dist-userdebug"])
+
+    def test_dists_are_newest_first(self) -> None:
+        entries = [
+            (100.0, "/out/dist-userdebug"),
+            (200.0, "/out/dist-user"),
+        ]
+        self.assertEqual(fetch_dist.split_dists(entries, 0.0), ["/out/dist-user", "/out/dist-userdebug"])
+
+    def test_one_dist_keeps_the_flat_destination(self) -> None:
+        dest = Path("artifacts/final")
+        self.assertEqual(
+            fetch_dist.destinations(["/out/m2-dist.x"], dest),
+            [("/out/m2-dist.x", dest)],
+        )
+
+    def test_several_dists_get_their_own_subdirectory(self) -> None:
+        dest = Path("artifacts/final")
+        self.assertEqual(
+            fetch_dist.destinations(["/out/dist-user", "/out/dist-userdebug"], dest),
+            [
+                ("/out/dist-user", dest / "dist-user"),
+                ("/out/dist-userdebug", dest / "dist-userdebug"),
+            ],
+        )
 
 
 if __name__ == "__main__":

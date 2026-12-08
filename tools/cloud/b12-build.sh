@@ -13,7 +13,6 @@ KDIST=/data/builder/kernel-dist
 AGENT=/data/builder/agent-prebuilts
 LOGDIR=/data/builder/logs
 LOG=$LOGDIR/build-b12.log
-PRODUCT=openwsa_x86_64
 
 export OPENWSA_BUILD_JOBS=4
 export OPENWSA_CCACHE=1
