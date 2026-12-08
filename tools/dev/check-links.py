@@ -15,7 +15,7 @@ SKIP_PREFIXES = ("http://", "https://", "mailto:", "#")
 def check(root: Path) -> int:
     problems = 0
     for path in sorted(root.rglob("*.md")):
-        if ".artifacts" in path.parts or "target" in path.parts:
+        if any(part in {".artifacts", "target", "vendor", ".git"} for part in path.parts):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         for match in LINK.finditer(text):

@@ -59,7 +59,7 @@
 | `DISPLAY0_FOCUS` | — | 把 `Display 0` 的窗口前置（弹窗兜底） |
 | `DISPLAY_DENSITY` | `density`（>0） | 动态设置主屏密度：先把 `Settings.Secure.DISPLAY_DENSITY_FORCED` 写入持久化，再反射 `IWindowManager.setForcedDisplayDensityForUser(0, density)` 立即生效（等价 `wm density`，`user` 变体没有 `su`/串口 shell 时宿主用它）；反射失败时报 `display_density:…:saved_until_reboot` |
 | `CAMERA_FRAME` | `drop_id`,`name`,`size`,`width`,`height` | 单帧静态图经数据通道取回，落 `MediaStore` 的 `Pictures/OpenWSA`；不写视频节点 |
-| `CAMERA_STREAM_START` | `width`,`height`,`format`（`yuyv`\|`mjpg`，默认 `yuyv`）,`fps`（默认 30，上限 60）,`source`（`host`\|`test`，默认 `host`） | 打开 `/dev/video10` 并 `VIDIOC_S_FMT`，之后持续写帧；已在运行则按新参数重启。`test` 源只支持 `yuyv`，由客机自己生成滚动色条；`host` 源的帧由宿主数据通道 `CAMERA_PULL` 提供（宿主 `openwsa camera stream` 会同时启动 dshow 采集，目前只产出 YUYV） |
+| `CAMERA_STREAM_START` | `width`,`height`,`format`（`yuyv`\|`mjpg`，默认 `mjpg`）,`fps`（默认 30，上限 60）,`source`（`host`\|`test`，默认 `host`） | 打开 `/dev/video10` 并 `VIDIOC_S_FMT`，mmap loopback 的共享 buffer（HAL 首次 `DQBUF` 要求 `V4L2_BUF_FLAG_MAPPED`），之后持续写帧；已在运行则按新参数重启。写完首帧置 `sys.openwsa.camera.stream=1`，`openwsa.rc` 据此重启 `vendor.camera.provider-ext` 让它枚举设备；停流置 0。`test` 源只支持 `yuyv`，由客机自己生成滚动色条；`host` 源的帧由宿主数据通道 `CAMERA_PULL` 提供，宿主 `openwsa camera stream` 支持 `yuyv` 与 `mjpg` 两种输出 |
 | `CAMERA_STREAM_STOP` | — | 停止视频流并关闭节点；宿主同时停止摄像头采集 |
 
 ### 2.2 客机侧轮询节奏
@@ -86,7 +86,7 @@
 | `APK_READ` | `offset`,`len` | `{"ok":true,"bytes":N}` + 载荷 |
 | `CAMERA_PULL` | `seq`（客机已写入的最新序号）,`wait_ms`（最长等待，宿主上限 1 s） | 有比 `seq` 新的帧：`{"ok":true,"seq":S,"bytes":N}` + 一整帧（`yuyv` 必须恰好 `width×height×2` 字节，`mjpg` 不超过 4 MiB，大小不符的帧被丢弃）；没有新帧：`{"ok":true,"bytes":0}`；流未启动：`{"ok":false,"error":"camera_not_started"}`；采集已结束：`{"ok":false,"error":"摄像头采集中断: …"}`，客机计数 50 次失败后停流 |
 
-`CAMERA_PULL` 由客机在视频流线程里循环发起，每次最多阻塞 `wait_ms`，期间数据通道上的其他请求（文件、APK）要排队等待，所以宿主应尽快返回。宿主实现（2026-12-06）：`openwsa camera stream` 用 ffmpeg dshow 采集摄像头并缩放到客机要的尺寸（YUYV rawvideo，帧长恒为 `width×height×2`），帧是"取走"的——同一个帧不会交付两次，客机慢时直接跳到最新帧；`CAMERA_STREAM_STOP`/`openwsa camera stop` 停止采集并让后续 `CAMERA_PULL` 回 `camera_not_started`。
+`CAMERA_PULL` 由客机在视频流线程里循环发起，每次最多阻塞 `wait_ms`，期间数据通道上的其他请求（文件、APK）要排队等待，所以宿主应尽快返回。宿主实现（2026-12-06）：`openwsa camera stream` 用 ffmpeg dshow 采集摄像头并缩放到客机要的尺寸——`--format yuyv` 走 rawvideo（帧长恒为 `width×height×2`），`--format mjpg` 走 MJPEG（JPEG SOI/EOI 切帧，单帧上限 4 MiB）；帧是"取走"的——同一个帧不会交付两次，客机慢时直接跳到最新帧；`CAMERA_STREAM_STOP`/`openwsa camera stop` 停止采集并让后续 `CAMERA_PULL` 回 `camera_not_started`。Camera2 只接受 MJPEG，所以这是默认格式。
 
 路径语义：`<alias>/<相对路径>`；`alias` 必须是宿主 `--share` 明确授权的根，越权由宿主拒绝
 （`{"ok":false,"error":"…"}`），客机侧只做展示，不做信任判断。

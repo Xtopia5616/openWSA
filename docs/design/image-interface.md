@@ -1,6 +1,6 @@
-# 镜像接口契约（冻结版 b12）
+# 镜像接口契约（冻结版 1.1.0）
 
-**冻结版 b12，接口只保证向后兼容：允许新增字段/命令，不删除或改变既有语义。**
+**冻结版 1.1.0（b12 契约的超集），接口只保证向后兼容：允许新增字段/命令，不删除或改变既有语义。**
 
 镜像封版后长期不改，宿主（启动器、crosvm、宿主解码桥）继续演进但不得破坏本文件（[ADR-0025](../adr/0025-image-freeze-scope.md)：冻结后宿主改动不得破坏客机接口）。以下每条都从仓库实现核对；行号会随宿主代码移动，**标识符与字段名才是契约**。协议细节以 [客机代理协议](guest-agent.md) 为准，视频与文件共享的背景见 [ADR-0023](../adr/0023-guest-codec2-vsock-host-decode.md)、[ADR-0024](../adr/0024-ffmpeg-video-backend.md)、[ADR-0013](../adr/0013-file-sharing-vsock.md)、[ADR-0014](../adr/0014-ime-guest-side.md)、[ADR-0022](../adr/0022-per-app-window-frame-transport.md)。
 
@@ -31,7 +31,7 @@
 
 宿主命令（`CMD_POLL` 下发）：`APP_LAUNCH`(`package,activity?,display_id?`)、`APP_STOP`、`APK_INSTALL`(`name,size`)、`FILE_RECEIVE`(`drop_id,name,size`)、`CAMERA_FRAME`(`drop_id,name,size,width,height`)、`CAMERA_STREAM_START/STOP`(`width,height,format,fps,source`)、`LOCATION_SET/CLEAR`、`DISPLAY0_FOCUS`、`WINDOW_CREATE/RESIZE/CLOSE`(`window_id,package,activity,width,height,dpi`)，以及 **b12 新增** `DISPLAY_DENSITY`(`density`，写 `Settings.Secure.DISPLAY_DENSITY_FORCED`，替代 `su 0 wm density`；`bridge.rs:378-380,429-431`，`agent/CommandRouter.java:136,225-243`）。op 名与字段冻结。
 
-`STATUS_REPORT` 字段：`boot_completed`（**宿主以它判定开机**，不再依赖 ttyS0）、`ime_ready`、`accessibility`、`notification`、`display_count`、`native_bridge`（当前 `libberberis_arm64.so`）为**冻结**；`image_version`、`build_type`、`decoders`（`c2.openwsa.*` 清单）为 **b12 新增**（`agent/AgentService.java:270-289`；宿主 `bridge.rs:1502-1538` 解析并写 `guest-status.json`，`openwsa status` 展示）。
+`STATUS_REPORT` 字段：`boot_completed`（**宿主以它判定开机**，不再依赖 ttyS0）、`ime_ready`、`accessibility`、`notification`、`display_count`、`native_bridge`（当前生效值，可为 `libberberis_arm64.so`、`libndk_translation.so` 或 `0`，由 bootconfig 决定）为**冻结**；`image_version`、`build_type`、`decoders`（`c2.openwsa.*` 清单）为 **b12 新增**，`agent_version`（代理 `versionCode`，宿主据此提示热更新）为 **1.1.0 新增**（`agent/AgentService.java:270-300`；宿主 `bridge.rs:1502-1538` 解析并写 `guest-status.json`，`openwsa status` 展示）。
 
 ### 5001 数据（NDJSON 头 + 可选裸载荷）
 
@@ -41,7 +41,7 @@
 | `FS_READ` / `FS_WRITE` | `path,offset,len` / `path,offset,bytes` | `bytes:N`+N 字节 / `written`（`offset=0` 先截断） |
 | `APK_INFO` / `APK_READ` | — / `offset,len` | `name,size` / `bytes`+载荷 |
 | `DROP_READ` | `drop_id,offset,len` | 拖放文件分块读取（`drop_id` 来自 `FILE_RECEIVE`） |
-| `CAMERA_PULL` | `seq,wait_ms` | 有新帧 `{ok,seq,bytes}`+整帧 YUYV；无新帧 `{ok,true,bytes:0}`；流未启动回 `{ok:false,error:"camera_not_started"}`、采集结束回 `摄像头采集中断: …`，客机计数 50 次后停流（`agent/CameraStream.java:128-173`；宿主 `bridge.rs` 的 `CAMERA_PULL` 分支，2026-12-06 实现） |
+| `CAMERA_PULL` | `seq,wait_ms` | 有新帧 `{ok,seq,bytes}`+一整帧（`yuyv` 恰好 `width×height×2` 字节；`mjpg` 不超过 4 MiB，按 SOI/EOI 切帧）；无新帧 `{ok,true,bytes:0}`；流未启动回 `{ok:false,error:"camera_not_started"}`、采集结束回 `摄像头采集中断: …`，客机计数 50 次后停流（`agent/CameraStream.java:128-190`；宿主 `bridge.rs` 的 `CAMERA_PULL` 分支，2026-12-06 实现） |
 | `FRAME_POLL` | `window_id,seq,width,height,stride,rect:[x,y,w,h],bytes` | 请求带 RGBA 载荷，应答 `accepted:bool`；非法/无窗口为 false，客机丢帧不重发 |
 
 分块与上限：客机 `CHUNK=1 MiB`（`agent/DataClient.java:14`），宿主单块 ≤**4 MiB**（`bridge.rs:40`），单帧 ≤**16 MiB**，超限帧也要把载荷读掉再回 `accepted:false`，否则整条数据通道错位（`bridge.rs:1747-1766`）。`FRAME_POLL` 像素为 `RGBA_8888`，`seq` 单调，首帧/缩放后首帧为整帧、之后只发脏区（ADR-0022）。冻结（多窗口首发默认关闭）。
@@ -94,14 +94,17 @@
 
 摄像头节点固定 `/dev/video10` = `0666 system camera`（`image/patches/device/google/cuttlefish/0001-openwsa-camera-video-device.patch:18-34`；`aosp17.sh:876-884`）。代理是平台签名 priv-app，冻结后可作系统应用更新；宿主不得依赖其 `versionName`，只依赖本文件协议与 `STATUS_REPORT`。冻结。
 
+共享目录守护进程 `openwsa_sharefs` 独立于代理：域 `openwsa_sharefs`（`coredomain`），`system_ext/bin/openwsa_sharefs` + `system_ext/etc/init/openwsa_sharefs.rc`，以 `root:media_rw` 挂 `/mnt/openwsa` 并 bind 到 `/data/media/0/OpenWSA`，复用 5001 的 `FS_*` 协议；只有宿主 `--share` 授权根非空时才暴露（ADR-0013）。
+
 ## 7. 版本与身份
 
 | 项 | 值/规则 | 依据 |
 |---|---|---|
-| 镜像版本 | `ro.openwsa.image.version=1.0.0`（两变体相同） | `openwsa_x86_64.mk:103-106`；`aosp17.sh:1052-1057` |
+| 镜像版本 | `ro.openwsa.image.version=1.1.0`（两变体相同） | `openwsa_x86_64.mk:132`；`aosp17.sh:1164,1380` |
 | 构建变体 | `ro.build.type=user` 或 `userdebug`，同源码两套镜像，只差变体 | ADR-0025:18 |
 | 指纹 | 形状 `OpenWSA/openwsa_x86_64/openwsa_x86_64:17/<id>/<inc>:<user\|userdebug>/test-keys`；宿主**只用于展示/日志**，不得据此判定兼容性 | 产品变量+AOSP 规则；b12 验收 `docs/status/2026-12-05-image-freeze-b12.md:57` |
-| ARM 翻译 | `ro.dalvik.vm.native.bridge=libberberis_arm64.so`（Digitalis，随镜像冻结） | ADR-0004；b12 验收 `docs/status/2026-12-05-image-freeze-b12.md:67` |
+| ARM 翻译 | `ro.dalvik.vm.native.bridge` 不再静态写入：`openwsa.rc` 在 early-init 按 `ro.boot.openwsa.native_bridge` 写入 `libberberis_arm64.so`（默认）、`libndk_translation.so`（用户自备、经本地重打包注入）或 `0` | ADR-0004；`openwsa.rc`；`prepare-whp.py --native-bridge` |
+| 共享目录 | 宿主 `--share` 的授权根经 5001 的 `FS_ROOTS` 暴露；`openwsa_sharefs` 挂 `/mnt/openwsa` 并 bind 到 `/data/media/0/OpenWSA`，SAF 路径保持可用 | ADR-0013；`guest/sharefs/` |
 
 宿主据此做什么：开机以 `STATUS_REPORT.boot_completed` 为准；`openwsa status` 展示 `image_version/build_type/decoders` 并写 `<run_dir>/guest-status.json`；功能开关按**字段/op 是否存在**判断，不按版本号猜；新镜像版本号更高且 `PING.protocol` 不变即应继续兼容。
 
@@ -119,12 +122,12 @@
 10. **图形**：virtio-gpu + gfxstream 上下文/资源兼容；单窗口直上屏可用；`--gpu 2d` 只改宿主 bootconfig。
 11. **版本策略**：只允许加字段/加 op/加通道；不删字段、不改语义、不改变“客机发起/宿主应答”的进程模型。破坏性变更必须改 `PING.protocol`，镜像能力变化用 `ro.openwsa.image.version` 表达。
 
-## 9. b12 新增项与未实现项（写作时核对）
+## 9. b12/1.1.0 新增项（写作时核对）
 
 | 项 | 状态 | 位置 |
 |---|---|---|
-| `STATUS_REPORT` 的 `image_version/build_type/decoders` | **b12 新增**，客机+宿主已在工作区合入 | `agent/AgentService.java:270-289`；`bridge.rs:1502-1538` |
+| `STATUS_REPORT` 的 `image_version/build_type/decoders/agent_version` | **b12 新增**前三项，**1.1.0 新增** `agent_version`；客机+宿主已在工作区合入 | `agent/AgentService.java:270-300`；`bridge.rs:1502-1538` |
 | `DISPLAY_DENSITY` | **b12 新增**，客机+宿主已在工作区合入 | `bridge.rs:378-380,429-431`；`agent/CommandRouter.java:136,225-243` |
-| 四编码组件、`VIDEO_CONFIGURE` 扩 `vp9|av1`、`VIDEO_SUBMIT` 加 `width/height` | **b12 新增**：客机四组件、宿主四编码、协议文档、镜像预检/patch 均已在工作区合入，随 b12 镜像生效 | `codec2/Android.bp`；`codec2/OpenWsaVideoChannel.cpp:362-364`；`video.rs:1112-1120`；`video_ffmpeg.rs:137-290`；`aosp17.sh:917-946` |
-| `CAMERA_PULL` 宿主实现 | **2026-12-06 已实现**：`openwsa camera stream` 启动 ffmpeg dshow 采集（缩放到客机要的尺寸），`--format yuyv` 走 rawvideo、`--format mjpg` 走 MJPEG 并按 SOI/EOI 切帧（**Camera2 可见的只有 MJPEG**：镜像里的 V4L2 外接摄像头 HAL 只接受 `V4L2_PIX_FMT_MJPEG`/Z16）；数据通道 `CAMERA_PULL` 按 `seq` 交付最新帧；`openwsa camera stop` 同时停宿主采集与客机流。宿主交付帧数/字节数记在 `<run_dir>/data.log`。**镜像侧还差两步**：把 bootconfig 的 APEX 选择翻到 `.v4l2` 变体、并在客机代理开流后重启 `vendor.camera.provider-ext`（HAL 只在启动/节点增删时扫描，`exclusive_caps=1` 下开机扫不到），另外代理要在 `VIDIOC_S_FMT` 后 mmap loopback 的共享 buffer（v4l2loopback 的 `DQBUF` 要求 `V4L2_BUF_FLAG_MAPPED`）。见[客机 Camera2 看见宿主摄像头的两个硬条件](../status/2026-12-06-camera-provider-mjpeg.md) | `camera.rs`、`bridge.rs`、`commands.rs`；`agent/CameraStream.java:128-173` |
+| 四编码组件、`VIDEO_CONFIGURE` 扩 `vp9\|av1`、`VIDEO_SUBMIT` 加 `width/height` | **b12 新增**：客机四组件、宿主四编码、协议文档、镜像预检/patch 均已在工作区合入，随 b12 镜像生效 | `codec2/Android.bp`；`codec2/OpenWsaVideoChannel.cpp:362-364`；`video.rs:1112-1120`；`video_ffmpeg.rs:137-290`；`aosp17.sh:917-946` |
+| `CAMERA_PULL` 宿主实现与镜像侧闭环 | **2026-12-06 宿主实现，1.1.0 镜像闭环**：`openwsa camera stream` 启动 ffmpeg dshow 采集（缩放到客机要的尺寸），`--format yuyv` 走 rawvideo、`--format mjpg` 走 MJPEG 并按 SOI/EOI 切帧（**Camera2 可见的只有 MJPEG**：镜像里的 V4L2 外接摄像头 HAL 只接受 `V4L2_PIX_FMT_MJPEG`/Z16）；数据通道 `CAMERA_PULL` 按 `seq` 交付最新帧；`openwsa camera stop` 同时停宿主采集与客机流。1.1.0 镜像侧四项已落地：bootconfig 固定 `.v4l2` APEX 变体（`prepare-whp.py`/`BoardConfig.mk`）、代理写完首帧置 `sys.openwsa.camera.stream=1` 并由 `openwsa.rc` 重启 `vendor.camera.provider-ext`、`nativeOpen` 在 `VIDIOC_S_FMT` 后 mmap loopback buffer、产品默认 `mjpg` 并安装 `external_camera_config.xml`。见[客机 Camera2 看见宿主摄像头的两个硬条件](../status/2026-12-06-camera-provider-mjpeg.md) | `camera.rs`、`bridge.rs`、`commands.rs`；`agent/CameraStream.java:128-190`；`agentbridge.c` |
 | user 变体无串口、开机/DPI 走代理 | **b12 新增**（ADR-0025 要求，启动器+代理工作区） | ADR-0025:25-32；`console.rs:1-7` |
