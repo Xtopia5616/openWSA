@@ -66,6 +66,28 @@ impl Report {
     }
 }
 
+pub fn format_report(report: &Report) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "openwsa {} doctor\r\n\r\n",
+        env!("CARGO_PKG_VERSION")
+    ));
+    for (key, value) in &report.facts {
+        out.push_str(&format!(
+            "{key:<12} {}\r\n",
+            value.replace('\n', "\r\n             ")
+        ));
+    }
+    if !report.checks.is_empty() {
+        out.push_str("\r\n检查\r\n");
+        for check in &report.checks {
+            out.push_str(&format!("{:<6} {}\r\n", check.level.tag(), check.text));
+        }
+    }
+    out.push_str(&format!("\r\n{}\r\n", report.summary));
+    out
+}
+
 pub fn print(report: &Report) {
     println!("openwsa {} doctor", env!("CARGO_PKG_VERSION"));
     println!();

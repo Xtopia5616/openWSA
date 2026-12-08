@@ -6,7 +6,6 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
-    ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -17,6 +16,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 101;
+const CMD_OPEN_GUI: usize = 1000;
 const CMD_STATUS: usize = 1001;
 const CMD_SHORTCUTS: usize = 1002;
 const CMD_TRIM_MEM: usize = 1003;
@@ -29,8 +29,30 @@ pub struct LauncherSettings {
     pub cpus: u32,
     pub mem_mib: u32,
     pub display: String,
+    pub dpi: String,
+    pub gpu: String,
+    pub window_mode: String,
+    pub fps: u32,
+    pub media_dir: String,
+    pub crosvm_path: String,
+    pub log_dir: String,
+    pub keymap_path: String,
+    pub restore_snapshot: String,
+    pub share_dirs: String,
+    pub release_repo: String,
+    pub release_mirror: String,
+    pub host_ime: bool,
+    pub clipboard_enabled: bool,
     pub mic_capture: bool,
+    pub host_proxy: bool,
+    pub enable_sensors: bool,
+    pub enable_sandbox: bool,
+    pub balloon_page_reporting: bool,
+    pub fixed_memory: bool,
     pub game_mode: bool,
+    pub fair_mode: bool,
+    pub keep_running: bool,
+    pub minimize_to_tray: bool,
 }
 
 impl Default for LauncherSettings {
@@ -39,10 +61,64 @@ impl Default for LauncherSettings {
             cpus: 4,
             mem_mib: 4096,
             display: "phone".to_string(),
+            dpi: "auto".to_string(),
+            gpu: "gfxstream-guest-angle".to_string(),
+            window_mode: "single".to_string(),
+            fps: 60,
+            media_dir: String::new(),
+            crosvm_path: String::new(),
+            log_dir: String::new(),
+            keymap_path: String::new(),
+            restore_snapshot: String::new(),
+            share_dirs: String::new(),
+            release_repo: crate::components::DEFAULT_RELEASE_REPO.to_string(),
+            release_mirror: String::new(),
+            host_ime: true,
+            clipboard_enabled: true,
             mic_capture: true,
+            host_proxy: false,
+            enable_sensors: true,
+            enable_sandbox: false,
+            balloon_page_reporting: false,
+            fixed_memory: false,
             game_mode: false,
+            fair_mode: false,
+            keep_running: true,
+            minimize_to_tray: true,
         }
     }
+}
+
+fn escape_toml_str(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn unescape_toml_str(v: &str) -> String {
+    let inner = v.trim();
+    let inner = inner
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(inner);
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 impl LauncherSettings {
@@ -60,6 +136,9 @@ impl LauncherSettings {
         let mut s = Self::default();
         for line in raw.lines() {
             let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
@@ -76,11 +155,35 @@ impl LauncherSettings {
                         s.mem_mib = n.clamp(1024, 65536);
                     }
                 }
-                "display" => {
-                    s.display = v.trim_matches('"').to_string();
+                "display" => s.display = unescape_toml_str(v),
+                "dpi" => s.dpi = unescape_toml_str(v),
+                "gpu" => s.gpu = unescape_toml_str(v),
+                "window_mode" => s.window_mode = unescape_toml_str(v),
+                "fps" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        s.fps = n.clamp(30, 240);
+                    }
                 }
+                "media_dir" => s.media_dir = unescape_toml_str(v),
+                "crosvm_path" => s.crosvm_path = unescape_toml_str(v),
+                "log_dir" => s.log_dir = unescape_toml_str(v),
+                "keymap_path" => s.keymap_path = unescape_toml_str(v),
+                "restore_snapshot" => s.restore_snapshot = unescape_toml_str(v),
+                "share_dirs" => s.share_dirs = unescape_toml_str(v),
+                "release_repo" => s.release_repo = unescape_toml_str(v),
+                "release_mirror" => s.release_mirror = unescape_toml_str(v),
+                "host_ime" => s.host_ime = v == "true",
+                "clipboard_enabled" => s.clipboard_enabled = v == "true",
                 "mic_capture" => s.mic_capture = v == "true",
+                "host_proxy" => s.host_proxy = v == "true",
+                "enable_sensors" => s.enable_sensors = v == "true",
+                "enable_sandbox" => s.enable_sandbox = v == "true",
+                "balloon_page_reporting" => s.balloon_page_reporting = v == "true",
+                "fixed_memory" => s.fixed_memory = v == "true",
                 "game_mode" => s.game_mode = v == "true",
+                "fair_mode" => s.fair_mode = v == "true",
+                "keep_running" => s.keep_running = v == "true",
+                "minimize_to_tray" => s.minimize_to_tray = v == "true",
                 _ => {}
             }
         }
@@ -93,10 +196,165 @@ impl LauncherSettings {
                 .map_err(|e| format!("创建设置目录 {} 失败: {e}", parent.display()))?;
         }
         let body = format!(
-            "# OpenWSA Launcher Settings\ncpus = {}\nmem_mib = {}\ndisplay = \"{}\"\nmic_capture = {}\ngame_mode = {}\n",
-            self.cpus, self.mem_mib, self.display, self.mic_capture, self.game_mode
+            "# OpenWSA Launcher Settings\n\
+cpus = {}\n\
+mem_mib = {}\n\
+display = \"{}\"\n\
+dpi = \"{}\"\n\
+gpu = \"{}\"\n\
+window_mode = \"{}\"\n\
+fps = {}\n\
+media_dir = \"{}\"\n\
+crosvm_path = \"{}\"\n\
+log_dir = \"{}\"\n\
+keymap_path = \"{}\"\n\
+restore_snapshot = \"{}\"\n\
+share_dirs = \"{}\"\n\
+release_repo = \"{}\"\n\
+release_mirror = \"{}\"\n\
+host_ime = {}\n\
+clipboard_enabled = {}\n\
+mic_capture = {}\n\
+host_proxy = {}\n\
+enable_sensors = {}\n\
+enable_sandbox = {}\n\
+balloon_page_reporting = {}\n\
+fixed_memory = {}\n\
+game_mode = {}\n\
+fair_mode = {}\n\
+keep_running = {}\n\
+minimize_to_tray = {}\n",
+            self.cpus,
+            self.mem_mib,
+            escape_toml_str(&self.display),
+            escape_toml_str(&self.dpi),
+            escape_toml_str(&self.gpu),
+            escape_toml_str(&self.window_mode),
+            self.fps,
+            escape_toml_str(&self.media_dir),
+            escape_toml_str(&self.crosvm_path),
+            escape_toml_str(&self.log_dir),
+            escape_toml_str(&self.keymap_path),
+            escape_toml_str(&self.restore_snapshot),
+            escape_toml_str(&self.share_dirs),
+            escape_toml_str(&self.release_repo),
+            escape_toml_str(&self.release_mirror),
+            self.host_ime,
+            self.clipboard_enabled,
+            self.mic_capture,
+            self.host_proxy,
+            self.enable_sensors,
+            self.enable_sandbox,
+            self.balloon_page_reporting,
+            self.fixed_memory,
+            self.game_mode,
+            self.fair_mode,
+            self.keep_running,
+            self.minimize_to_tray,
         );
         std::fs::write(path, body).map_err(|e| format!("写入设置 {} 失败: {e}", path.display()))
+    }
+
+    /// 将当前图形化启动器配置转换为 `openwsa run` 命令行参数。
+    pub fn to_run_args(&self) -> Vec<String> {
+        let mut args = vec!["run".to_string()];
+        args.push("--cpus".into());
+        args.push(self.cpus.clamp(1, 32).to_string());
+        args.push("--mem".into());
+        args.push(self.mem_mib.clamp(1024, 65536).to_string());
+
+        let display = match self.display.as_str() {
+            "phone" | "compact" | "highres" | "legacy" => self.display.as_str(),
+            _ => "phone",
+        };
+        args.push("--display".into());
+        args.push(display.into());
+
+        let dpi = self.dpi.trim();
+        if !dpi.is_empty() {
+            args.push("--dpi".into());
+            args.push(dpi.into());
+        }
+
+        let gpu = match self.gpu.as_str() {
+            "2d" | "gfxstream-guest-angle" => self.gpu.as_str(),
+            _ => "gfxstream-guest-angle",
+        };
+        args.push("--gpu".into());
+        args.push(gpu.into());
+
+        let window_mode = match self.window_mode.as_str() {
+            "multi" => "multi",
+            _ => "single",
+        };
+        args.push("--window-mode".into());
+        args.push(window_mode.into());
+
+        args.push("--fps".into());
+        args.push(self.fps.clamp(30, 240).to_string());
+
+        if !self.media_dir.trim().is_empty() {
+            args.push("--media".into());
+            args.push(self.media_dir.trim().into());
+        }
+        if !self.crosvm_path.trim().is_empty() {
+            args.push("--crosvm".into());
+            args.push(self.crosvm_path.trim().into());
+        }
+        if !self.log_dir.trim().is_empty() {
+            args.push("--log-dir".into());
+            args.push(self.log_dir.trim().into());
+        }
+        if !self.keymap_path.trim().is_empty() {
+            args.push("--keymap".into());
+            args.push(self.keymap_path.trim().into());
+        }
+        if !self.restore_snapshot.trim().is_empty() {
+            args.push("--restore".into());
+            args.push(self.restore_snapshot.trim().into());
+        }
+        for entry in self.share_dirs.split(';') {
+            let entry = entry.trim();
+            if !entry.is_empty() {
+                args.push("--share".into());
+                args.push(entry.into());
+            }
+        }
+
+        if !self.host_ime {
+            args.push("--guest-ime".into());
+        }
+        if !self.clipboard_enabled {
+            args.push("--no-clipboard".into());
+        }
+        if !self.mic_capture {
+            args.push("--no-mic".into());
+        }
+        if self.host_proxy {
+            args.push("--host-proxy".into());
+        }
+        if !self.enable_sensors {
+            args.push("--no-sensors".into());
+        }
+        if self.enable_sandbox {
+            args.push("--sandbox".into());
+        }
+        if self.balloon_page_reporting {
+            args.push("--balloon-page-reporting".into());
+        }
+        if self.fixed_memory {
+            args.push("--fixed-memory".into());
+        }
+        if self.game_mode {
+            args.push("--game-mode".into());
+        }
+        if self.fair_mode {
+            args.push("--fair-mode".into());
+        }
+        if self.keep_running {
+            args.push("--keep-running".into());
+        }
+        args
     }
 }
 
@@ -104,80 +362,14 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 生成并打开简洁的 HTML/HTA 宿主设置面板，不依赖 WebView2 运行时。
-pub fn open_settings_panel(settings_path: &Path) -> Result<(), String> {
-    let cur = LauncherSettings::load(settings_path);
-    let _ = cur.save(settings_path);
-    let hta_path = settings_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("openwsa-settings.hta");
-    let escaped_path = settings_path.display().to_string().replace('\\', "\\\\");
-    let html = format!(
-        r##"<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<title>OpenWSA 设置</title>
-<HTA:APPLICATION ID="OpenWSASettings" APPLICATIONNAME="OpenWSA Settings" BORDER="dialog" MAXIMIZEBUTTON="no" SCROLL="no" />
-<style>
-body {{ font-family: "Segoe UI", sans-serif; margin: 18px; background: #181a1f; color: #f0f2f5; }}
-label {{ display: block; margin-top: 10px; font-size: 13px; color: #c7ccd6; }}
-input, select {{ width: 100%; padding: 6px; margin-top: 4px; background: #23262e; color: #fff; border: 1px solid #3c4252; }}
-button {{ margin-top: 16px; padding: 8px 16px; background: #2b7cff; color: #fff; border: none; cursor: pointer; }}
-</style>
-</head>
-<body>
-<h3>OpenWSA 默认运行参数</h3>
-<label>CPU 核数 <input id="cpus" type="number" min="1" max="32" value="{cpus}"></label>
-<label>内存 (MiB) <input id="mem" type="number" min="1024" max="65536" value="{mem}"></label>
-<label>显示预设 <select id="display"><option value="phone">phone (720x1600)</option><option value="tablet">tablet (1920x1200)</option><option value="legacy">legacy (720x1080)</option></select></label>
-<label><input id="mic" type="checkbox" style="width:auto" {mic}> 启用麦克风采集 (virtio-snd)</label>
-<label><input id="game" type="checkbox" style="width:auto" {game}> 默认启用游戏模式</label>
-<button onclick="saveSettings()">保存配置</button>
-<p id="msg" style="font-size:12px;color:#7ee787"></p>
-<script>
-document.getElementById('display').value = "{display}";
-window.resizeTo(400, 440);
-function saveSettings() {{
-  var fso = new ActiveXObject("Scripting.FileSystemObject");
-  var f = fso.CreateTextFile("{path}", true, false);
-  f.WriteLine("# OpenWSA Launcher Settings");
-  f.WriteLine("cpus = " + document.getElementById("cpus").value);
-  f.WriteLine("mem_mib = " + document.getElementById("mem").value);
-  f.WriteLine('display = "' + document.getElementById("display").value + '"');
-  f.WriteLine("mic_capture = " + (document.getElementById("mic").checked ? "true" : "false"));
-  f.WriteLine("game_mode = " + (document.getElementById("game").checked ? "true" : "false"));
-  f.Close();
-  document.getElementById("msg").innerText = "已保存到 " + "{path}";
-}}
-</script>
-</body>
-</html>"##,
-        cpus = cur.cpus,
-        mem = cur.mem_mib,
-        display = cur.display,
-        mic = if cur.mic_capture { "checked" } else { "" },
-        game = if cur.game_mode { "checked" } else { "" },
-        path = escaped_path
-    );
-    std::fs::write(&hta_path, html)
-        .map_err(|e| format!("写出设置面板 {} 失败: {e}", hta_path.display()))?;
-
-    let verb = to_wide("open");
-    let file = to_wide(&hta_path.display().to_string());
-    // SAFETY: 传递有效以 NUL 结尾的宽字符串触发本地 HTA 设置窗口。
-    unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            file.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            1,
-        );
-    }
-    Ok(())
+/// 打开原生图形化启动器的「启动设置」页面（替代旧版 HTA 面板，避免丢失字段）。
+pub fn open_settings_panel(_settings_path: &Path) -> Result<(), String> {
+    let exe = crate::gui::backend::resolve_cli_exe();
+    std::process::Command::new(&exe)
+        .args(["gui", "--page", "settings"])
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("启动设置窗口失败：{e}"))
 }
 
 /// 启动持久系统托盘图标并处理菜单动作；收到退出命令时干净清理并退出。
@@ -265,6 +457,13 @@ unsafe extern "system" fn tray_wndproc(
                 AppendMenuW(
                     menu,
                     MF_STRING,
+                    CMD_OPEN_GUI,
+                    to_wide("打开图形化启动器").as_ptr(),
+                );
+                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                AppendMenuW(
+                    menu,
+                    MF_STRING,
                     CMD_STATUS,
                     to_wide("查看运行状态").as_ptr(),
                 );
@@ -312,6 +511,11 @@ unsafe extern "system" fn tray_wndproc(
                 let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("openwsa.exe"));
                 let log_dir = state.log_dir.to_string_lossy().to_string();
                 match cmd {
+                    CMD_OPEN_GUI => {
+                        let _ = std::process::Command::new(&exe)
+                            .args(["gui", "--log-dir", &log_dir])
+                            .spawn();
+                    }
                     CMD_STATUS => {
                         let _ = std::process::Command::new(&exe)
                             .args(["status", "--log-dir", &log_dir])
@@ -362,13 +566,52 @@ mod tests {
         let orig = LauncherSettings {
             cpus: 6,
             mem_mib: 6144,
-            display: "tablet".to_string(),
+            display: "highres".to_string(),
+            dpi: "320".to_string(),
+            gpu: "2d".to_string(),
+            window_mode: "multi".to_string(),
+            fps: 120,
+            media_dir: r"D:\OpenWSA\media".to_string(),
+            crosvm_path: r"D:\OpenWSA\crosvm.exe".to_string(),
+            log_dir: r"D:\OpenWSA\logs".to_string(),
+            keymap_path: r"D:\OpenWSA\fps.toml".to_string(),
+            restore_snapshot: r"D:\OpenWSA\snap".to_string(),
+            share_dirs: r"work=D:\Share;docs=C:\Docs".to_string(),
+            release_repo: "myorg/openwsa".to_string(),
+            release_mirror: "https://gh-proxy.com/".to_string(),
+            host_ime: false,
+            clipboard_enabled: false,
             mic_capture: false,
+            host_proxy: true,
+            enable_sensors: false,
+            enable_sandbox: true,
+            balloon_page_reporting: true,
+            fixed_memory: true,
             game_mode: true,
+            fair_mode: true,
+            keep_running: true,
+            minimize_to_tray: false,
         };
         orig.save(&path).unwrap();
         let loaded = LauncherSettings::load(&path);
         assert_eq!(orig, loaded);
+
+        let args = loaded.to_run_args();
+        assert_eq!(args[0], "run");
+        assert!(args.windows(2).any(|w| w == ["--cpus", "6"]));
+        assert!(args.windows(2).any(|w| w == ["--mem", "6144"]));
+        assert!(args.windows(2).any(|w| w == ["--window-mode", "multi"]));
+        assert!(args.windows(2).any(|w| w == ["--fps", "120"]));
+        assert!(args.windows(2).any(|w| w == ["--share", r"work=D:\Share"]));
+        assert!(args.windows(2).any(|w| w == ["--share", r"docs=C:\Docs"]));
+        assert!(args.contains(&"--sandbox".to_string()));
+        assert!(args.contains(&"--game-mode".to_string()));
+        assert!(args.contains(&"--keep-running".to_string()));
+        // 确认生成的参数能被 cli::parse 完整解析无误。
+        assert!(matches!(
+            crate::cli::parse(args),
+            Ok(crate::cli::Command::Run(_))
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

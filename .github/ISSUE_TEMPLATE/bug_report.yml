@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        M0 阶段的问题大多与环境有关，请附上 `openwsa doctor` 的输出。
+        大多数启动与图形问题都与宿主机环境有关，请附上 `openwsa doctor` 的输出（也可在图形化启动器「环境诊断」页一键复制）。
   - type: textarea
     id: environment
     attributes:
@@ -15,7 +15,7 @@ body:
       placeholder: |
         Windows 11 Build 22631
         Intel Core ...，显卡驱动 ...
-        Rust 1.96.0
+        Rust 1.100.0
     validations:
       required: true
   - type: textarea

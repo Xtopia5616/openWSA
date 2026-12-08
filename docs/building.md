@@ -8,7 +8,7 @@
 - Rust 1.100 或更高，默认 `x86_64-pc-windows-msvc` 工具链；版本与组件（`rustfmt`、`clippy`）由仓库根目录的 `rust-toolchain.toml` 固定，rustup 首次运行时会自动安装
 - 已安装 Visual Studio 生成工具（C++ 桌面开发工作负载）
 
-当前 M0 脚手架只使用手写的 Win32 文档化接口声明，零第三方依赖。进入 M3 实现窗口、命名管道异步 I/O、受限令牌与系统集成时，计划引入官方零运行时开销的 `windows-sys` 绑定，并通过 `cargo vendor` 保持离线环境可构建。
+启动器（`openwsa.exe` 与 `openwsa-gui.exe`）使用 `eframe`（`egui` + `glow`）与 `rfd` 构建高 DPI 图形界面及原生系统对话框，并通过 `windows-sys` 实现原生 CLI、管道 I/O、注册表探测、多窗口渲染与托盘集成；可通过 `tools/dev/vendor.sh` 配合 `cargo vendor` 保持离线环境可构建。
 
 ### 命令
 
@@ -20,9 +20,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p openwsa-launcher -- doctor
 ```
 
-`doctor` 只读取系统状态，不创建虚拟机、不改注册表。默认退出码为 0，`--strict` 在任一检查失败时返回 1。持续集成使用默认模式做冒烟运行：托管 runner 通常没有启用 WHP，严格模式会让它失败。
+`doctor` 只读取系统状态，不创建虚拟机、不改注册表。默认退出码为 0，`--strict` 在任一检查失败时返回 1。持续集成使用默认模式做冒烟运行：托管 runner 通常没有启用 WHP，严格模式会让它失败。`doctor` 已包含系统剩余可提交内存（`available_page_file`，提前拦截大内存实例触发的 `Win32 1455`）、真实硬件 Vulkan 物理设备与软件 ICD 区分，以及非 Hyper-V 监控程序 CPUID 签名识别。
 
-M3 将在现有检查之上补齐三项探测：系统剩余可提交内存（`available_page_file`，提前拦截大内存实例触发的 `Win32 1455`）、区分真实硬件 Vulkan 物理设备与软件 ICD、如实报告非 Hyper-V 的第三方监控程序 CPUID 签名。
+构建完成后，可通过安装引导脚本一键部署到 `%LOCALAPPDATA%\OpenWSA`（含开始菜单快捷方式、用户 `PATH` 与 `.apk` 关联）：
+
+```powershell
+.\tools\installer\install-openwsa.ps1 -MediaDir <导出的镜像目录>
+```
 
 ### 持续集成
 
@@ -33,7 +37,7 @@ M3 将在现有检查之上补齐三项探测：系统剩余可提交内存（`a
 
 ## 系统镜像（M2）
 
-客机内核与系统镜像分开构建。内核用 `image/kernel.sh` 按官方内核的源码清单以 Kleaf 编译，构建机按 Linux x86_64、16 个以上逻辑 CPU、32 GB 内存与 150 GB 可用磁盘估算；日常直接跑 `preflight` + `build ... openwsa`，无需每次先编 `stock`。系统镜像用 `image/aosp17.sh` 从固定版本的 AOSP 17 源码构建基线及 `openwsa_x86_64` 产品，构建机按 64 GB 内存与 400 GB 可用磁盘准备；同步前脚本会强制校验最低可用磁盘，`stage` 采用校验后增量同步以保留未改动文件时间戳（并支持 `--digitalis` 与 `--agent` 解耦预编译包暂存），构建前先用 `preflight`（完整源码树可加 `--soong` 跑 `m nothing`）校验 `lunch` 变量、内核命令行、已暂存拷贝文件与第一阶段模块列表，支持 `--patches` 在干净检出基础上临时应用与复位 AOSP 项目补丁，增量重编镜像时可设置 `OPENWSA_SKIP_HOST_PACKAGE=1` 复用已有 host 包及 `OPENWSA_CCACHE=1` 启用宿主 `ccache`。构建命令、产物和 Windows 启动验收见 [系统镜像构建](../image/README.md)。
+客机内核与系统镜像分开构建。内核用 `image/kernel.sh` 按官方内核的源码清单以 Kleaf 编译，构建机按 Linux x86_64、16 个以上逻辑 CPU、32 GB 内存与 150 GB 可用磁盘估算；日常直接跑 `preflight` + `build ... openwsa`，无需每次先编 `stock`。系统镜像用 `image/aosp17.sh` 从固定版本的 AOSP 17 源码构建基线及 `openwsa_x86_64` 产品，构建机按 64 GB 内存与 400 GB 可用磁盘准备（双变体封版构建按 600 GB），云端建机、同步与收尾见 [云构建机工具](../tools/cloud/README.md)；同步前脚本会强制校验最低可用磁盘，`stage` 采用校验后增量同步以保留未改动文件时间戳（并支持 `--digitalis` 与 `--agent` 解耦预编译包暂存），构建前先用 `preflight`（完整源码树可加 `--soong` 跑 `m nothing`）校验 `lunch` 变量、内核命令行、已暂存拷贝文件与第一阶段模块列表，支持 `--patches` 在干净检出基础上临时应用与复位 AOSP 项目补丁，增量重编镜像时可设置 `OPENWSA_SKIP_HOST_PACKAGE=1` 复用已有 host 包及 `OPENWSA_CCACHE=1` 启用宿主 `ccache`。构建命令、产物和 Windows 启动验收见 [系统镜像构建](../image/README.md)。
 
 M0 与 M1 使用 Google 预编译的 Cuttlefish 镜像，不需要先搭建构建机。
 
@@ -51,7 +55,7 @@ M0 与 M1 使用 Google 预编译的 Cuttlefish 镜像，不需要先搭建构�
 
 - 当前 `vmm/crosvm/` 存放了 M0–M1 积累的 18 个补丁文件，M3 将收敛为独立 fork 仓库上的主题提交栈，避免多个显示补丁叠加修改同一文件引发冲突。
 - 实验阶段的 `-Sandbox` 构建（补丁 `0019`）因链接 Chromium 预编译 `libsandbox.lib` 而依赖机器上的 MSVC 调试版 UCRT（`ucrtbased.dll`），仅限装有 Windows SDK 的开发机使用；M4 发版前将移除该调试运行时依赖（[ADR-0017](adr/0017-vmm-sandbox-performance.md)）。
-- 当前实验启动脚本 `vmm/crosvm/run-direct.ps1` 需要 PowerShell 7 与 Python 3；M3 起由 `openwsa` 启动器直接接管进程编排，不再要求用户机器安装这两项外部运行时。
+- 现已由 `openwsa` 原生启动器（`openwsa run` / `openwsa` 图形界面）直接接管 VM 进程编排，不再要求用户机器安装 PowerShell 7 或 Python 3；`vmm/crosvm/run-direct.ps1` 仅保留用于早期实验复现。
 
 ## 故障排查
 

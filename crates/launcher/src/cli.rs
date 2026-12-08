@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use crate::gui::{GuiConfig, Page};
+use crate::setup::SetupConfig;
 use crate::vm::AppAction;
 use crate::vm::AppConfig;
 use crate::vm::BalloonAction;
@@ -15,6 +17,7 @@ use crate::vm::GpuMode;
 use crate::vm::KeymapValidateConfig;
 use crate::vm::LocationAction;
 use crate::vm::LocationConfig;
+use crate::vm::NativeBridge;
 use crate::vm::RunConfig;
 use crate::vm::SettingsConfig;
 use crate::vm::SnapshotConfig;
@@ -28,6 +31,7 @@ use crate::vm::video_ffmpeg::HwAccel;
 
 pub enum Command {
     Doctor { strict: bool },
+    Setup(SetupConfig),
     Run(Box<RunConfig>),
     Stop(StopConfig),
     Balloon(BalloonConfig),
@@ -39,6 +43,7 @@ pub enum Command {
     KeymapValidate(KeymapValidateConfig),
     Tray(TrayConfig),
     Settings(SettingsConfig),
+    Gui(GuiConfig),
     App(AppConfig),
     Version,
     Help,
@@ -165,6 +170,14 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Command, ParseErr
                 cfg.console_script = Some(PathBuf::from(next_value(&mut args, "--console-script")?))
             }
             "--no-sensors" => cfg.enable_sensors = false,
+            "--native-bridge" => {
+                let raw = next_value(&mut args, "--native-bridge")?;
+                let nb = NativeBridge::parse(&raw).map_err(|reason| ParseError::InvalidValue {
+                    flag: "--native-bridge".into(),
+                    reason,
+                })?;
+                cfg.native_bridge = Some(nb);
+            }
             "--keep-running" => cfg.keep_running = true,
             "--stop-after-idle" => {
                 cfg.stop_after_idle_secs = Some(parse_u64(
@@ -446,7 +459,7 @@ fn parse_camera(mut args: impl Iterator<Item = String>) -> Result<Command, Parse
     let mut width = 1280u32;
     let mut height = 720u32;
     let mut fps = 30u32;
-    let mut format = "yuyv".to_string();
+    let mut format = "mjpg".to_string();
     let mut source = "host".to_string();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -617,6 +630,32 @@ fn parse_tray(mut args: impl Iterator<Item = String>) -> Result<Command, ParseEr
     Ok(Command::Tray(TrayConfig { log_dir }))
 }
 
+fn parse_gui(mut args: impl Iterator<Item = String>) -> Result<Command, ParseError> {
+    let mut log_dir = None;
+    let mut initial_page = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Err(ParseError::Help),
+            "--log-dir" => log_dir = Some(PathBuf::from(next_value(&mut args, "--log-dir")?)),
+            "--page" => {
+                let raw = next_value(&mut args, "--page")?;
+                let page = Page::parse(&raw).ok_or_else(|| ParseError::InvalidValue {
+                    flag: "--page".into(),
+                    reason: format!(
+                        "支持 dashboard / components / apps / settings / devices / doctor / logs，收到 '{raw}'"
+                    ),
+                })?;
+                initial_page = Some(page);
+            }
+            other => return Err(ParseError::Unknown(other.to_string())),
+        }
+    }
+    Ok(Command::Gui(GuiConfig {
+        log_dir,
+        initial_page,
+    }))
+}
+
 fn parse_settings(args: impl Iterator<Item = String>) -> Result<Command, ParseError> {
     let mut open_ui = true;
     for arg in args {
@@ -627,6 +666,28 @@ fn parse_settings(args: impl Iterator<Item = String>) -> Result<Command, ParseEr
         }
     }
     Ok(Command::Settings(SettingsConfig { open_ui }))
+}
+
+fn parse_setup(mut args: impl Iterator<Item = String>) -> Result<Command, ParseError> {
+    let mut cfg = SetupConfig::default();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Err(ParseError::Help),
+            "--apply" | "--auto" => cfg.apply = true,
+            "--check" => cfg.check_only = true,
+            "--force" => {
+                cfg.force = true;
+                cfg.apply = true;
+            }
+            "--enable-whp" => cfg.enable_whp = true,
+            "--media" => cfg.media_dir = Some(PathBuf::from(next_value(&mut args, "--media")?)),
+            "--crosvm" => cfg.crosvm = Some(PathBuf::from(next_value(&mut args, "--crosvm")?)),
+            "--import" => cfg.import_path = Some(PathBuf::from(next_value(&mut args, "--import")?)),
+            "--download" => cfg.download_url = Some(next_value(&mut args, "--download")?),
+            other => return Err(ParseError::Unknown(other.to_string())),
+        }
+    }
+    Ok(Command::Setup(cfg))
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, ParseError> {
@@ -647,6 +708,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, ParseErr
             }
             Ok(Command::Doctor { strict })
         }
+        "setup" | "init" => parse_setup(args),
         "run" => parse_run(args),
         "stop" => parse_stop(args),
         "balloon" => parse_balloon(args),
@@ -658,6 +720,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, ParseErr
         "keymap" => parse_keymap(args),
         "tray" => parse_tray(args),
         "settings" => parse_settings(args),
+        "gui" => parse_gui(args),
         sub @ ("apps" | "launch" | "kill" | "install" | "status" | "focus" | "ime"
         | "shortcuts") => parse_app(sub, args),
         "version" | "--version" | "-V" => Ok(Command::Version),
@@ -672,6 +735,9 @@ pub fn print_help() {
 openwsa — OpenWSA 启动器
 
 用法:
+  openwsa                          打开图形化启动器（双击 openwsa.exe 同效）
+  openwsa setup [选项]            首次使用引导：检查就绪项、按硬件生成推荐配置、导入/下载组件与一键启用 WHP
+                                  选项：--apply/--auto、--check、--force、--enable-whp、--import <包>、--download <URL>、--media、--crosvm
   openwsa doctor [--strict]       检查本机是否满足 WHP 与图形条件
   openwsa run [选项]              直接启动 WHP 安卓实例（无需 PowerShell / Python）
   openwsa stop [选项]             向运行中的实例发送优雅关闭请求
@@ -690,12 +756,14 @@ openwsa — OpenWSA 启动器
   openwsa location [lat,lon|host|clear]  下发 Windows 定位或坐标给客机（M6）
   openwsa camera <list|push [图]> 枚举 Windows 摄像头或推送测试帧（M6）
   openwsa camera stream [选项]     把宿主摄像头推成客机连续视频流（/dev/video10），
-                                  --device <名字> --size WxH --fps N --format yuyv --source host|test
+                                  --device <名字> --size WxH --fps N --format mjpg --source host|test
   openwsa camera stop             停止连续视频流并关闭客机摄像头节点
   openwsa video <list|probe <文件>>  枚举宿主解码后端，或解码一段 Annex-B 码流（M6）\n                                  probe 支持 --backend auto|mf|ffmpeg 与 --hwaccel auto|qsv|d3d11va|none
   openwsa keymap validate <toml>  校验 gameDroid 键位映射与公平模式（M7）
   openwsa tray [--log-dir <目录>] 启动宿主常驻托盘与快捷菜单（M4）
-  openwsa settings [--print]      打开或打印宿主设置面板（M4）
+  openwsa settings [--print]      打开设置界面或打印当前配置（M4）
+  openwsa gui [--log-dir <目录>] [--page <页面>]
+                                  打开图形化启动器（等价于零控制台窗口的 openwsa-gui.exe）
   openwsa version                 输出版本
   openwsa help                    显示本帮助
 
@@ -742,6 +810,7 @@ run 常用选项:
   --console-script <文件>         启动完成后把追加到该文件的行写进 ttyS0（每条间隔 1.2 秒），
                                   输出落在 console-input.log；用于向客机下发调试命令
   --no-sensors                    禁用内置 sensors HAL 宿主响应
+  --native-bridge <模式>          覆盖 bootconfig NativeBridge：berberis | libndk | off
   --balloon-page-reporting        开启 virtio-balloon 空闲页回报
   --exit-stats                    退出时输出 VM exit 统计
   --keep-running                  启动后保持运行并启用命令管道（openwsa apps/launch/install）
@@ -1046,6 +1115,16 @@ mod tests {
             parse_args(&["settings", "--print"]),
             Ok(Command::Settings(s)) if !s.open_ui
         ));
+        assert!(matches!(
+            parse_args(&["gui", "--log-dir", r"D:\logs", "--page", "settings"]),
+            Ok(Command::Gui(g))
+                if g.log_dir.as_deref() == Some(Path::new(r"D:\logs"))
+                    && g.initial_page == Some(Page::Settings)
+        ));
+        assert!(matches!(
+            parse_args(&["gui"]),
+            Ok(Command::Gui(g)) if g.log_dir.is_none() && g.initial_page.is_none()
+        ));
     }
 
     #[test]
@@ -1086,7 +1165,7 @@ mod tests {
             other => panic!("unexpected action {other:?}"),
         }
 
-        // 默认值：1280x720@30、yuyv、host 源。
+        // 默认值：1280x720@30、mjpg、host 源（与 V4L2 外接摄像头 HAL 对齐）。
         let Ok(Command::Camera(cfg)) = parse_args(&["camera", "stream"]) else {
             panic!("expected default camera stream");
         };
@@ -1099,7 +1178,7 @@ mod tests {
                 fps: 30,
                 ref format,
                 ref source,
-            } if format == "yuyv" && source == "host"
+            } if format == "mjpg" && source == "host"
         ));
 
         assert!(matches!(
@@ -1109,6 +1188,49 @@ mod tests {
         assert!(matches!(
             parse_args(&["camera", "stream", "--size", "640"]),
             Err(ParseError::InvalidValue { flag, .. }) if flag == "--size"
+        ));
+    }
+
+    #[test]
+    fn setup_and_init_flags_parse() {
+        let Ok(Command::Setup(cfg)) = parse_args(&[
+            "setup",
+            "--auto",
+            "--enable-whp",
+            "--media",
+            r"D:\media",
+            "--crosvm",
+            r"D:\crosvm.exe",
+        ]) else {
+            panic!("expected Setup");
+        };
+        assert!(cfg.apply);
+        assert!(cfg.enable_whp);
+        assert!(!cfg.check_only);
+        assert_eq!(cfg.media_dir.as_deref(), Some(Path::new(r"D:\media")));
+        assert_eq!(cfg.crosvm.as_deref(), Some(Path::new(r"D:\crosvm.exe")));
+
+        assert!(matches!(
+            parse_args(&["init", "--check"]),
+            Ok(Command::Setup(c)) if c.check_only && !c.apply
+        ));
+    }
+
+    #[test]
+    fn run_parses_native_bridge_flag() {
+        let Ok(Command::Run(cfg)) = parse_args(&["run", "--native-bridge", "libndk"]) else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.native_bridge, Some(NativeBridge::Libndk));
+
+        let Ok(Command::Run(cfg)) = parse_args(&["run", "--native-bridge", "off"]) else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.native_bridge, Some(NativeBridge::Off));
+
+        assert!(matches!(
+            parse_args(&["run", "--native-bridge", "unknown"]),
+            Err(ParseError::InvalidValue { flag, .. }) if flag == "--native-bridge"
         ));
     }
 }

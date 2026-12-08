@@ -1,15 +1,66 @@
 //! `doctor` 子命令：判断本机是否具备运行 WHP 虚拟机与 gfxstream 渲染的条件。
 
-mod render;
+pub mod render;
 mod sysinfo;
 
 use std::process::ExitCode;
 
-use render::{Check, Level, Report};
+pub use render::{Check, Level, Report};
 use sysinfo::{
     EnvInfo, GpuInfo, MIN_WINDOWS_BUILD, MemoryInfo, OsInfo, VulkanDeviceCounts, VulkanStatus,
     WhpStatus,
 };
+
+/// 供 `setup` 自动配置与图形化就绪向导使用的结构化宿主环境摘要。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostSummary {
+    pub windows_build: u32,
+    pub windows_ok: bool,
+    pub whp_available: bool,
+    pub whp_status_text: String,
+    pub logical_cores: usize,
+    pub total_memory_bytes: u64,
+    pub commit_available_bytes: u64,
+    pub hardware_vulkan_devices: u32,
+    pub elevated: bool,
+}
+
+impl HostSummary {
+    fn from_env(env: &EnvInfo) -> Self {
+        let hardware_vulkan_devices = match &env.vulkan {
+            VulkanStatus::Devices(counts) => counts.hardware(),
+            _ => 0,
+        };
+        Self {
+            windows_build: env.os.build,
+            windows_ok: env.os.build >= MIN_WINDOWS_BUILD,
+            whp_available: matches!(env.whp, WhpStatus::Available),
+            whp_status_text: whp_line(&env.whp),
+            logical_cores: env.cpu.logical_cores,
+            total_memory_bytes: env.memory.total_bytes,
+            commit_available_bytes: env.memory.commit_available_bytes,
+            hardware_vulkan_devices,
+            elevated: env.elevated,
+        }
+    }
+}
+
+pub fn probe_with_summary() -> (Report, HostSummary) {
+    let env = sysinfo::collect();
+    let checks = checks(&env);
+    let report = Report {
+        facts: facts(&env),
+        summary: summary(&checks),
+        checks,
+    };
+    let host = HostSummary::from_env(&env);
+    (report, host)
+}
+
+pub fn probe_host_summary() -> HostSummary {
+    let env = sysinfo::collect();
+    HostSummary::from_env(&env)
+}
 
 pub fn run(strict: bool) -> ExitCode {
     let report = probe();
@@ -21,7 +72,7 @@ pub fn run(strict: bool) -> ExitCode {
     }
 }
 
-fn probe() -> Report {
+pub fn probe() -> Report {
     let env = sysinfo::collect();
     let checks = checks(&env);
     Report {
@@ -282,11 +333,13 @@ fn summary(checks: &[Check]) -> String {
         .filter(|check| check.level == Level::Warn)
         .count();
     if failures > 0 {
-        format!("结论：{failures} 项检查未通过，处理后才能开始 M0。")
+        format!(
+            "结论：{failures} 项必要条件未满足，处理后才能启动 OpenWSA（可运行 openwsa setup 查看引导）。"
+        )
     } else if warnings > 0 {
-        format!("结论：WHP 可用，另有 {warnings} 项建议在 M1 前处理。")
+        format!("结论：核心条件已满足，另有 {warnings} 项建议优化。")
     } else {
-        "结论：环境满足 M0 的启动条件。".to_string()
+        "结论：环境满足 OpenWSA 的启动条件。".to_string()
     }
 }
 

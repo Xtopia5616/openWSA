@@ -4,7 +4,7 @@ OpenWSA 让安卓应用在 Windows 11 上以接近原生的性能运行：每个
 
 项目定位为 Windows Subsystem for Android（WSA）停止服务后的开源继任者。系统镜像自建，虚拟化底座选用可裁剪的 VMM，性能目标为同一台机器上原生 Windows 成绩的 90%（CPU 跑分）与 80%（GPU 跑分）。项目不做商业发行版。OpenWSA 为工作名，正式名称在首个公开版本前确定。
 
-M0 与 M1 已完成。M1 在 Intel Arc B390 上验证了 gfxstream 的 Vulkan 与 GLES 通路，按四项标准选定 crosvm 为虚拟化底座；参考机的 Google Play Games PC 对照标记为无法启动，不计入完成判定。
+M0、M1、M2 与 M5、M8 已完成，M3/M4 桌面集成与启动器正收口，M6/M7 已完成大部分端到端验证。M1 在 Intel Arc B390 上验证了 gfxstream 的 Vulkan 与 GLES 通路，按四项标准选定 crosvm 为虚拟化底座；参考机的 Google Play Games PC 对照标记为无法启动，不计入完成判定。
 
 ## 已定决策
 
@@ -57,8 +57,8 @@ M0 与 M1 已完成。M1 在 Intel Arc B390 上验证了 gfxstream 的 Vulkan �
 | 事项 | 状态 |
 |---|---|
 | 技术路线（第三版） | 已定稿并随实施修订，见 [docs/design/technical-route-v3.md](docs/design/technical-route-v3.md) |
-| 架构决策记录 | 20 项，见 [docs/adr/README.md](docs/adr/README.md) |
-| 启动器脚手架与 `openwsa doctor` | 已完成基线，2026-11-25；M3 补齐提交内存、硬件 Vulkan 与启动编排 |
+| 架构决策记录 | 25 项，见 [docs/adr/README.md](docs/adr/README.md) |
+| 启动器与 `openwsa doctor` | 已完成基线、`openwsa` 原生编排（`run` / `apps` / `launch` / `install` 等）与基于 `eframe`/`egui` 的图形化启动器（`openwsa.exe` / `openwsa-gui.exe`），含提交内存、硬件 Vulkan 与监控程序检测 |
 | M0：crosvm 与 gameDroid VMM 的 WHP 基线 | 已完成。两个 VMM 在 WHP 上启动同一镜像，多核时钟达标，启动时间和空闲 CPU 已记录，crosvm 已采集 VM exit。最终交替 Geekbench 5 复测中，crosvm 的单核 / 多核中位数为 942 / 1777，gameDroid 为 893 / 1844。见 [M0 基线记录](docs/status/2026-11-25-m0-baseline.md) |
 | M1：gfxstream 与 VMM 底座定案 | 已完成，2026-11-29 收口。Intel 上两种 VMM 通过 Vulkan 与 GLES，已有 AVD 和原生 Windows 的 GLES 对照。crosvm 已验证 scanout 热插拔、受限 GPU 子进程和 WHP 回报页复用；四项标准已满足，[ADR-0002](docs/adr/0002-vmm-base-selection.md) 已定案 crosvm。参考机的 Google Play Games PC 对照标记为无法启动，不再尝试。参考机之外的显卡由 [GPU 兼容性矩阵](docs/gpu-compatibility.md)跟踪。见 [M1 VMM 评估](docs/status/2026-11-26-m1-vmm.md) |
 | M2 自建镜像流水线 | 已完成（2026-12-02）。干净版本号的最终 `openwsa` 内核已在本地 WSL2 完成合批编译与校验（`6.12.74-android16-6-g5d97738d6b33`，无 `-dirty` 后缀）；`openwsa_x86_64` 桌面镜像在云构建机完成整包构建，含 131 个自编内核模块，Digitalis 以源码方式合入，产物下载后 SHA-256 复核通过。WHP 验收通过：`sys.boot_completed` 28.48 秒、`desktop` 特征、dm-verity `enforcing`、`cpufreq` 与 `cpuidle` 为空、退出码全 0，GPU 读回探针 `VULKAN=PASS`（Arc B390）与 `GLES=PASS`（ANGLE 3.2），ARM64-only 探针实测翻译执行。见 [云端构建记录](docs/status/2026-12-02-m2-cloud-build.md)、[Digitalis 接入记录](docs/status/2026-12-02-digitalis-integration.md) 与 [系统镜像构建](image/README.md) |
@@ -70,15 +70,37 @@ M0 与 M1 已完成。M1 在 Intel Arc B390 上验证了 gfxstream 的 Vulkan �
 环境要求：
 
 - Windows 11 x86_64，Build 22000 或更高
-- 已启用“Windows 虚拟机监控程序平台”功能（WHP）
-- Rust 1.100 或更高，MSVC 工具链（版本由 `rust-toolchain.toml` 固定，rustup 会自动安装）
+- 已启用“Windows 虚拟机监控程序平台”功能（WHP；未开启时可通过安装脚本、`openwsa setup --enable-whp` 或图形界面一键提权启用）
+- 从源码构建时需要 Rust 1.100 或更高，MSVC 工具链（版本由 `rust-toolchain.toml` 固定，rustup 会自动安装）
+
+### 方式一：一键安装与自动配置（推荐）
+
+安装脚本同时支持**发行包解压目录**（同目录含 `openwsa.exe`、`crosvm.exe`、`gfxstream_backend.dll`、`media/`）与**源码仓库**（支持 `-AutoBuild` 自动编译）：
+
+```powershell
+# 自动探测组件、检查/提权开启 WHP、部署到 %LOCALAPPDATA%\OpenWSA、注册开始菜单与 .apk 关联，
+# 并按本机 CPU / 内存 / Vulkan 显卡自动生成推荐配置
+.\tools\installer\install-openwsa.ps1
+
+# 源码仓库中尚未编译时可加 -AutoBuild；自定义镜像目录可传 -MediaDir
+.\tools\installer\install-openwsa.ps1 -AutoBuild -MediaDir <导出的镜像目录>
+```
+
+安装完成后，从开始菜单打开 **OpenWSA** 即可使用。首次启动图形化启动器时，若尚未存在 `%LOCALAPPDATA%\OpenWSA\settings.toml`，启动器也会自动按本机硬件生成推荐配置，并在概览页展示启动前就绪检查清单；缺少 WHP 或组件路径时可直接按弹窗引导一键处理。
+
+### 方式二：命令行直接运行与引导
 
 ```powershell
 cargo build --workspace
-cargo run -p openwsa-launcher -- doctor
+cargo run -p openwsa-launcher                       # 图形化启动器（等价于双击 openwsa.exe）
+cargo run -p openwsa-launcher -- setup --auto       # 首次使用引导：就绪检查 + 按硬件写入推荐配置
+cargo run -p openwsa-launcher -- setup --enable-whp # WHP 未开启时通过 UAC 一键启用
+cargo run -p openwsa-launcher -- doctor             # 只做环境探测
 ```
 
-启动器只依赖 `windows-sys`（用于注册表读写）。需要离线构建时，在有网络的机器上先执行 `bash tools/dev/vendor.sh` 把依赖取到 `vendor/` 并写 `.cargo/config.toml`，之后就能用 `cargo build --workspace --offline` 构建；`vendor/` 不进版本库，CI 每次都会跑一遍这条路径。
+`openwsa.exe` 一个文件承担两种入口：不带参数时打开图形化启动器（含启动前就绪清单、实例控制、应用列表、智能推荐配置、设备工具、环境诊断与一键启用 WHP、运行日志，并支持拖放 `.apk` 安装），带子命令时按命令行工具运行。`openwsa-gui.exe` 是同实现的 windows 子系统入口，供需要零控制台窗口的快捷方式使用。
+
+启动器使用 `eframe`（`egui` + `glow`）与 `rfd` 实现图形化界面与原生文件选择框，并用 `windows-sys` 处理注册表、管道 I/O、多窗口渲染与系统托盘集成。需要离线构建时，在有网络的机器上先执行 `bash tools/dev/vendor.sh` 把依赖取到 `vendor/` 并写 `.cargo/config.toml`，之后就能用 `cargo build --workspace --offline` 构建；`vendor/` 不进版本库，CI 每次都会跑一遍这条路径。
 
 `doctor` 检查 Windows 版本、WHP 接口与虚拟机监控程序、VBS、固件虚拟化、显示适配器、Vulkan 设备、物理内存与可用提交内存、进程权限。Vulkan 部分按 `deviceType` 区分硬件设备与软件实现（SwiftShader、lavapipe 之类），只有软件实现时给出警告；可用提交内存（`available_page_file`）低于 4 GiB 时同样告警，避免启动客机时才撞上 Win32 1455；监控程序厂商取自 CPUID，识别到 VMware、VirtualBox 这类非 Hyper-V 的实现时给出警告。默认退出码为 0；`--strict` 在任一检查失败时返回 1，供安装脚本与 CI 调用。
 
@@ -106,19 +128,20 @@ Vulkan       加载器可用，2 个物理设备
 [info] VBS 正在运行：WHP 运行在 Hyper-V 之上，与 WSL2、VBS 共存
 [ok]   Vulkan 可用：2 个硬件设备，满足 gfxstream 宿主渲染条件
 
-结论：环境满足 M0 的启动条件。
+结论：环境满足 OpenWSA 的启动条件。
 ```
 
 ## 仓库结构
 
 | 路径 | 内容 | 许可证 |
 |---|---|---|
-| `crates/launcher` | 启动器与环境探测（`openwsa` 命令） | GPL-3.0-or-later |
-| `tools/m0`、`tools/m1`、`tools/m2` | M0–M2 的取镜像、构建 crosvm、GPU 与自由窗口验证脚本 | GPL-3.0-or-later |
-| `docs/design` | 技术路线与设计记录 | GPL-3.0-or-later |
-| `docs/adr` | 架构决策记录 | GPL-3.0-or-later |
+| `crates/launcher` | 启动器与环境探测（`openwsa` / `openwsa-gui`） | GPL-3.0-or-later |
+| `guest` | 客机桌面代理（`OpenWSAAgent`）与 Codec2 解码组件 | Apache-2.0 |
 | `image` | AOSP 设备树、内核配置与镜像构建 | Apache-2.0 |
 | `vmm` | crosvm 分支说明、补丁与启动脚本（源码在独立仓库） | BSD-3-Clause |
+| `tools/installer`、`tools/compat`、`tools/m0`–`tools/m7` | 安装引导、兼容性测试平台与里程碑验证脚本 | GPL-3.0-or-later |
+| `tools/cloud` | 云构建机带宽、构建与产物回传脚本 | Apache-2.0 |
+| `docs/design`、`docs/adr` | 技术路线、设计记录与架构决策记录 | GPL-3.0-or-later |
 | `.github` | CI 与协作模板 | — |
 
 ## 文档
@@ -131,8 +154,12 @@ Vulkan       加载器可用，2 个物理设备
 - [M2 启动与镜像构建验收](docs/status/2026-11-28-m2-cuttlefish-whp.md)
 - [架构决策记录](docs/adr/README.md)
 - [构建指南](docs/building.md)
+- [系统镜像构建](image/README.md)
+- [GPU 兼容性矩阵](docs/gpu-compatibility.md)
+- [应用兼容性报告](docs/compat/COMPATIBILITY.md)
 - [环境探测记录](docs/status/2026-11-25-environment.md)
 - [M0 脚本与 crosvm 说明](tools/m0/README.md)
+- [云构建机工具](tools/cloud/README.md)
 - [安全模型与漏洞报告](SECURITY.md)
 - [贡献指南](CONTRIBUTING.md)
 
