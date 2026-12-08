@@ -1,10 +1,10 @@
 //! OpenWSA 原生 VM 进程编排（替代 PowerShell / Python 运行时脚本）。
 
-mod apps;
+pub(crate) mod apps;
 mod bootconfig;
-mod bridge;
+pub(crate) mod bridge;
 pub mod camera;
-mod commands;
+pub(crate) mod commands;
 mod console;
 mod display;
 pub mod keymap;
@@ -38,6 +38,36 @@ pub use apps::AppConfig;
 pub use display::DisplayPreset;
 pub use display::GpuMode;
 pub use window::WindowMode;
+
+/// 客机 NativeBridge 后端模式（写入 initrd bootconfig 的 `androidboot.openwsa.native_bridge`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NativeBridge {
+    #[default]
+    Berberis,
+    Libndk,
+    Off,
+}
+
+impl NativeBridge {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "berberis" => Ok(Self::Berberis),
+            "libndk" | "libndk_translation" => Ok(Self::Libndk),
+            "off" | "0" | "none" => Ok(Self::Off),
+            other => Err(format!(
+                "不支持的 native-bridge 模式 '{other}'（支持 berberis / libndk / off）"
+            )),
+        }
+    }
+
+    pub fn bootconfig_value(self) -> &'static str {
+        match self {
+            Self::Berberis => "berberis",
+            Self::Libndk => "libndk",
+            Self::Off => "off",
+        }
+    }
+}
 
 static CONTROL_STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
 
@@ -99,6 +129,7 @@ pub struct RunConfig {
     pub debug_shell: bool,
     pub console_script: Option<PathBuf>,
     pub enable_sensors: bool,
+    pub native_bridge: Option<NativeBridge>,
     pub keep_running: bool,
     pub stop_after_idle_secs: Option<u64>,
     pub timeout_secs: u64,
@@ -142,6 +173,7 @@ impl Default for RunConfig {
             debug_shell: false,
             console_script: None,
             enable_sensors: true,
+            native_bridge: None,
             keep_running: false,
             stop_after_idle_secs: None,
             timeout_secs: 120,
@@ -280,8 +312,8 @@ struct MediaFiles {
     persistent_disk: Option<PathBuf>,
 }
 
-fn find_repo_root() -> Option<PathBuf> {
-    let mut cur = env::current_dir().ok()?;
+fn find_repo_root_from(start: PathBuf) -> Option<PathBuf> {
+    let mut cur = start;
     for _ in 0..8 {
         if cur.join("vmm").join("crosvm").is_dir() && cur.join("crates").join("launcher").is_dir() {
             return Some(cur);
@@ -293,57 +325,165 @@ fn find_repo_root() -> Option<PathBuf> {
     None
 }
 
-fn resolve_crosvm(explicit: Option<&Path>) -> Result<PathBuf, String> {
+pub(crate) fn find_repo_root() -> Option<PathBuf> {
+    env::current_dir()
+        .ok()
+        .and_then(find_repo_root_from)
+        .or_else(|| exe_dir().and_then(find_repo_root_from))
+}
+
+pub(crate) fn exe_dir() -> Option<PathBuf> {
+    env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+pub(crate) fn installed_data_dir() -> Option<PathBuf> {
+    env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("OpenWSA"))
+}
+
+fn find_in_path(binary_name: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(binary_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_crosvm(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(path) = explicit {
         if path.is_file() {
             return Ok(path.to_path_buf());
         }
         return Err(format!("指定的 crosvm 不存在：{}", path.display()));
     }
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join("crosvm.exe");
-        if sibling.is_file() {
-            return Ok(sibling);
+    if let Some(dir) = exe_dir() {
+        for rel in [
+            Path::new("crosvm.exe"),
+            Path::new("runtime\\crosvm.exe"),
+            Path::new("vmm\\crosvm.exe"),
+        ] {
+            let candidate = dir.join(rel);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    if let Some(dir) = installed_data_dir() {
+        for rel in [
+            Path::new("crosvm.exe"),
+            Path::new("runtime\\crosvm.exe"),
+            Path::new("vmm\\crosvm.exe"),
+        ] {
+            let candidate = dir.join(rel);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
         }
     }
     if let Some(repo) = find_repo_root() {
-        let dev_release = repo
-            .join(".artifacts")
-            .join("crosvm-gfx")
-            .join("release")
-            .join("crosvm.exe");
-        if dev_release.is_file() {
-            return Ok(dev_release);
+        let dev_candidates = [
+            repo.join(".artifacts")
+                .join("crosvm-gfx")
+                .join("release")
+                .join("crosvm.exe"),
+            repo.join(".m1")
+                .join("crosvm")
+                .join("release")
+                .join("crosvm.exe"),
+            repo.join(".m1")
+                .join("crosvm-sandbox")
+                .join("release")
+                .join("crosvm.exe"),
+            repo.join(".m0")
+                .join("crosvm")
+                .join("target")
+                .join("release")
+                .join("crosvm.exe"),
+            repo.join(".m0")
+                .join("src")
+                .join("crosvm")
+                .join("target")
+                .join("release")
+                .join("crosvm.exe"),
+            repo.join(".artifacts")
+                .join("crosvm")
+                .join("release")
+                .join("crosvm.exe"),
+            repo.join(".artifacts").join("crosvm.exe"),
+        ];
+        for candidate in dev_candidates {
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
         }
     }
-    Err("未找到 crosvm.exe；请使用 --crosvm <路径> 指定或放到 openwsa.exe 同目录".to_string())
+    if let Some(in_path) = find_in_path("crosvm.exe") {
+        return Ok(in_path);
+    }
+    Err(
+        "未找到 crosvm.exe；请前往「组件与下载」获取或导入组件，或在「启动设置」中手动指定"
+            .to_string(),
+    )
+}
+
+pub(crate) fn detect_crosvm_path(explicit: Option<&Path>) -> Option<PathBuf> {
+    resolve_crosvm(explicit).ok()
+}
+
+pub(crate) fn detect_media_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+    resolve_media(explicit).ok().map(|m| m.dir)
+}
+
+pub(crate) fn is_media_dir(dir: &Path) -> bool {
+    dir.join("os.cdisk").is_file()
+        && dir.join("kernel").is_file()
+        && dir.join("initrd.img").is_file()
+        && dir.join("cmdline.txt").is_file()
+}
+
+fn push_child_dirs_desc(parent: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(parent) else {
+        return;
+    };
+    let mut subs: Vec<PathBuf> = rd
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    subs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    out.extend(subs);
 }
 
 fn resolve_media(explicit: Option<&Path>) -> Result<MediaFiles, String> {
     let dir = if let Some(dir) = explicit {
         dir.to_path_buf()
-    } else if let Some(repo) = find_repo_root() {
-        let candidate_digitalis = repo.join(".artifacts").join("whp-digitalis");
-        let candidate_final = repo.join(".artifacts").join("whp-m2-final");
-        let candidate_local = repo.join("media");
-        if candidate_local.join("os.cdisk").is_file() {
-            candidate_local
-        } else if candidate_digitalis.join("os.cdisk").is_file() {
-            candidate_digitalis
-        } else if candidate_final.join("os.cdisk").is_file() {
-            candidate_final
-        } else {
-            return Err("未在当前仓库找到导出的 WHP 镜像目录，请传 --media <目录>".to_string());
-        }
     } else {
-        let local = PathBuf::from("media");
-        if local.join("os.cdisk").is_file() {
-            local
-        } else {
-            return Err("请使用 --media <目录> 指定导出的 OpenWSA 镜像".to_string());
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(dir) = exe_dir() {
+            candidates.push(dir.join("media"));
         }
+        if let Some(dir) = installed_data_dir() {
+            candidates.push(dir.join("media"));
+        }
+        candidates.push(PathBuf::from("media"));
+        if let Some(repo) = find_repo_root() {
+            candidates.push(repo.join("media"));
+            candidates.push(repo.join(".artifacts").join("whp-digitalis"));
+            candidates.push(repo.join(".artifacts").join("whp-m2-final"));
+            push_child_dirs_desc(&repo.join(".work"), &mut candidates);
+            push_child_dirs_desc(&repo.join(".artifacts"), &mut candidates);
+        }
+        candidates
+            .into_iter()
+            .find(|c| is_media_dir(c))
+            .ok_or_else(|| {
+                "未找到导出的 OpenWSA 镜像目录（需含 kernel / initrd.img / cmdline.txt / os.cdisk）；请前往「组件与下载」获取或导入，或在「启动设置」中选择"
+                    .to_string()
+            })?
     };
 
     let kernel = dir.join("kernel");
@@ -434,13 +574,36 @@ fn prepare_run_dir(base_dir: &Path, run_id: &str) -> Result<PathBuf, String> {
 
 pub(crate) fn build_child_path(crosvm: &Path) -> Option<String> {
     let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if !dirs.iter().any(|existing| existing == &dir) {
+            dirs.push(dir);
+        }
+    };
     if let Some(parent) = crosvm.parent() {
-        dirs.push(parent.to_path_buf());
+        push_unique(parent.to_path_buf());
+    }
+    if let Some(dir) = exe_dir() {
+        for sub in [dir.clone(), dir.join("runtime"), dir.join("vmm")] {
+            if sub.join("gfxstream_backend.dll").is_file() {
+                push_unique(sub);
+            }
+        }
+    }
+    if let Some(dir) = installed_data_dir() {
+        for sub in [dir.clone(), dir.join("runtime"), dir.join("vmm")] {
+            if sub.join("gfxstream_backend.dll").is_file() {
+                push_unique(sub);
+            }
+        }
     }
     if let Some(repo) = find_repo_root() {
-        let gfx = repo.join(".artifacts").join("gfxstream-build");
-        if gfx.join("gfxstream_backend.dll").is_file() {
-            dirs.push(gfx);
+        for gfx in [
+            repo.join(".artifacts").join("gfxstream-build"),
+            repo.join(".m1").join("gfxstream-build"),
+        ] {
+            if gfx.join("gfxstream_backend.dll").is_file() {
+                push_unique(gfx);
+            }
         }
     }
     if dirs.is_empty() {
@@ -505,20 +668,33 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
     let run_id = unique_run_id();
     let run_dir = prepare_run_dir(&state_root, &run_id)?;
 
-    // crosvm 的 2D 后端（Rutabaga2D）不提供 gfxstream 上下文，而 media 是按
-    // gfxstream 组装的，客机 Vulkan 会指到 ranchu。把 bootconfig 里的 Vulkan 换成
-    // 镜像自带的 SwiftShader（pastel），SurfaceFlinger 才能在 2D 下拿到 EGLConfig。
-    // 详见 `bootconfig.rs`。
-    let initrd_path = if cfg.gpu == GpuMode::TwoD {
+    // crosvm 的 2D 后端（Rutabaga2D）不提供 gfxstream 上下文，客机 Vulkan 需切到 pastel；
+    // 若用户显式指定 `--native-bridge`，同样通过重写 bootconfig 让 openwsa.rc 在 early-init 生效。
+    let mut bootconfig_updates: Vec<(&str, &str)> = Vec::new();
+    if cfg.gpu == GpuMode::TwoD {
+        bootconfig_updates.push((bootconfig::VULKAN_KEY, bootconfig::TWO_D_VULKAN_DRIVER));
+    }
+    if let Some(nb) = cfg.native_bridge {
+        bootconfig_updates.push((bootconfig::NATIVE_BRIDGE_KEY, nb.bootconfig_value()));
+    }
+    let initrd_path = if !bootconfig_updates.is_empty() {
         let bytes = fs::read(&media.initrd)
             .map_err(|e| format!("读取 {} 失败：{e}", media.initrd.display()))?;
-        let patched = bootconfig::rewrite_for_2d(&bytes)?;
+        let patched = bootconfig::rewrite_keys(&bytes, &bootconfig_updates)?;
         let path = run_dir.join("initrd.img");
         fs::write(&path, patched).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
-        println!(
-            "openwsa：2D 模式，客机 Vulkan 已切到 SwiftShader（{}）",
-            bootconfig::TWO_D_VULKAN_DRIVER
-        );
+        if cfg.gpu == GpuMode::TwoD {
+            println!(
+                "openwsa：2D 模式，客机 Vulkan 已切到 SwiftShader（{}）",
+                bootconfig::TWO_D_VULKAN_DRIVER
+            );
+        }
+        if let Some(nb) = cfg.native_bridge {
+            println!(
+                "openwsa：bootconfig NativeBridge 已设为 {}",
+                nb.bootconfig_value()
+            );
+        }
         path
     } else {
         media.initrd.clone()
@@ -871,6 +1047,10 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
             if !status.decoders.is_empty() {
                 println!("客机解码组件：{}", status.decoders.join(", "));
             }
+            if status.agent_version > 0 {
+                println!("客机代理版本：v{}", status.agent_version);
+            }
+            maybe_prompt_agent_upgrade(&command_pipe, status.agent_version, &stop_flag);
         }
         if cfg.dpi.is_some() || cfg.auto_dpi || cfg.preset != DisplayPreset::Legacy {
             // DPI 走代理命令通道：写 Settings.Secure.DISPLAY_DENSITY_FORCED（与 wm density 等价）。
@@ -979,6 +1159,63 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
         let _ = handle.join();
     }
     Ok(final_exit)
+}
+
+fn maybe_prompt_agent_upgrade(command_pipe: &str, guest_version: u64, stop: &AtomicBool) {
+    use std::io::{IsTerminal, Write};
+
+    let Some(bundled) = apps::detect_bundled_agent() else {
+        return;
+    };
+    if bundled.version_code <= guest_version {
+        return;
+    }
+    if !std::io::stdin().is_terminal() {
+        println!(
+            "openwsa：检测到新版客机代理 v{}（客机当前 v{}），可运行 `openwsa install \"{}\"` 升级",
+            bundled.version_code,
+            guest_version,
+            bundled.apk_path.display()
+        );
+        return;
+    }
+    print!(
+        "检测到新版客机代理 v{}（客机当前 v{}），是否立即安装升级？[y/N] ",
+        bundled.version_code, guest_version
+    );
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    if std::io::stdin().read_line(&mut answer).is_err() {
+        return;
+    }
+    let yes = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+    if !yes {
+        println!("已跳过客机代理升级。");
+        return;
+    }
+    let req = format!(
+        "{{\"op\":\"INSTALL_APK\",\"path\":{}}}",
+        bridge::json_escape(&bundled.apk_path.to_string_lossy())
+    );
+    match commands::send_request(command_pipe, &req) {
+        Ok(reply) => {
+            if let Some(cmd_id) = bridge::extract_json_u64(&reply, "command_id") {
+                println!("正在推送新版客机代理（命令 {cmd_id}）...");
+                match commands::wait_for_command_result(
+                    command_pipe,
+                    cmd_id,
+                    Duration::from_secs(45),
+                    stop,
+                ) {
+                    Ok(()) => println!("openwsa：客机代理已升级至 v{}。", bundled.version_code),
+                    Err(err) => eprintln!("openwsa：客机代理升级失败：{err}"),
+                }
+            } else {
+                eprintln!("openwsa：客机代理升级请求未被受理：{reply}");
+            }
+        }
+        Err(err) => eprintln!("openwsa：发送升级请求失败：{err}"),
+    }
 }
 
 /// 轮询客机代理 `STATUS_REPORT` 落盘文件的间隔（`guest-status.json`）。
@@ -1220,14 +1457,36 @@ fn read_control_pipe_from_state(log_dir: Option<&Path>) -> Option<String> {
 
 /// 从最近一次 `openwsa run` 写下的 `last-state.env` / `state.env` 里取 `key=` 的值。
 ///
-/// 先找 `log_dir`，再找仓库里几个开发用的默认日志目录；`control_pipe`、`command_pipe` 等
-/// 管道名都靠它定位运行中的实例。
-fn read_state_value(log_dir: Option<&Path>, key: &str) -> Option<String> {
+/// 先找显式 `log_dir`，再找持久化配置目录、安装目录与仓库开发默认目录；
+/// `control_pipe`、`command_pipe` 等管道名都靠它定位运行中的实例。
+pub(crate) fn read_state_value(log_dir: Option<&Path>, key: &str) -> Option<String> {
     let prefix = format!("{key}=");
     let mut candidates = Vec::new();
     if let Some(dir) = log_dir {
         candidates.push(dir.join("last-state.env"));
         candidates.push(dir.join("state.env"));
+    } else {
+        let settings_path = tray::LauncherSettings::default_path();
+        if settings_path.is_file() {
+            let settings = tray::LauncherSettings::load(&settings_path);
+            let cfg_log = settings.log_dir.trim();
+            if !cfg_log.is_empty() {
+                candidates.push(Path::new(cfg_log).join("last-state.env"));
+            }
+            let cfg_media = settings.media_dir.trim();
+            if !cfg_media.is_empty() {
+                candidates.push(Path::new(cfg_media).join("logs").join("last-state.env"));
+            }
+        }
+        if let Some(dir) = exe_dir() {
+            candidates.push(dir.join("logs").join("last-state.env"));
+            candidates.push(dir.join("media").join("logs").join("last-state.env"));
+        }
+        if let Some(dir) = installed_data_dir() {
+            candidates.push(dir.join("logs").join("last-state.env"));
+            candidates.push(dir.join("media").join("logs").join("last-state.env"));
+        }
+        candidates.push(PathBuf::from("media").join("logs").join("last-state.env"));
     }
     if let Some(repo) = find_repo_root() {
         candidates.push(
@@ -1638,22 +1897,31 @@ pub fn run_settings(cfg: SettingsConfig) -> ExitCode {
     let path = tray::LauncherSettings::default_path();
     let settings = tray::LauncherSettings::load(&path);
     if cfg.open_ui {
-        if let Err(err) = tray::open_settings_panel(&path) {
-            eprintln!("openwsa settings 失败：{err}");
-            return ExitCode::from(1);
-        }
+        crate::console::hide_owned_console();
+        crate::init_dpi_awareness();
+        crate::gui::run(crate::gui::GuiConfig {
+            log_dir: None,
+            initial_page: Some(crate::gui::Page::Settings),
+        })
     } else {
         println!(
-            "path={}\ncpus={}\nmem_mib={}\ndisplay={}\nmic_capture={}\ngame_mode={}",
+            "path={}\ncpus={}\nmem_mib={}\ndisplay={}\ndpi={}\ngpu={}\nwindow_mode={}\nfps={}\nmedia_dir={}\ncrosvm_path={}\nlog_dir={}\nmic_capture={}\ngame_mode={}",
             path.display(),
             settings.cpus,
             settings.mem_mib,
             settings.display,
+            settings.dpi,
+            settings.gpu,
+            settings.window_mode,
+            settings.fps,
+            settings.media_dir,
+            settings.crosvm_path,
+            settings.log_dir,
             settings.mic_capture,
             settings.game_mode
         );
+        ExitCode::SUCCESS
     }
-    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
@@ -1808,5 +2076,24 @@ mod tests {
         assert!(!crosvm_supports_mouse_bridge(&without));
         assert!(!crosvm_supports_mouse_bridge(&dir.join("missing.exe")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_dir_requires_all_four_boot_files() {
+        let dir = temp_run_dir("media-check");
+        assert!(!is_media_dir(&dir));
+        for name in ["kernel", "initrd.img", "cmdline.txt"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+            assert!(!is_media_dir(&dir));
+        }
+        std::fs::write(dir.join("os.cdisk"), b"x").unwrap();
+        assert!(is_media_dir(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_crosvm_reports_missing_explicit_path() {
+        let err = resolve_crosvm(Some(Path::new(r"Z:\nonexistent\crosvm.exe"))).unwrap_err();
+        assert!(err.contains("指定的 crosvm 不存在"), "{err}");
     }
 }

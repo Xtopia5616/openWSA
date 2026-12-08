@@ -12,14 +12,22 @@
 
 const MAGIC: &[u8] = b"#BOOTCONFIG\n";
 const TRAILER_LEN: usize = 8;
-const VULKAN_KEY: &str = "androidboot.hardware.vulkan";
+pub const VULKAN_KEY: &str = "androidboot.hardware.vulkan";
 const TWO_D_VULKAN: &str = "pastel";
+/// bootconfig 中声明 NativeBridge 模式的键名（对应客机 `ro.boot.openwsa.native_bridge`）。
+pub const NATIVE_BRIDGE_KEY: &str = "androidboot.openwsa.native_bridge";
 
 /// 2D 模式需要的客机 Vulkan 实现。
 pub const TWO_D_VULKAN_DRIVER: &str = TWO_D_VULKAN;
 
 /// 把 initrd 末尾 bootconfig 的 `androidboot.hardware.vulkan` 改成 SwiftShader。
+#[cfg(test)]
 pub fn rewrite_for_2d(initrd: &[u8]) -> Result<Vec<u8>, String> {
+    rewrite_keys(initrd, &[(VULKAN_KEY, TWO_D_VULKAN)])
+}
+
+/// 批量覆盖或追加 initrd 末尾 bootconfig 的键值（`#BOOTCONFIG\n` trailer 按同格式重写）。
+pub fn rewrite_keys(initrd: &[u8], updates: &[(&str, &str)]) -> Result<Vec<u8>, String> {
     let end = initrd
         .len()
         .checked_sub(MAGIC.len())
@@ -44,16 +52,18 @@ pub fn rewrite_for_2d(initrd: &[u8]) -> Result<Vec<u8>, String> {
         .filter(|line| !line.is_empty())
         .map(str::to_string)
         .collect();
-    let mut replaced = false;
-    for line in &mut lines {
-        let key = line.split(" = ").next().unwrap_or("").trim();
-        if key == VULKAN_KEY {
-            *line = format!("{VULKAN_KEY} = {TWO_D_VULKAN}");
-            replaced = true;
+    for &(target_key, target_val) in updates {
+        let mut replaced = false;
+        for line in &mut lines {
+            let key = line.split(" = ").next().unwrap_or("").trim();
+            if key == target_key {
+                *line = format!("{target_key} = {target_val}");
+                replaced = true;
+            }
         }
-    }
-    if !replaced {
-        lines.push(format!("{VULKAN_KEY} = {TWO_D_VULKAN}"));
+        if !replaced {
+            lines.push(format!("{target_key} = {target_val}"));
+        }
     }
 
     let mut new_body = String::new();
@@ -147,5 +157,23 @@ mod tests {
     #[test]
     fn rejects_initrd_without_bootconfig() {
         assert!(rewrite_for_2d(b"no bootconfig here").is_err());
+    }
+
+    #[test]
+    fn rewrites_multiple_keys_including_native_bridge() {
+        let initrd = build(
+            b"ramdisk",
+            "androidboot.hardware.vulkan = ranchu\nandroidboot.openwsa.native_bridge = berberis\n",
+        );
+        let patched = rewrite_keys(
+            &initrd,
+            &[(VULKAN_KEY, TWO_D_VULKAN), (NATIVE_BRIDGE_KEY, "libndk")],
+        )
+        .unwrap();
+        assert_eq!(boot_value(&patched, VULKAN_KEY).as_deref(), Some("pastel"));
+        assert_eq!(
+            boot_value(&patched, NATIVE_BRIDGE_KEY).as_deref(),
+            Some("libndk")
+        );
     }
 }

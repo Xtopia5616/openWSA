@@ -214,13 +214,67 @@ fn no_ffmpeg_error() -> String {
 /// 自己换候选解码器的应用才会回退。
 const HEVC_DECLINED: &str = "hevc declined: this image allocates 4 input slots, the host decoder needs 5 access units for the first frame; set OPENWSA_VIDEO_HEVC=1 for an image with the component fix";
 
-/// 宿主是否把 HEVC 交给本机解码。默认关闭：组件在 init 时拿到 `ok:false` 会返回
-/// C2_NOT_FOUND，应用立刻落到 `c2.android.hevc.decoder`，HEVC 至少能正常播放。
-/// 换了客机组件报 8（框架给 12 个槽位）的镜像/APEX 之后用 `OPENWSA_VIDEO_HEVC=1` 打开。
-fn hevc_host_decode_enabled() -> bool {
-    std::env::var("OPENWSA_VIDEO_HEVC")
-        .map(|value| env_flag_is_on(&value))
-        .unwrap_or(false)
+/// 宿主是否把 HEVC 交给本机解码：
+/// - 显式设置 `OPENWSA_VIDEO_HEVC` 时以环境变量为准（`1`/`on`/`true`/`yes` 开，`0`/`off` 关）；
+/// - 否则若客机上报 `image_version >= 1.1.0` 或请求中的 `input_delay >= 8`（已含 `173d6f2` 修复），自动启用；
+/// - 其余情况拒绝并回退到客机软解，避免 b12 冻结镜像的 4 槽位死等首帧。
+fn hevc_host_decode_enabled(env: &BridgeEnv, client_input_delay: Option<u64>) -> bool {
+    let env_override = std::env::var("OPENWSA_VIDEO_HEVC").ok();
+    let image_ver = env.guest_image_version();
+    hevc_host_decode_enabled_with(env_override.as_deref(), &image_ver, client_input_delay)
+}
+
+fn hevc_host_decode_enabled_with(
+    env_override: Option<&str>,
+    image_version: &str,
+    client_input_delay: Option<u64>,
+) -> bool {
+    if let Some(value) = env_override {
+        return env_flag_is_on(value);
+    }
+    if client_input_delay.unwrap_or(0) >= 8 {
+        return true;
+    }
+    parse_semver_triple(image_version).is_some_and(|ver| ver >= (1, 1, 0))
+}
+
+fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch_raw = parts.next().unwrap_or("0");
+    let patch_digits: String = patch_raw
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let patch = if patch_digits.is_empty() {
+        0
+    } else {
+        patch_digits.parse::<u64>().ok()?
+    };
+    Some((major, minor, patch))
+}
+
+fn video_configure_tuning_json() -> String {
+    let mut out = String::new();
+    for (env_key, json_key) in [
+        ("OPENWSA_VIDEO_INPUT_DELAY", "input_delay"),
+        ("OPENWSA_VIDEO_POLL_WAIT_MS", "poll_wait_ms"),
+        ("OPENWSA_VIDEO_POLL_ATTEMPTS", "poll_attempts"),
+        ("OPENWSA_VIDEO_SUBMIT_RETRIES", "submit_retries"),
+        ("OPENWSA_VIDEO_DRAIN_POLL_WAIT_MS", "drain_poll_wait_ms"),
+    ] {
+        if let Ok(raw) = std::env::var(env_key)
+            && let Ok(val) = raw.trim().parse::<u64>()
+        {
+            out.push_str(&format!(",\"{json_key}\":{val}"));
+        }
+    }
+    out
 }
 
 fn env_flag_is_on(value: &str) -> bool {
@@ -1154,8 +1208,9 @@ pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io:
                     write_json(pipe, "{\"ok\":false,\"error\":\"bad_codec\"}")?;
                     continue;
                 };
+                let client_input_delay = extract_json_u64(&line, "input_delay");
                 // 冻结镜像的 4 个输入槽位接不住宿主 HEVC 的首帧延迟，见 HEVC_DECLINED。
-                if codec == VideoCodec::Hevc && !hevc_host_decode_enabled() {
+                if codec == VideoCodec::Hevc && !hevc_host_decode_enabled(env, client_input_delay) {
                     env.log_line("video.log", HEVC_DECLINED);
                     write_json(
                         pipe,
@@ -1199,8 +1254,9 @@ pub fn handle_video_connection(pipe: &mut std::fs::File, env: &BridgeEnv) -> io:
                                 new_decoder.hardware()
                             ),
                         );
+                        let tuning_extra = video_configure_tuning_json();
                         let resp = format!(
-                            "{{\"ok\":true,\"codec\":\"{}\",\"hardware\":{},\"backend\":{}}}\n",
+                            "{{\"ok\":true,\"codec\":\"{}\",\"hardware\":{},\"backend\":{}{tuning_extra}}}\n",
                             codec.name(),
                             new_decoder.hardware(),
                             json_escape(&backend_name)
@@ -2599,6 +2655,15 @@ mod tests {
         for value in ["0", "off", "", "no", "disabled"] {
             assert!(!env_flag_is_on(value), "{value}");
         }
+        // 自动放行：image_version >= 1.1.0 或 input_delay >= 8；1.0.0 且无 input_delay 默认拒绝
+        assert!(!hevc_host_decode_enabled_with(None, "", None));
+        assert!(!hevc_host_decode_enabled_with(None, "1.0.0", Some(4)));
+        assert!(hevc_host_decode_enabled_with(None, "1.1.0", None));
+        assert!(hevc_host_decode_enabled_with(None, "1.2.3", None));
+        assert!(hevc_host_decode_enabled_with(None, "1.0.0", Some(8)));
+        // 环境变量显式覆盖优先
+        assert!(!hevc_host_decode_enabled_with(Some("0"), "1.1.0", Some(8)));
+        assert!(hevc_host_decode_enabled_with(Some("1"), "1.0.0", Some(4)));
     }
 
     #[test]

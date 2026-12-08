@@ -236,7 +236,7 @@ fn handle_command_request(line: &str, state: &Mutex<BridgeState>, env: &BridgeEn
                 .map(|name| bridge::json_escape(name))
                 .collect();
             format!(
-                "{{\"ok\":true,\"status\":{{\"boot_completed\":{},\"ime_ready\":{},\"accessibility\":{},\"notification\":{},\"display_count\":{},\"native_bridge\":{},\"image_version\":{},\"build_type\":{},\"decoders\":[{}],\"updated_ms\":{}}},\"commands\":[{}],\"apps\":{},\"notifications\":{}}}\n",
+                "{{\"ok\":true,\"status\":{{\"boot_completed\":{},\"ime_ready\":{},\"accessibility\":{},\"notification\":{},\"display_count\":{},\"native_bridge\":{},\"image_version\":{},\"agent_version\":{},\"build_type\":{},\"decoders\":[{}],\"updated_ms\":{}}},\"commands\":[{}],\"apps\":{},\"notifications\":{}}}\n",
                 status.boot_completed,
                 status.ime_ready,
                 status.accessibility,
@@ -244,6 +244,7 @@ fn handle_command_request(line: &str, state: &Mutex<BridgeState>, env: &BridgeEn
                 status.display_count,
                 bridge::json_escape(&status.native_bridge),
                 bridge::json_escape(&status.image_version),
+                status.agent_version,
                 bridge::json_escape(&status.build_type),
                 decoders.join(","),
                 status.updated_ms,
@@ -515,6 +516,7 @@ pub struct GuestStatusView {
     pub updated_ms: u64,
     pub boot_completed: bool,
     pub image_version: String,
+    pub agent_version: u64,
     pub build_type: String,
     pub decoders: Vec<String>,
 }
@@ -525,6 +527,7 @@ pub fn parse_status_response(reply: &str) -> GuestStatusView {
         updated_ms: bridge::extract_json_u64(reply, "updated_ms").unwrap_or(0),
         boot_completed: bridge::extract_json_bool(reply, "boot_completed").unwrap_or(false),
         image_version: bridge::extract_json_string(reply, "image_version").unwrap_or_default(),
+        agent_version: bridge::extract_json_u64(reply, "agent_version").unwrap_or(0),
         build_type: bridge::extract_json_string(reply, "build_type").unwrap_or_default(),
         decoders: bridge::extract_json_string_array(reply, "decoders"),
     }
@@ -726,10 +729,11 @@ mod tests {
 
     #[test]
     fn status_response_parses_image_identity() {
-        let reply = r#"{"ok":true,"status":{"boot_completed":true,"ime_ready":true,"accessibility":false,"notification":false,"display_count":1,"native_bridge":"0","image_version":"1.0.0","build_type":"userdebug","decoders":["c2.openwsa.avc.decoder","c2.openwsa.hevc.decoder"],"updated_ms":42},"commands":[],"apps":0,"notifications":0}"#;
+        let reply = r#"{"ok":true,"status":{"boot_completed":true,"ime_ready":true,"accessibility":false,"notification":false,"display_count":1,"native_bridge":"0","image_version":"1.0.0","agent_version":2,"build_type":"userdebug","decoders":["c2.openwsa.avc.decoder","c2.openwsa.hevc.decoder"],"updated_ms":42},"commands":[],"apps":0,"notifications":0}"#;
         let status = parse_status_response(reply);
         assert!(status.boot_completed);
         assert_eq!(status.image_version, "1.0.0");
+        assert_eq!(status.agent_version, 2);
         assert_eq!(status.build_type, "userdebug");
         assert_eq!(
             status.decoders,
@@ -757,11 +761,13 @@ mod tests {
             let mut guard = state.lock().unwrap();
             guard.status.boot_completed = true;
             guard.status.image_version = "1.0.0".to_string();
+            guard.status.agent_version = 2;
             guard.status.build_type = "user".to_string();
             guard.status.decoders = vec!["c2.openwsa.avc.decoder".to_string()];
         }
         let reply = handle_command_request("{\"op\":\"STATUS\"}\n", &state, &env);
         assert!(reply.contains("\"image_version\":\"1.0.0\""), "{reply}");
+        assert!(reply.contains("\"agent_version\":2"), "{reply}");
         assert!(reply.contains("\"build_type\":\"user\""), "{reply}");
         assert!(
             reply.contains("\"decoders\":[\"c2.openwsa.avc.decoder\"]"),

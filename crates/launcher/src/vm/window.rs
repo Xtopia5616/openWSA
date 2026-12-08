@@ -86,6 +86,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SetTimer;
 use windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW;
 use windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::TranslateMessage;
+use windows_sys::Win32::UI::WindowsAndMessaging::WM_ACTIVATE;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_CREATE;
@@ -104,6 +105,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::WM_NCDESTROY;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_PAINT;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_RBUTTONDOWN;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_RBUTTONUP;
+use windows_sys::Win32::UI::WindowsAndMessaging::WM_SETFOCUS;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_SIZE;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_XBUTTONDOWN;
@@ -120,6 +122,25 @@ unsafe extern "system" {
     fn DragQueryFileW(hdrop: isize, ifile: u32, filename: *mut u16, cch: u32) -> u32;
     fn DragFinish(hdrop: isize);
 }
+
+#[link(name = "imm32")]
+unsafe extern "system" {
+    fn ImmGetContext(hwnd: HWND) -> isize;
+    fn ImmReleaseContext(hwnd: HWND, himc: isize) -> i32;
+    fn ImmGetCompositionStringW(
+        himc: isize,
+        index: u32,
+        lpbuf: *mut core::ffi::c_void,
+        dwbuflen: u32,
+    ) -> i32;
+}
+
+const WM_IME_COMPOSITION_MSG: u32 = 0x010F;
+const WM_IME_CHAR_MSG: u32 = 0x0286;
+const GCS_RESULTSTR: u32 = 0x0800;
+const WA_INACTIVE: usize = 0;
+const VK_PROCESSKEY: u32 = 0xE5;
+const VK_PACKET: u32 = 0xE7;
 
 /// 多窗口模式的应用窗口默认客户区尺寸与像素密度（96 DPI 基准；实际按显示器缩放放大）。
 ///
@@ -236,6 +257,9 @@ pub enum WindowEvent {
         /// `false` 为竖向滚轮（`AXIS_VSCROLL`），`true` 为横向（`AXIS_HSCROLL`）。
         horizontal: bool,
     },
+    Focus {
+        window_id: u64,
+    },
 }
 
 impl WindowEvent {
@@ -269,6 +293,9 @@ impl WindowEvent {
                 format!(
                     "{{\"window_id\":{window_id},\"kind\":\"wheel\",\"x\":{x},\"y\":{y},\"delta\":{delta},\"axis\":\"{axis}\"}}"
                 )
+            }
+            Self::Focus { window_id } => {
+                format!("{{\"window_id\":{window_id},\"kind\":\"focus\"}}")
             }
         }
     }
@@ -840,6 +867,49 @@ impl WindowHost {
         }
     }
 
+    pub(crate) fn push_focus(&self, window_id: u64) {
+        let Some(shared) = self.window(window_id) else {
+            return;
+        };
+        let display_id = shared.display_id.load(Ordering::SeqCst);
+        if let Some(state) = self.state() {
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_app_window_focus(window_id as u32, display_id);
+        }
+        self.push_event(WindowEvent::Focus { window_id });
+    }
+
+    pub(crate) fn record_pointer_focus(&self, window_id: u64) {
+        let Some(shared) = self.window(window_id) else {
+            return;
+        };
+        let display_id = shared.display_id.load(Ordering::SeqCst);
+        if let Some(state) = self.state() {
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_app_window_focus(window_id as u32, display_id);
+        }
+    }
+
+    pub(crate) fn push_ime_commit(&self, window_id: u64, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(shared) = self.window(window_id) else {
+            return;
+        };
+        let display_id = shared.display_id.load(Ordering::SeqCst);
+        if let Some(state) = self.state() {
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_window_ime_commit(window_id as u32, display_id, text);
+        }
+    }
+
     pub(crate) fn push_drop(&self, window_id: u64, paths: Vec<PathBuf>) {
         if self.window(window_id).is_some() && !paths.is_empty() {
             self.drops
@@ -1102,12 +1172,53 @@ unsafe extern "system" fn window_proc(
                 }
                 0
             }
-            WM_KEYDOWN | WM_KEYUP => {
+            WM_SETFOCUS => {
                 if let Some(ctx) = window_ctx(hwnd)
-                    && let Some(keycode) = vk_to_android(wparam as u32)
+                    && let Some(host) = window_ctx_manager(ctx)
+                {
+                    host.push_focus(ctx.shared.id);
+                }
+                0
+            }
+            WM_ACTIVATE => {
+                if (wparam & 0xFFFF) != WA_INACTIVE
+                    && let Some(ctx) = window_ctx(hwnd)
+                    && let Some(host) = window_ctx_manager(ctx)
+                {
+                    host.push_focus(ctx.shared.id);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_KEYDOWN | WM_KEYUP => {
+                let vk = wparam as u32;
+                if vk != VK_PROCESSKEY
+                    && vk != VK_PACKET
+                    && let Some(ctx) = window_ctx(hwnd)
+                    && let Some(keycode) = vk_to_android(vk)
                     && let Some(host) = window_ctx_manager(ctx)
                 {
                     host.push_key(ctx.shared.id, keycode, msg == WM_KEYDOWN);
+                }
+                0
+            }
+            WM_IME_COMPOSITION_MSG => {
+                if ((lparam as u32) & GCS_RESULTSTR) != 0
+                    && let Some(text) = read_ime_result_string(hwnd)
+                    && let Some(ctx) = window_ctx(hwnd)
+                    && let Some(host) = window_ctx_manager(ctx)
+                {
+                    host.push_ime_commit(ctx.shared.id, text);
+                    return 0;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_IME_CHAR_MSG => {
+                if let Some(ch) = char::from_u32((wparam & 0xFFFF) as u32)
+                    && !ch.is_control()
+                    && let Some(ctx) = window_ctx(hwnd)
+                    && let Some(host) = window_ctx_manager(ctx)
+                {
+                    host.push_ime_commit(ctx.shared.id, ch.to_string());
                 }
                 0
             }
@@ -1217,6 +1328,9 @@ unsafe fn handle_mouse_button(hwnd: HWND, button: u32, down: bool, lparam: LPARA
         }
     }
     if let Some(host) = window_ctx_manager(ctx) {
+        if down {
+            host.record_pointer_focus(ctx.shared.id);
+        }
         let (x, y) = map_point(ctx, lo_word(lparam), hi_word(lparam));
         host.push_pointer(
             ctx.shared.id,
@@ -1226,6 +1340,32 @@ unsafe fn handle_mouse_button(hwnd: HWND, button: u32, down: bool, lparam: LPARA
             button,
             after,
         );
+    }
+}
+
+unsafe fn read_ime_result_string(hwnd: HWND) -> Option<String> {
+    // SAFETY: `hwnd` 属于当前消息线程；ImmGetContext / ImmReleaseContext 成对释放。
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc == 0 {
+            return None;
+        }
+        let bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, ptr::null_mut(), 0);
+        if bytes <= 0 {
+            ImmReleaseContext(hwnd, himc);
+            return None;
+        }
+        let units = (bytes as usize) / size_of::<u16>();
+        let mut buf = vec![0u16; units];
+        let copied =
+            ImmGetCompositionStringW(himc, GCS_RESULTSTR, buf.as_mut_ptr().cast(), bytes as u32);
+        ImmReleaseContext(hwnd, himc);
+        if copied <= 0 {
+            return None;
+        }
+        let actual_units = ((copied as usize) / size_of::<u16>()).min(buf.len());
+        let text = String::from_utf16_lossy(&buf[..actual_units]);
+        (!text.is_empty()).then_some(text)
     }
 }
 
@@ -1656,5 +1796,32 @@ mod tests {
         }
         assert_eq!(host.drain_events(2).len(), 2);
         assert_eq!(host.drain_events(10).len(), 3);
+    }
+
+    #[test]
+    fn focus_and_ime_commit_route_via_bridge_state() {
+        let host = WindowHost::new(
+            APP_WINDOW_WIDTH,
+            APP_WINDOW_HEIGHT,
+            APP_WINDOW_DPI,
+            None,
+            true,
+        );
+        let state = Arc::new(Mutex::new(BridgeState::default()));
+        host.attach_state(Arc::clone(&state));
+        let w1 = host.create("com.one", "").unwrap();
+        let w2 = host.create("com.two", "").unwrap();
+        host.push_focus(w2);
+        let events = host.drain_events(4);
+        assert_eq!(
+            events,
+            vec![format!("{{\"window_id\":{w2},\"kind\":\"focus\"}}")]
+        );
+        host.push_ime_commit(w1, "wrong-window".into());
+        host.push_ime_commit(w2, "中文输入".into());
+        let commits = state.lock().unwrap().drain_ime_commits();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].window_id, Some(w2 as u32));
+        assert_eq!(commits[0].text, "中文输入");
     }
 }

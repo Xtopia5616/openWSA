@@ -1,5 +1,5 @@
 diff --git a/gpu_display/src/gpu_display_win/mouse_input_manager.rs b/gpu_display/src/gpu_display_win/mouse_input_manager.rs
-index a85319aee..f964953ef 100644
+index a85319a..ce04dd7 100644
 --- a/gpu_display/src/gpu_display_win/mouse_input_manager.rs
 +++ b/gpu_display/src/gpu_display_win/mouse_input_manager.rs
 @@ -3,10 +3,13 @@
@@ -16,7 +16,15 @@ index a85319aee..f964953ef 100644
  
  use anyhow::Context;
  use anyhow::Result;
-@@ -101,6 +104,10 @@ pub(crate) struct MouseInputManager {
+@@ -93,6 +96,7 @@ pub(crate) struct MouseInputManager {
+     /// `WHEEL_DELTA` every time it is scrolled, a touchpad may produce much smaller amounts, so we
+     /// would want to accumulate it until `WHEEL_DELTA` is reached.
+     accumulated_wheel_delta: i16,
++    accumulated_hwheel_delta: i16,
+     mouse_mode: MouseMode,
+     /// Used to transform coordinates from the host window space to the virtual device space
+     transform: Transform2D<f64, HostWindowSpace, VirtualDisplaySpace>,
+@@ -101,6 +105,10 @@ pub(crate) struct MouseInputManager {
      virtual_display_box: Box2D<f64, VirtualDisplaySpace>,
      viewport: Option<Viewport>,
      primary_touch_down: bool,
@@ -27,7 +35,13 @@ index a85319aee..f964953ef 100644
  }
  
  impl MouseInputManager {
-@@ -124,6 +131,8 @@ impl MouseInputManager {
+@@ -119,11 +127,14 @@ impl MouseInputManager {
+             display_event_dispatcher,
+             mouse_pos: None,
+             accumulated_wheel_delta: 0,
++            accumulated_hwheel_delta: 0,
+             mouse_mode: MouseMode::Touchscreen,
+             transform,
              virtual_display_box,
              viewport: None,
              primary_touch_down: false,
@@ -36,7 +50,7 @@ index a85319aee..f964953ef 100644
          }
      }
  
-@@ -478,27 +487,80 @@ impl MouseInputManager {
+@@ -478,27 +489,87 @@ impl MouseInputManager {
          }
      }
  
@@ -95,10 +109,17 @@ index a85319aee..f964953ef 100644
 +        ));
 +    }
 +
-+    /// 把滚轮按格数写给客机代理；`delta` 为正表示向上（Windows 与 Android 同号）。
++    fn accumulate_hwheel_delta(&mut self, z_delta: i16) -> i32 {
++        let accumulated_delta = self.accumulated_hwheel_delta + z_delta;
++        self.accumulated_hwheel_delta = accumulated_delta % WHEEL_DELTA;
++        (accumulated_delta / WHEEL_DELTA) as i32
++    }
++
++    /// 把滚轮按格数写给客机代理；`delta` 为正表示向上/向右（Windows 与 Android 同号）。
 +    fn forward_mouse_wheel(
 +        &mut self,
 +        delta: i32,
++        axis: &str,
 +        cursor_pos: Option<Point2D<i32, HostWindowSpace>>,
 +    ) {
 +        if delta == 0 || self.mouse_mode != MouseMode::Touchscreen {
@@ -112,7 +133,7 @@ index a85319aee..f964953ef 100644
 +            return;
 +        };
 +        self.send_bridge_event(format!(
-+            "{{\"type\":\"mouse_wheel\",\"delta\":{},\"x\":{},\"y\":{}}}\n",
++            "{{\"type\":\"mouse_wheel\",\"axis\":\"{axis}\",\"delta\":{},\"x\":{},\"y\":{}}}\n",
 +            delta * WHEEL_DELTA as i32,
 +            guest.x,
 +            guest.y
@@ -126,7 +147,7 @@ index a85319aee..f964953ef 100644
      }
  
      pub(crate) fn set_viewport(&mut self, viewport: Viewport) {
-@@ -552,27 +614,31 @@ impl MouseInputManager {
+@@ -552,27 +623,31 @@ impl MouseInputManager {
                  // Safe because `l_param` comes from the window message and should contain valid
                  // numbers.
                  let (x, y) = get_x_y_from_lparam(*l_param);
@@ -172,18 +193,25 @@ index a85319aee..f964953ef 100644
              }
              MouseMessage::ForwardMouseButton { is_down } => {
                  self.handle_mouse_button_forward(window, *is_down)
-@@ -593,7 +659,9 @@ impl MouseInputManager {
+@@ -593,7 +668,16 @@ impl MouseInputManager {
                  }
  
                  let z_delta = GET_WHEEL_DELTA_WPARAM(*w_param);
 -                self.handle_mouse_wheel(window, z_delta, cursor_pos.ok());
 +                let cursor = cursor_pos.ok();
 +                let scaled_delta = self.handle_mouse_wheel(window, z_delta, cursor);
-+                self.forward_mouse_wheel(scaled_delta, cursor);
++                self.forward_mouse_wheel(scaled_delta, "y", cursor);
++            }
++            MouseMessage::MouseHWheel { w_param, l_param } => {
++                let (x, y) = get_x_y_from_lparam(*l_param);
++                let cursor = window.screen_to_client(Point2D::new(x, y)).ok();
++                let z_delta = GET_WHEEL_DELTA_WPARAM(*w_param);
++                let scaled_delta = self.accumulate_hwheel_delta(z_delta);
++                self.forward_mouse_wheel(scaled_delta, "x", cursor);
              }
              MouseMessage::SetCursor => {
                  return if self.should_capture_cursor(window) {
-@@ -699,6 +767,35 @@ fn get_x_y_from_lparam(l_param: LPARAM) -> (i32, i32) {
+@@ -699,6 +783,35 @@ fn get_x_y_from_lparam(l_param: LPARAM) -> (i32, i32) {
      (GET_X_LPARAM(l_param), GET_Y_LPARAM(l_param))
  }
  
@@ -220,10 +248,18 @@ index a85319aee..f964953ef 100644
      if ClipCursor(rect) == 0 {
          syscall_bail!("Failed to call ClipCursor()");
 diff --git a/gpu_display/src/gpu_display_win/window_message_processor.rs b/gpu_display/src/gpu_display_win/window_message_processor.rs
-index 55e1e6a1a..d8378f3e7 100644
+index 55e1e6a..6f1a732 100644
 --- a/gpu_display/src/gpu_display_win/window_message_processor.rs
 +++ b/gpu_display/src/gpu_display_win/window_message_processor.rs
-@@ -344,10 +344,10 @@ pub enum MouseMessage {
+@@ -258,6 +258,7 @@ impl From<UINT> for WindowVisibilityChange {
+ pub(crate) const WM_IME_COMPOSITION: UINT = 0x010F;
+ pub(crate) const WM_IME_CHAR: UINT = 0x0286;
+ pub(crate) const WM_DROPFILES: UINT = 0x0233;
++pub(crate) const WM_MOUSEHWHEEL: UINT = 0x020E;
+ pub(crate) const GCS_RESULTSTR: LPARAM = 0x0800;
+ 
+ /// General window messages that multiple modules may want to process, such as the window manager,
+@@ -344,10 +345,10 @@ pub enum MouseMessage {
      LeftMouseButton { is_down: bool, l_param: LPARAM },
      /// `WM_RBUTTONDOWN` or `WM_RBUTTONUP`, "posted when the user presses/releases the right mouse
      /// button while the cursor is in the client area of a window."
@@ -236,7 +272,16 @@ index 55e1e6a1a..d8378f3e7 100644
      /// `WM_XBUTTONDOWN` or `WM_XBUTTONUP`, "posted when the user presses/releases the forward
      /// mouse button while the cursor is in the client area of a window."
      ForwardMouseButton { is_down: bool },
-@@ -401,9 +401,11 @@ impl From<&MessagePacket> for WindowMessage {
+@@ -356,6 +357,8 @@ pub enum MouseMessage {
+     BackMouseButton { is_down: bool },
+     /// `WM_MOUSEWHEEL`, "sent to the focus window when the mouse wheel is rotated."
+     MouseWheel { w_param: WPARAM, l_param: LPARAM },
++    /// `WM_MOUSEHWHEEL`, "sent to the active window when the mouse's horizontal scroll wheel is tilted or rotated."
++    MouseHWheel { w_param: WPARAM, l_param: LPARAM },
+     /// `WM_SETCURSOR`, "sent to a window if the mouse causes the cursor to move within a window
+     /// and mouse input is not captured."
+     SetCursor,
+@@ -401,9 +404,11 @@ impl From<&MessagePacket> for WindowMessage {
              }),
              WM_RBUTTONDOWN | WM_RBUTTONUP => Self::Mouse(MouseMessage::RightMouseButton {
                  is_down: msg == WM_RBUTTONDOWN,
@@ -248,3 +293,11 @@ index 55e1e6a1a..d8378f3e7 100644
              }),
              WM_XBUTTONDOWN | WM_XBUTTONUP => Self::Mouse(if w_param & MK_XBUTTON1 == MK_XBUTTON1 {
                  MouseMessage::ForwardMouseButton {
+@@ -415,6 +420,7 @@ impl From<&MessagePacket> for WindowMessage {
+                 }
+             }),
+             WM_MOUSEWHEEL => Self::Mouse(MouseMessage::MouseWheel { w_param, l_param }),
++            WM_MOUSEHWHEEL => Self::Mouse(MouseMessage::MouseHWheel { w_param, l_param }),
+             WM_SETCURSOR => Self::Mouse(MouseMessage::SetCursor),
+             WM_SETFOCUS => Self::KeyboardFocus,
+             WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => Self::Key {

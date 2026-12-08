@@ -299,6 +299,8 @@ pub fn resolve_shared_path(roots: &[SharedRoot], virtual_path: &str) -> io::Resu
 pub struct ImeCommitEvent {
     pub seq: u64,
     pub scanout_id: u32,
+    pub window_id: Option<u32>,
+    pub display_id: Option<u32>,
     pub text: String,
 }
 
@@ -503,6 +505,8 @@ pub struct GuestStatus {
     pub native_bridge: String,
     /// `ro.openwsa.image.version`（缺失时为空串）。
     pub image_version: String,
+    /// `openwsa-agent.apk` 版本号（`versionCode`，缺失时为 0）。
+    pub agent_version: u64,
     /// `ro.build.type`（`user`/`userdebug`）。
     pub build_type: String,
     /// 可用解码组件名，筛选 `c2.openwsa.*`（MediaCodecList）。
@@ -550,6 +554,8 @@ pub struct BridgeEnv {
     /// `CAMERA_PULL` 从这里按需取最新一帧；`CAMERA_STREAM_STOP` 或新一次 START
     /// 时替换/停止。
     pub camera_stream: Mutex<Option<super::camera::CameraStreamHandle>>,
+    /// 客机上报的最近 `image_version`（供 `video.rs` 等无需持有 `BridgeState` 锁的模块读取）。
+    pub guest_image_version: Mutex<String>,
 }
 
 impl BridgeEnv {
@@ -570,7 +576,15 @@ impl BridgeEnv {
             staged_apk: Mutex::new(None),
             staged_drops: Mutex::new((0, VecDeque::new())),
             camera_stream: Mutex::new(None),
+            guest_image_version: Mutex::new(String::new()),
         }
+    }
+
+    pub fn guest_image_version(&self) -> String {
+        self.guest_image_version
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// 单窗口模式下启用 `Display 0` 的绝对坐标鼠标注入。
@@ -636,6 +650,8 @@ fn now_ms() -> u64 {
 #[derive(Default)]
 pub struct BridgeState {
     pub focused_scanout: u32,
+    pub focused_window_id: Option<u32>,
+    pub focused_display_id: Option<u32>,
     pub active_scanouts: BTreeSet<u32>,
     pub window_activation_seen: bool,
     next_seq: u64,
@@ -657,6 +673,13 @@ pub struct BridgeState {
 impl BridgeState {
     pub fn record_focus(&mut self, scanout_id: u32) {
         self.focused_scanout = scanout_id;
+        self.focused_window_id = None;
+        self.focused_display_id = Some(scanout_id);
+    }
+
+    pub fn record_app_window_focus(&mut self, window_id: u32, display_id: u32) {
+        self.focused_window_id = Some(window_id);
+        self.focused_display_id = Some(display_id);
     }
 
     pub fn record_window_activate(&mut self, scanout_id: u32, active: bool) {
@@ -682,12 +705,41 @@ impl BridgeState {
         self.ime_commits.push_back(ImeCommitEvent {
             seq: self.next_seq,
             scanout_id,
+            window_id: None,
+            display_id: None,
+            text,
+        });
+    }
+
+    /// 多窗口模式下由宿主窗口推入带目标 `window_id` / `display_id` 的 IME 提交。
+    pub fn push_window_ime_commit(&mut self, window_id: u32, display_id: u32, text: String) {
+        if let Some(active) = self.focused_window_id
+            && active != window_id
+        {
+            return;
+        }
+        self.next_seq += 1;
+        if self.ime_commits.len() >= MAX_IME_QUEUE {
+            self.ime_commits.pop_front();
+        }
+        self.ime_commits.push_back(ImeCommitEvent {
+            seq: self.next_seq,
+            scanout_id: display_id,
+            window_id: Some(window_id),
+            display_id: Some(display_id),
             text,
         });
     }
 
     pub fn drain_ime_commits(&mut self) -> Vec<ImeCommitEvent> {
-        self.ime_commits.drain(..).collect()
+        let active_window = self.focused_window_id;
+        self.ime_commits
+            .drain(..)
+            .filter(|ev| match (active_window, ev.window_id) {
+                (Some(active), Some(win)) => active == win,
+                _ => true,
+            })
+            .collect()
     }
 
     /// 把 crosvm 窗口的右键/中键事件转成 `EVENT_POLL` 事件。`button` 用 Android
@@ -706,10 +758,19 @@ impl BridgeState {
         ));
     }
 
-    /// 把 crosvm 窗口的滚轮转成 `EVENT_POLL` 事件；`delta` 以 120 为一格、正数向上。
+    /// 把 crosvm 窗口的滚轮转成 `EVENT_POLL` 事件；`delta` 以 120 为一格，`axis` 为 `"x"` 或 `"y"`。
     pub fn push_display0_wheel(&mut self, x: i32, y: i32, delta: i32) {
+        self.push_display0_wheel_axis(x, y, delta, "y");
+    }
+
+    pub fn push_display0_wheel_axis(&mut self, x: i32, y: i32, delta: i32, axis: &str) {
+        let axis_norm = if axis.eq_ignore_ascii_case("x") {
+            "x"
+        } else {
+            "y"
+        };
         self.push_display0_event(format!(
-            "{{\"window_id\":0,\"kind\":\"wheel\",\"x\":{x},\"y\":{y},\"delta\":{delta},\"axis\":\"y\"}}"
+            "{{\"window_id\":0,\"kind\":\"wheel\",\"x\":{x},\"y\":{y},\"delta\":{delta},\"axis\":\"{axis_norm}\"}}"
         ));
     }
 
@@ -842,7 +903,7 @@ fn json_unescape(raw: &str) -> String {
     out
 }
 
-pub(super) fn extract_json_string(line: &str, key: &str) -> Option<String> {
+pub(crate) fn extract_json_string(line: &str, key: &str) -> Option<String> {
     let pat = format!("\"{key}\"");
     let pos = line.find(&pat)?;
     let after_key = &line[pos + pat.len()..];
@@ -879,7 +940,7 @@ fn json_val_after_key<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     Some(after_key[colon + 1..].trim_start())
 }
 
-pub(super) fn extract_json_u64(line: &str, key: &str) -> Option<u64> {
+pub(crate) fn extract_json_u64(line: &str, key: &str) -> Option<u64> {
     let val = json_val_after_key(line, key)?;
     let digits: String = val.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse().ok()
@@ -894,7 +955,7 @@ pub(super) fn extract_json_f64(line: &str, key: &str) -> Option<f64> {
     num.parse().ok()
 }
 
-pub(super) fn extract_json_bool(line: &str, key: &str) -> Option<bool> {
+pub(crate) fn extract_json_bool(line: &str, key: &str) -> Option<bool> {
     let pat = format!("\"{key}\"");
     let pos = line.find(&pat)?;
     let after_key = &line[pos + pat.len()..];
@@ -1320,8 +1381,15 @@ pub fn handle_control_request(line: &str, state: &Mutex<BridgeState>, env: &Brid
             let items: Vec<String> = commits
                 .into_iter()
                 .map(|c| {
+                    let mut extra = String::new();
+                    if let Some(wid) = c.window_id {
+                        extra.push_str(&format!(",\"window_id\":{wid}"));
+                    }
+                    if let Some(did) = c.display_id {
+                        extra.push_str(&format!(",\"display_id\":{did}"));
+                    }
                     format!(
-                        "{{\"seq\":{},\"scanout_id\":{},\"text\":{}}}",
+                        "{{\"seq\":{},\"scanout_id\":{}{extra},\"text\":{}}}",
                         c.seq,
                         c.scanout_id,
                         json_escape(&c.text)
@@ -1595,10 +1663,16 @@ pub fn handle_control_request(line: &str, state: &Mutex<BridgeState>, env: &Brid
                 display_count: extract_json_u64(line, "display_count").unwrap_or(0) as u32,
                 native_bridge: extract_json_string(line, "native_bridge").unwrap_or_default(),
                 image_version: extract_json_string(line, "image_version").unwrap_or_default(),
+                agent_version: extract_json_u64(line, "agent_version").unwrap_or(0),
                 build_type: extract_json_string(line, "build_type").unwrap_or_default(),
                 decoders: extract_json_string_array(line, "decoders"),
                 updated_ms: now_ms(),
             };
+            if !status.image_version.is_empty() {
+                *env.guest_image_version
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = status.image_version.clone();
+            }
             state.lock().unwrap_or_else(|e| e.into_inner()).status = status.clone();
             let decoders = status
                 .decoders
@@ -1607,7 +1681,7 @@ pub fn handle_control_request(line: &str, state: &Mutex<BridgeState>, env: &Brid
                 .collect::<Vec<_>>()
                 .join(",");
             let json = format!(
-                "{{\"boot_completed\":{},\"ime_ready\":{},\"accessibility\":{},\"notification\":{},\"display_count\":{},\"native_bridge\":{},\"image_version\":{},\"build_type\":{},\"decoders\":[{}],\"updated_ms\":{}}}",
+                "{{\"boot_completed\":{},\"ime_ready\":{},\"accessibility\":{},\"notification\":{},\"display_count\":{},\"native_bridge\":{},\"image_version\":{},\"agent_version\":{},\"build_type\":{},\"decoders\":[{}],\"updated_ms\":{}}}",
                 status.boot_completed,
                 status.ime_ready,
                 status.accessibility,
@@ -1615,6 +1689,7 @@ pub fn handle_control_request(line: &str, state: &Mutex<BridgeState>, env: &Brid
                 status.display_count,
                 json_escape(&status.native_bridge),
                 json_escape(&status.image_version),
+                status.agent_version,
                 json_escape(&status.build_type),
                 decoders,
                 status.updated_ms
@@ -1637,6 +1712,22 @@ pub fn handle_control_request(line: &str, state: &Mutex<BridgeState>, env: &Brid
             json_escape(&format!("unknown_op:{op}"))
         ),
     }
+}
+
+fn write_fs_error(pipe: &mut File, err: &io::Error) -> io::Result<()> {
+    let resp = format!(
+        "{{\"ok\":false,\"error\":{}}}\n",
+        json_escape(&err.to_string())
+    );
+    pipe.write_all(resp.as_bytes())
+}
+
+fn meta_mtime_secs(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// 处理数据流通道单条请求（共享目录安全浏览/分块读写，独立于控制通道避免队头阻塞）。
@@ -1678,8 +1769,9 @@ fn handle_data_connection(
                         for ent in rd.flatten() {
                             if let Ok(meta) = ent.metadata() {
                                 let name = ent.file_name().to_string_lossy().into_owned();
+                                let mtime_s = meta_mtime_secs(&meta);
                                 entries.push(format!(
-                                    "{{\"name\":{},\"is_dir\":{},\"size\":{}}}",
+                                    "{{\"name\":{},\"is_dir\":{},\"size\":{},\"mtime_s\":{mtime_s}}}",
                                     json_escape(&name),
                                     meta.is_dir(),
                                     meta.len()
@@ -1708,8 +1800,9 @@ fn handle_data_connection(
             "FS_STAT" => match resolve_shared_path(roots, &path_arg) {
                 Ok(target) => match std::fs::metadata(&target) {
                     Ok(meta) => {
+                        let mtime_s = meta_mtime_secs(&meta);
                         let resp = format!(
-                            "{{\"ok\":true,\"is_dir\":{},\"size\":{}}}\n",
+                            "{{\"ok\":true,\"is_dir\":{},\"size\":{},\"mtime_s\":{mtime_s}}}\n",
                             meta.is_dir(),
                             meta.len()
                         );
@@ -1769,6 +1862,9 @@ fn handle_data_connection(
                 let bytes_len = (extract_json_u64(&header_line, "bytes").unwrap_or(0) as usize)
                     .min(MAX_CHUNK_BYTES);
                 let offset = extract_json_u64(&header_line, "offset").unwrap_or(0);
+                // POSIX FUSE (`openwsa_sharefs`) 传 `truncate:false` 保持 pwrite 语义；
+                // 旧客机（OpenWsaDocuments）不带该字段时沿用 offset==0 && bytes>0 截断旧文件。
+                let truncate = extract_json_bool(&header_line, "truncate");
                 let mut payload = vec![0u8; bytes_len];
                 if bytes_len > 0 {
                     reader.read_exact(&mut payload)?;
@@ -1782,7 +1878,9 @@ fn handle_data_connection(
                     {
                         Ok(mut f) => {
                             use std::io::Seek;
-                            if offset == 0 && bytes_len > 0 {
+                            if truncate == Some(true)
+                                || (truncate.is_none() && offset == 0 && bytes_len > 0)
+                            {
                                 let _ = f.set_len(0);
                             }
                             let _ = f.seek(io::SeekFrom::Start(offset));
@@ -1806,6 +1904,56 @@ fn handle_data_connection(
                         );
                         pipe.write_all(resp.as_bytes())?;
                     }
+                }
+            }
+            "FS_TRUNCATE" => {
+                let size = extract_json_u64(&header_line, "size").unwrap_or(0);
+                match resolve_shared_path(roots, &path_arg) {
+                    Ok(target) => match OpenOptions::new()
+                        .write(true)
+                        .open(&target)
+                        .and_then(|f| f.set_len(size))
+                    {
+                        Ok(()) => pipe.write_all(b"{\"ok\":true}\n")?,
+                        Err(e) => write_fs_error(pipe, &e)?,
+                    },
+                    Err(e) => write_fs_error(pipe, &e)?,
+                }
+            }
+            "FS_MKDIR" => match resolve_shared_path(roots, &path_arg) {
+                Ok(target) => match std::fs::create_dir(&target) {
+                    Ok(()) => pipe.write_all(b"{\"ok\":true}\n")?,
+                    Err(e) => write_fs_error(pipe, &e)?,
+                },
+                Err(e) => write_fs_error(pipe, &e)?,
+            },
+            "FS_UNLINK" => match resolve_shared_path(roots, &path_arg) {
+                Ok(target) => {
+                    let res = std::fs::metadata(&target).and_then(|meta| {
+                        if meta.is_dir() {
+                            std::fs::remove_dir(&target)
+                        } else {
+                            std::fs::remove_file(&target)
+                        }
+                    });
+                    match res {
+                        Ok(()) => pipe.write_all(b"{\"ok\":true}\n")?,
+                        Err(e) => write_fs_error(pipe, &e)?,
+                    }
+                }
+                Err(e) => write_fs_error(pipe, &e)?,
+            },
+            "FS_RENAME" => {
+                let new_path = extract_json_string(&header_line, "new_path").unwrap_or_default();
+                match (
+                    resolve_shared_path(roots, &path_arg),
+                    resolve_shared_path(roots, &new_path),
+                ) {
+                    (Ok(src), Ok(dst)) => match std::fs::rename(&src, &dst) {
+                        Ok(()) => pipe.write_all(b"{\"ok\":true}\n")?,
+                        Err(e) => write_fs_error(pipe, &e)?,
+                    },
+                    (Err(e), _) | (_, Err(e)) => write_fs_error(pipe, &e)?,
                 }
             }
             "APK_INFO" => match staged_apk_info(env) {
@@ -2014,13 +2162,17 @@ fn handle_mouse_bridge_line(line: &str, state: &Mutex<BridgeState>, env: &Bridge
             if delta == 0 {
                 return;
             }
+            let axis = extract_json_string(line, "axis").unwrap_or_else(|| "y".to_string());
             let x = extract_json_u64(line, "x").unwrap_or(0) as i32;
             let y = extract_json_u64(line, "y").unwrap_or(0) as i32;
-            env.log_line("mouse.log", &format!("wheel delta={delta} x={x} y={y}"));
+            env.log_line(
+                "mouse.log",
+                &format!("wheel axis={axis} delta={delta} x={x} y={y}"),
+            );
             state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push_display0_wheel(x, y, delta);
+                .push_display0_wheel_axis(x, y, delta, &axis);
         }
         _ => {}
     }
@@ -2743,5 +2895,115 @@ mod tests {
         assert_eq!(cmds[1].1.op(), "APK_INSTALL");
         assert!(env.lookup_drop(1).is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fs_sharefs_ops_and_ime_focus_and_horizontal_wheel() {
+        // 1. STATUS_REPORT updates guest_image_version & agent_version
+        let state = Mutex::new(BridgeState::default());
+        let env = BridgeEnv::for_tests(false);
+        let resp = handle_control_request(
+            "{\"op\":\"STATUS_REPORT\",\"boot_completed\":true,\"image_version\":\"1.1.0\",\"agent_version\":2}\n",
+            &state,
+            &env,
+        );
+        assert!(resp.contains("\"ok\":true"));
+        assert_eq!(env.guest_image_version(), "1.1.0");
+        assert_eq!(state.lock().unwrap().status.agent_version, 2);
+
+        // 2. Multi-window IME focus filter + horizontal mouse_wheel
+        {
+            let mut st = state.lock().unwrap();
+            st.record_app_window_focus(2, 7);
+            st.push_window_ime_commit(1, 5, "stale".to_string());
+            st.push_window_ime_commit(2, 7, "hello".to_string());
+        }
+        let polled = handle_control_request("{\"op\":\"IME_POLL\"}\n", &state, &env);
+        assert!(polled.contains("\"window_id\":2"), "polled={polled}");
+        assert!(polled.contains("\"display_id\":7"), "polled={polled}");
+        assert!(polled.contains("hello"), "polled={polled}");
+        assert!(!polled.contains("stale"), "polled={polled}");
+
+        handle_mouse_bridge_line(
+            "{\"type\":\"mouse_wheel\",\"axis\":\"x\",\"delta\":-120,\"x\":10,\"y\":20}\n",
+            &state,
+            &env,
+        );
+        let events = state.lock().unwrap().drain_display0_events(4);
+        assert_eq!(events.len(), 1);
+        assert!(events[0].contains("\"axis\":\"x\""), "ev={}", events[0]);
+
+        // 3. FS_MKDIR / FS_WRITE(truncate=false) / FS_TRUNCATE / FS_RENAME / FS_UNLINK / FS_STAT
+        let root_dir = temp_dir("sharefs");
+        let root_canon = std::fs::canonicalize(&root_dir).unwrap();
+        let roots = vec![SharedRoot {
+            alias: "work".to_string(),
+            host_path: root_canon,
+        }];
+        let guid = format!("openwsa-test-fs-{}", std::process::id());
+        let pipe_name = format!(r"\\.\pipe\{guid}-fs");
+        let mut srv = create_pipe_server(&pipe_name, true).unwrap();
+        let roots_srv = roots.clone();
+        let env_srv = Arc::new(BridgeEnv::for_tests(false));
+        let srv_thread = thread::spawn(move || {
+            use std::os::windows::io::AsRawHandle;
+            accept_pipe_client(srv.as_raw_handle()).unwrap();
+            let _ = handle_data_connection(&mut srv, &roots_srv, &env_srv);
+        });
+
+        let mut cli = open_client_pipe(&pipe_name, true, Duration::from_secs(2), None).unwrap();
+        let mut rd = BufReader::new(cli.try_clone().unwrap());
+        let mut send_req = |req: &[u8]| -> String {
+            cli.write_all(req).unwrap();
+            cli.flush().unwrap();
+            let mut line = String::new();
+            rd.read_line(&mut line).unwrap();
+            line
+        };
+
+        assert!(send_req(b"{\"op\":\"FS_MKDIR\",\"path\":\"work/sub\"}\n").contains("\"ok\":true"));
+        assert!(
+            send_req(
+                b"{\"op\":\"FS_WRITE\",\"path\":\"work/sub/a.txt\",\"offset\":0,\"bytes\":10,\"truncate\":false}\n0123456789"
+            )
+            .contains("\"written\":10")
+        );
+        assert!(
+            send_req(
+                b"{\"op\":\"FS_WRITE\",\"path\":\"work/sub/a.txt\",\"offset\":0,\"bytes\":2,\"truncate\":false}\nXY"
+            )
+            .contains("\"written\":2")
+        );
+        assert_eq!(
+            std::fs::read_to_string(root_dir.join("sub").join("a.txt")).unwrap(),
+            "XY23456789"
+        );
+        assert!(
+            send_req(b"{\"op\":\"FS_TRUNCATE\",\"path\":\"work/sub/a.txt\",\"size\":4}\n")
+                .contains("\"ok\":true")
+        );
+        let stat = send_req(b"{\"op\":\"FS_STAT\",\"path\":\"work/sub/a.txt\"}\n");
+        assert!(
+            stat.contains("\"size\":4") && stat.contains("\"mtime_s\":"),
+            "stat={stat}"
+        );
+        assert!(
+            send_req(
+                b"{\"op\":\"FS_RENAME\",\"path\":\"work/sub/a.txt\",\"new_path\":\"work/sub/b.txt\"}\n"
+            )
+            .contains("\"ok\":true")
+        );
+        assert!(
+            send_req(b"{\"op\":\"FS_UNLINK\",\"path\":\"work/sub/b.txt\"}\n")
+                .contains("\"ok\":true")
+        );
+        assert!(
+            send_req(b"{\"op\":\"FS_UNLINK\",\"path\":\"work/sub\"}\n").contains("\"ok\":true")
+        );
+
+        drop(rd);
+        drop(cli);
+        let _ = srv_thread.join();
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }

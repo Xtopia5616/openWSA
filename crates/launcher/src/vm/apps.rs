@@ -348,7 +348,7 @@ fn array_body<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// 解析 `LIST_APPS` 应答为 `(label, package)`，按标签排序。
-pub(super) fn parse_apps(reply: &str) -> Vec<(String, String)> {
+pub(crate) fn parse_apps(reply: &str) -> Vec<(String, String)> {
     parse_apps_with_icons(reply)
         .into_iter()
         .map(|(label, package, _)| (label, package))
@@ -438,4 +438,121 @@ mod tests {
         ));
         assert!(!is_secondary_display_launch_denied("no_launch_intent"));
     }
+
+    #[test]
+    fn detects_bundled_agent_from_version_file_and_manifest() {
+        let dir =
+            std::env::temp_dir().join(format!("openwsa-bundled-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let exe_dir = dir.join("bin");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::write(exe_dir.join("openwsa-agent.apk"), b"PK\x03\x04").unwrap();
+        std::fs::write(exe_dir.join("openwsa-agent.version"), "2\n").unwrap();
+        let found = detect_bundled_agent_from(Some(&exe_dir), None).unwrap();
+        assert_eq!(found.version_code, 2);
+        assert!(found.apk_path.ends_with("openwsa-agent.apk"));
+
+        // Falls back to guest/agent/AndroidManifest.xml in workspace cwd
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join("guest/agent/build")).unwrap();
+        std::fs::write(
+            repo.join("guest/agent/build/openwsa-agent.apk"),
+            b"PK\x03\x04",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("guest/agent/AndroidManifest.xml"),
+            r#"<manifest android:versionCode="5" android:versionName="0.5.0"/>"#,
+        )
+        .unwrap();
+        let ws_found = detect_bundled_agent_from(None, Some(&repo)).unwrap();
+        assert_eq!(ws_found.version_code, 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// 随附在发布包或构建目录中的新版 `openwsa-agent.apk` 信息。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BundledAgentInfo {
+    pub apk_path: PathBuf,
+    pub version_code: u64,
+}
+
+/// 查找宿主随附的 `openwsa-agent.apk` 及其 `versionCode`。
+pub fn detect_bundled_agent() -> Option<BundledAgentInfo> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().ok();
+    detect_bundled_agent_from(exe_dir.as_deref(), cwd.as_deref())
+}
+
+pub fn detect_bundled_agent_from(
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Option<BundledAgentInfo> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = exe_dir {
+        roots.push(dir.to_path_buf());
+        if let Some(parent) = dir.parent() {
+            roots.push(parent.to_path_buf());
+        }
+    }
+    if let Some(dir) = cwd {
+        roots.push(dir.to_path_buf());
+    }
+
+    for root in &roots {
+        let apk = root.join("openwsa-agent.apk");
+        let ver_file = root.join("openwsa-agent.version");
+        if apk.is_file()
+            && ver_file.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&ver_file)
+            && let Ok(version_code) = raw.trim().parse::<u64>()
+        {
+            return Some(BundledAgentInfo {
+                apk_path: apk,
+                version_code,
+            });
+        }
+        let manifest = root.join("AndroidManifest.xml");
+        if apk.is_file()
+            && manifest.is_file()
+            && let Some(version_code) = parse_manifest_version_code(&manifest)
+        {
+            return Some(BundledAgentInfo {
+                apk_path: apk,
+                version_code,
+            });
+        }
+    }
+
+    // 开发仓库布局：`guest/agent/build/openwsa-agent.apk` + `guest/agent/AndroidManifest.xml`
+    for root in &roots {
+        let mut cursor = Some(root.as_path());
+        while let Some(dir) = cursor {
+            let apk = dir.join("guest/agent/build/openwsa-agent.apk");
+            let manifest = dir.join("guest/agent/AndroidManifest.xml");
+            if apk.is_file()
+                && manifest.is_file()
+                && let Some(version_code) = parse_manifest_version_code(&manifest)
+            {
+                return Some(BundledAgentInfo {
+                    apk_path: apk,
+                    version_code,
+                });
+            }
+            cursor = dir.parent();
+        }
+    }
+    None
+}
+
+fn parse_manifest_version_code(manifest_path: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(manifest_path).ok()?;
+    let idx = text.find("android:versionCode=")?;
+    let rest = &text[idx + "android:versionCode=".len()..];
+    let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let val = rest[1..].split(quote).next()?;
+    val.trim().parse::<u64>().ok()
 }
