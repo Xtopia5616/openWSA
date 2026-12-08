@@ -81,8 +81,19 @@ ifeq ($(wildcard $(KERNEL_MODULES_PATH)/*.ko),)
 $(error Missing virtual device modules in $(KERNEL_MODULES_PATH). Run `bash image/aosp17.sh stage` first.)
 endif
 
+# Host camera bridge: select the V4L2 external camera provider APEX variant instead
+# of the built-in emulated sensor HAL so /dev/video10 is exposed to Camera2.
+BOARD_BOOTCONFIG := $(filter-out androidboot.vendor.apex.com.google.emulated.camera.provider.hal=%,$(BOARD_BOOTCONFIG))
+BOARD_BOOTCONFIG += androidboot.vendor.apex.com.google.emulated.camera.provider.hal=com.google.emulated.camera.provider.hal.v4l2
+
 # Guest agent SELinux domain (staged with `aosp17.sh stage --agent`).
 OPENWSA_AGENT_SEPOLICY := device/openwsa/openwsa_x86_64/agent/sepolicy
 ifneq ($(wildcard $(OPENWSA_AGENT_SEPOLICY)/openwsa_agent.te),)
 SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS += $(OPENWSA_AGENT_SEPOLICY)
+endif
+
+# Guest FUSE sharefs SELinux domain (staged from guest/sharefs).
+OPENWSA_SHAREFS_SEPOLICY := device/openwsa/openwsa_x86_64/sharefs/sepolicy
+ifneq ($(wildcard $(OPENWSA_SHAREFS_SEPOLICY)/openwsa_sharefs.te),)
+SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS += $(OPENWSA_SHAREFS_SEPOLICY)
 endif

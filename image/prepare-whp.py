@@ -273,7 +273,12 @@ def vbmeta_config(assembly: Path) -> dict[str, str]:
 
 
 def write_boot_files(
-    assembly: Path, instance: Path, out: Path, kernel_dist: Path | None = None, extra_modules: list[str] | None = None
+    assembly: Path,
+    instance: Path,
+    out: Path,
+    kernel_dist: Path | None = None,
+    extra_modules: list[str] | None = None,
+    native_bridge: str = "berberis",
 ) -> None:
     tool = assembly / "bin/unpack_bootimg"
     with tempfile.TemporaryDirectory() as temp:
@@ -309,6 +314,8 @@ def write_boot_files(
             "androidboot.force_normal_boot": "1",
             "androidboot.hypervisor.version": "openwsa-crosvm-whp",
             "androidboot.hypervisor.vm.supported": "0",
+            "androidboot.vendor.apex.com.google.emulated.camera.provider.hal": "com.google.emulated.camera.provider.hal.v4l2",
+            "androidboot.openwsa.native_bridge": native_bridge,
         })
         body = "".join(f"{key} = {value}\n" for key, value in config.items()).encode()
         bootconfig = body + struct.pack("<II", len(body), sum(body) & 0xFFFFFFFF) + BOOTCONFIG_MAGIC
@@ -404,6 +411,10 @@ def main() -> None:
         "--ramdisk-module", action="append", default=[], metavar="NAME",
         help="also load this dist module in the first stage, e.g. virtio_balloon.ko (repeatable)",
     )
+    parser.add_argument(
+        "--native-bridge", choices=("berberis", "libndk", "off"), default="berberis",
+        help="ARM64 NativeBridge mode written to androidboot.openwsa.native_bridge (default: berberis)",
+    )
     args = parser.parse_args()
     if args.ramdisk_module and not args.kernel_dist:
         parser.error("--ramdisk-module needs --kernel-dist")
@@ -413,7 +424,7 @@ def main() -> None:
     instance = assembly / "cuttlefish/instances" / f"cvd-{args.instance}"
     out = args.output.resolve()
     out.mkdir(parents=True)
-    write_boot_files(assembly, instance, out, kernel_dist, args.ramdisk_module)
+    write_boot_files(assembly, instance, out, kernel_dist, args.ramdisk_module, args.native_bridge)
     schema = args.schema.resolve(strict=True)
     export_disk(assembly, instance / "os_composite.img", schema, out / "os.cdisk")
     export_disk(assembly, instance / "persistent_composite.img", schema, out / "persistent.cdisk")

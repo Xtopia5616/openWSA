@@ -1,0 +1,27 @@
+<ExternalCamera>
+    <Provider>
+        <ignore>
+            <!-- Ignore built-in/other nodes so only /dev/video10 (OpenWSA host bridge) is exposed. -->
+            <id>0</id>
+            <id>1</id>
+            <id>2</id>
+            <id>3</id>
+            <id>4</id>
+            <id>5</id>
+            <id>6</id>
+            <id>7</id>
+            <id>8</id>
+            <id>9</id>
+        </ignore>
+    </Provider>
+    <Device>
+        <MaxJpegBufferSize bytes="3145728" />
+        <NumVideoBuffers count="4" />
+        <NumStillBuffers count="2" />
+        <!-- ExternalCameraUtils::updateFpsList requires strictly increasing sizes and strictly decreasing fpsBound. -->
+        <FpsList>
+            <Limit width="1920" height="1080" fpsBound="30.0" />
+            <Limit width="3840" height="2160" fpsBound="15.0" />
+        </FpsList>
+    </Device>
+</ExternalCamera>

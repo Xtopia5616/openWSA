@@ -20,8 +20,6 @@ openwsa_device_dir=device/openwsa/openwsa_x86_64
 # source root"), so the translator is built from source instead. Both revisions
 # are pinned to the commit the upstream prebuilt bundle was stamped from
 # (MANIFEST.txt: manifest-sha 9cd17507, binary_translation-sha 5d66dd11).
-digitalis_manifest_url=https://github.com/DigitalisX64/manifest
-digitalis_manifest_commit=9cd175075230ef2cd775ceae412ed36505083a16
 # Repo joins <remote fetch> with <project name>, so split the GitHub URL the way
 # the upstream manifest does: organisation in fetch, repository in name.
 digitalis_bt_fetch=https://github.com/DigitalisX64
@@ -368,6 +366,11 @@ stage_kernel() {
         die "guest/codec2/Android.bp is missing; the Codec2 component would not be built."
     cp -a -- "$script_dir/../guest/codec2" "$tmp_stage/codec2"
 
+    # 共享目录 FUSE 守护进程（ADR-0013 方案 B1）：挂载 /mnt/openwsa 与 /data/media/0/OpenWSA。
+    [[ -f $script_dir/../guest/sharefs/Android.bp ]] ||
+        die "guest/sharefs/Android.bp is missing; openwsa_sharefs would not be built."
+    cp -a -- "$script_dir/../guest/sharefs" "$tmp_stage/sharefs"
+
     # The camera DAC rule is not copied into the image: it is appended to Cuttlefish's
     # shared/config/ueventd.rc by image/patches/device/google/cuttlefish, so the one file
     # the vendor image already installs carries it. A second PRODUCT_COPY_FILES rule for
@@ -544,6 +547,61 @@ apply_aosp_patches() {
     fi
     for dir in "$@"; do
         apply_patch_dir "$dir" "$record_file"
+    done
+}
+
+# Remove static ro.dalvik.vm.native.bridge / ro.enable.native.bridge.exec definitions from
+# system/build.prop so openwsa.rc can set them once at early-init from bootconfig
+# (androidboot.openwsa.native_bridge=berberis|libndk|off, ADR-0004). Registered in
+# patched_projects so restore_aosp_patches resets the checkout cleanly on exit.
+decouple_native_bridge_props() {
+    local rel_proj target head changed
+    for rel_proj in build/make frameworks/libs/binary_translation; do
+        local proj_dir=$source_dir/$rel_proj
+        [[ -d $proj_dir ]] || continue
+        if [[ $rel_proj == build/make ]]; then
+            target=$proj_dir/target/product/runtime_libart.mk
+        else
+            target=$proj_dir/enable_arm64_to_x86_64.mk
+        fi
+        [[ -f $target ]] || continue
+        if ! grep -Eq 'ro\.dalvik\.vm\.native\.bridge|ro\.enable\.native\.bridge\.exec' "$target"; then
+            continue
+        fi
+        local already=0 p
+        for p in "${patched_projects[@]}"; do
+            if [[ $p == "$proj_dir" ]]; then
+                already=1
+                break
+            fi
+        done
+        if [[ $already == 0 ]]; then
+            head=$(git -C "$proj_dir" rev-parse HEAD)
+            patched_projects+=("$proj_dir")
+            patched_heads+=("$head")
+        fi
+        changed=$(python3 - "$target" <<'PY'
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+lines = p.read_text(encoding="utf-8").splitlines(keepends=True)
+out = []
+removed = 0
+for line in lines:
+    if re.search(r'\bro\.dalvik\.vm\.native\.bridge\b|\bro\.enable\.native\.bridge\.exec\b', line) and not line.lstrip().startswith('#'):
+        removed += 1
+        continue
+    out.append(line)
+if removed:
+    p.write_text("".join(out), encoding="utf-8")
+print(removed)
+PY
+)
+        if [[ $changed != 0 ]]; then
+            printf 'Decoupled %s static native-bridge prop line(s) in %s\n' "$changed" "${target#"$source_dir"/}"
+            if [[ -n ${patches_record:-} ]]; then
+                printf 'decouple-native-bridge  %s\n' "${target#"$source_dir"/}" >> "$patches_record"
+            fi
+        fi
     done
 }
 
@@ -725,7 +783,6 @@ for local_manifest in .repo/local_manifests/*.xml .repo/local_manifest.xml; do
     [[ $digitalis_source == 1 && $local_manifest == .repo/local_manifests/$digitalis_overlay_name ]] && continue
     die "Use a checkout without local manifests for the Cuttlefish baseline (found $local_manifest)."
 done
-DIGITALIS_SOURCE=$digitalis_source
 
 if [[ $action == init ]]; then
     printf 'Verified AOSP manifest %s (%s) in %s\n' "$manifest_ref" "$manifest_commit" "$source_dir"
@@ -807,6 +864,15 @@ fi
 if [[ ${#patch_dirs[@]} -gt 0 ]]; then
     apply_aosp_patches "$patches_record" "${patch_dirs[@]}"
 fi
+if [[ $product == "$openwsa_product" ]]; then
+    if [[ $action == build && -z ${patches_record:-} ]]; then
+        patches_record=$(mktemp "${TMPDIR:-/tmp}/openwsa-patches.XXXXXX")
+    fi
+    trap restore_aosp_patches EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    decouple_native_bridge_props
+fi
 
 export OUT_DIR=out
 mkdir -p -- "$OUT_DIR"
@@ -849,6 +915,13 @@ if [[ $product == "$openwsa_product" ]]; then
     product_copy_files=$(get_build_var PRODUCT_COPY_FILES)
     grep -Fq -- 'android.software.freeform_window_management.xml' <<< "$product_copy_files" ||
         die 'PRODUCT_COPY_FILES is missing android.software.freeform_window_management.xml (ADR-0018).'
+    grep -Fq -- 'vendor/etc/external_camera_config.xml' <<< "$product_copy_files" ||
+        die 'PRODUCT_COPY_FILES is missing vendor/etc/external_camera_config.xml.'
+    grep -Fq -- 'system_ext/etc/init/openwsa.rc' <<< "$product_copy_files" ||
+        die 'PRODUCT_COPY_FILES is missing system_ext/etc/init/openwsa.rc.'
+    board_bootconfig=$(get_build_var BOARD_BOOTCONFIG)
+    grep -Fq -- 'androidboot.vendor.apex.com.google.emulated.camera.provider.hal=com.google.emulated.camera.provider.hal.v4l2' <<< "$board_bootconfig" ||
+        die 'BOARD_BOOTCONFIG must select com.google.emulated.camera.provider.hal.v4l2.'
     for copy_entry in $product_copy_files; do
         copy_src=${copy_entry%%:*}
         if [[ $copy_src == device/openwsa/* || $copy_src == vendor/digitalis/* || $copy_src == vendor/openwsa/* ]]; then
@@ -859,6 +932,11 @@ if [[ $product == "$openwsa_product" ]]; then
     product_packages=$(get_build_var PRODUCT_PACKAGES)
     grep -Eq '(^|[[:space:]])com\.android\.hardware\.sensors($|[[:space:]])' <<< "$product_packages" ||
         die 'PRODUCT_PACKAGES is missing com.android.hardware.sensors (ADR-0018).'
+    grep -Eq '(^|[[:space:]])openwsa_sharefs($|[[:space:]])' <<< "$product_packages" ||
+        die 'PRODUCT_PACKAGES is missing openwsa_sharefs (ADR-0013).'
+    sharefs_stage=$source_dir/$openwsa_device_dir/sharefs
+    [[ -f $sharefs_stage/Android.bp && -f $sharefs_stage/sepolicy/openwsa_sharefs.te && -f $sharefs_stage/sepolicy/file_contexts ]] ||
+        die "Staged openwsa_sharefs or its sepolicy is missing under $sharefs_stage"
     # The NFC app, APEX and the two runtime overlays are removed by
     # image/patches/build/make and image/patches/device/google/cuttlefish. The
     # framework-nfc boot jar MUST stay: zygote preloads android.nfc.NfcManager
@@ -906,6 +984,8 @@ if [[ $product == "$openwsa_product" ]]; then
             die "Staged agent seapp_contexts is missing: $agent_seapp (rerun stage --agent)."
         grep -Eq '^user=_app.*name=org\.openwsa\.agent.*levelFrom=none' "$agent_seapp" ||
             die 'Staged seapp_contexts must run the agent at levelFrom=none; otherwise MLS denies the /dev/video10 write (batch 9 acceptance).'
+        [[ -f $source_dir/$openwsa_device_dir/agent/sepolicy/property.te && -f $source_dir/$openwsa_device_dir/agent/sepolicy/property_contexts ]] ||
+            die 'Staged agent sepolicy is missing property.te or property_contexts (rerun make-agent-prebuilts.ps1).'
     fi
     # Video decode bridge (ADR-0023). The components are normal Soong modules, but
     # everything that makes them reachable is an AOSP patch: the platform store's
@@ -936,9 +1016,6 @@ if [[ $product == "$openwsa_product" ]]; then
     grep -Fq 'allow mediaswcodec self:vsock_socket' \
         "$source_dir/system/sepolicy/private/mediaswcodec.te" ||
         die 'mediaswcodec.te lacks the vsock client allow rule (image/patches/system/sepolicy).'
-    grep -Fq 'allow mediaswcodec self:vsock_socket' \
-        "$source_dir/system/sepolicy/private/mediaswcodec.te" ||
-        die 'mediaswcodec.te lacks the vsock client allow rule (image/patches/system/sepolicy).'
     for syscall in socket connect poll; do
         grep -Fq "$syscall: 1" \
             "$source_dir/frameworks/av/services/mediacodec/seccomp_policy/mediaswcodec-x86_64.policy" ||
@@ -958,7 +1035,7 @@ if [[ $product == "$openwsa_product" ]]; then
     while read -r res_file res_type res_name; do
         [[ -n $res_file ]] || continue
         [[ -f $source_dir/$res_file ]] || die "Overlay target missing: $res_file"
-        grep -Eq "<$res_type[[:space:]]+name=\"$res_name\"" "$source_dir/$res_file" ||
+        grep -Eq "<${res_type}[[:space:]]+name=\"$res_name\"" "$source_dir/$res_file" ||
             die "Overlay $res_name is not a <$res_type> in $res_file; the overlay would be a no-op."
     done <<'OVERLAYS'
 frameworks/base/core/res/res/values/config.xml bool config_disableLockscreenByDefault
@@ -1055,7 +1132,15 @@ AGENTPERMS
 import sys
 import zipfile
 
-required = ("FILE_RECEIVE", "APK_INSTALL", "WINDOW_CREATE", "DISPLAY_DENSITY")
+required = (
+    "FILE_RECEIVE",
+    "APK_INSTALL",
+    "WINDOW_CREATE",
+    "DISPLAY_DENSITY",
+    "window_id",
+    "sys.openwsa.camera.stream",
+    "agent_version",
+)
 with zipfile.ZipFile(sys.argv[1]) as apk:
     dex = b"".join(apk.read(name) for name in apk.namelist() if name.endswith(".dex"))
 missing = [op for op in required if op.encode() not in dex]
@@ -1076,8 +1161,8 @@ AGENTOPS
     # launcher prints it from `openwsa status`; a release image without it cannot be
     # told apart from a development build after the fact, so fail here.
     product_props=$(get_build_var PRODUCT_PRODUCT_PROPERTIES)
-    grep -Fq -- 'ro.openwsa.image.version=1.0.0' <<< "$product_props" ||
-        die 'PRODUCT_PRODUCT_PROPERTIES is missing ro.openwsa.image.version=1.0.0 (ADR-0025).'
+    grep -Fq -- 'ro.openwsa.image.version=1.1.0' <<< "$product_props" ||
+        die 'PRODUCT_PRODUCT_PROPERTIES is missing ro.openwsa.image.version=1.1.0 (ADR-0025).'
     # Unmetered Wi-Fi reporting (ADR-0018). The guest has no Wi-Fi device; the desktop
     # network is the host slirp NIC eth0. `config_ethernet_interfaces` can map an
     # interface to the "*" default capabilities (NOT_METERED is in the default set)
@@ -1113,8 +1198,11 @@ AGENTOPS
             "$(get_build_var PRODUCT_SYSTEM_PROPERTIES)" \
             "$(get_build_var PRODUCT_PROPERTY_OVERRIDES)" \
             "$(get_build_var PRODUCT_PRODUCT_PROPERTIES)")
-        grep -Fq -- 'ro.dalvik.vm.native.bridge=libberberis_arm64.so' <<< "$all_props" ||
-            die 'Digitalis is enabled but ro.dalvik.vm.native.bridge=libberberis_arm64.so is not set (ADR-0004).'
+        if grep -Eq 'ro\.dalvik\.vm\.native\.bridge=' <<< "$all_props"; then
+            die 'ro.dalvik.vm.native.bridge must not be statically set in build.prop; openwsa.rc sets it from bootconfig (ADR-0004).'
+        fi
+        grep -Fq 'ro.boot.openwsa.native_bridge' "$source_dir/$openwsa_device_dir/openwsa.rc" ||
+            die 'openwsa.rc must configure ro.dalvik.vm.native.bridge from ro.boot.openwsa.native_bridge.'
         # The guest world and the arm64-v8a ABI list are created at image build
         # time from the board config. Without it ARM64-only APKs fail with
         # INSTALL_FAILED_NO_MATCHING_ABIS.
@@ -1192,9 +1280,9 @@ if [[ $action == preflight ]]; then
         m system_ext_sepolicy.cil
         m se_freeze_test
         m services
-        # The Codec2 components are the newest modules in this batch; compiling them
-        # here catches header/API drift in the media.swcodec APEX before the full build.
-        m libcodec2_soft_openwsa_avcdec libcodec2_soft_openwsa_hevcdec \
+        # The Codec2 components and openwsa_sharefs are compiled here to catch
+        # header/API drift before the full build.
+        m openwsa_sharefs libcodec2_soft_openwsa_avcdec libcodec2_soft_openwsa_hevcdec \
             libcodec2_soft_openwsa_vp9dec libcodec2_soft_openwsa_av1dec
     fi
     if [[ ${#patched_projects[@]} -gt 0 ]]; then
@@ -1283,11 +1371,22 @@ if [[ $product == "$openwsa_product" ]]; then
     [[ -f $product_build_prop ]] || die "build.prop missing: $product_build_prop"
     grep -Fq "ro.build.type=$build_variant" "$product_build_prop" ||
         die "build.prop ro.build.type is not $build_variant ($product_build_prop)"
+    if grep -Eq '^ro\.dalvik\.vm\.native\.bridge=' "$product_build_prop"; then
+        die "system/build.prop must not hardcode ro.dalvik.vm.native.bridge ($product_build_prop)"
+    fi
     product_partition_prop=$OUT_DIR/target/product/$product/product/etc/build.prop
     [[ -f $product_partition_prop ]] ||
         die "product partition build.prop missing: $product_partition_prop"
-    grep -Fq 'ro.openwsa.image.version=1.0.0' "$product_partition_prop" ||
-        die "product build.prop has no ro.openwsa.image.version=1.0.0 ($product_partition_prop)"
+    grep -Fq 'ro.openwsa.image.version=1.1.0' "$product_partition_prop" ||
+        die "product build.prop has no ro.openwsa.image.version=1.1.0 ($product_partition_prop)"
+    for installed_file in \
+        vendor/etc/external_camera_config.xml \
+        system_ext/etc/init/openwsa.rc \
+        system_ext/bin/openwsa_sharefs \
+        system_ext/etc/init/openwsa_sharefs.rc; do
+        [[ -f $OUT_DIR/target/product/$product/$installed_file ]] ||
+            die "Built product out is missing $installed_file"
+    done
     # The WebView provider list only takes effect when it is baked into framework-res.apk;
     # shipped as a runtime RRO it is a silent no-op (see preflight, ADR-0025).
     framework_res=$OUT_DIR/target/product/$product/system/framework/framework-res.apk

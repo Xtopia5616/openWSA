@@ -1,0 +1,35 @@
+# OpenWSA 冻结合约受控属性触发器与 NativeBridge bootconfig 解耦（ADR-0004, ADR-0013, ADR-0025）
+
+# 1. NativeBridge 三态切换（Berberis / libndk_translation / off）：
+#    ro.dalvik.vm.native.bridge 已从 system/build.prop 解绑，在 early-init 按 bootconfig
+#    写一次后由 on init 兜底默认 Berberis，赶在 linkerconfig 与 zygote 启动前生效。
+on early-init && property:ro.boot.openwsa.native_bridge=berberis
+    setprop ro.dalvik.vm.native.bridge libberberis_arm64.so
+    setprop ro.enable.native.bridge.exec 1
+
+on early-init && property:ro.boot.openwsa.native_bridge=libndk
+    setprop ro.dalvik.vm.native.bridge libndk_translation.so
+    setprop ro.enable.native.bridge.exec 1
+
+on early-init && property:ro.boot.openwsa.native_bridge=off
+    setprop ro.dalvik.vm.native.bridge 0
+    setprop ro.enable.native.bridge.exec 0
+
+on init
+    setprop ro.dalvik.vm.native.bridge libberberis_arm64.so
+    setprop ro.enable.native.bridge.exec 1
+
+# 2. 外接摄像头枚举触发器：代理向 /dev/video10 写入首帧后置 1，重启 provider 使其枚举设备；
+#    停流或切分辨率置 0 复位，避免 HAL 缓存旧格式。
+on property:sys.openwsa.camera.stream=1
+    restart vendor.camera.provider-ext
+
+on property:sys.openwsa.camera.stream=0
+    restart vendor.camera.provider-ext
+
+# 3. 共享目录 FUSE 守护进程受控启停触发器（允许代理按需拉起/复位）。
+on property:sys.openwsa.sharefs=1
+    restart openwsa_sharefs
+
+on property:sys.openwsa.sharefs=0
+    stop openwsa_sharefs

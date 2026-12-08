@@ -87,9 +87,14 @@ PRODUCT_COPY_FILES += \
 # Host camera bridge. The Cuttlefish vendor already ships the V4L2 external camera
 # provider (com.google.emulated.camera.provider.hal.v4l2) and the v4l2loopback
 # module; this declares the external-camera feature so apps that gate on it see
-# it. The loopback options live in BoardConfig.mk (BOARD_KERNEL_CMDLINE).
+# it, and installs external_camera_config.xml + openwsa.rc triggers. The loopback
+# options live in BoardConfig.mk (BOARD_KERNEL_CMDLINE).
+# Install openwsa.rc into system_ext so it runs in the `init` domain (not `vendor_init`),
+# allowing early-init ro.dalvik.vm.native.bridge selection and sys.openwsa.* triggers.
 PRODUCT_COPY_FILES += \
-    frameworks/native/data/etc/android.hardware.camera.external.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.external.xml
+    frameworks/native/data/etc/android.hardware.camera.external.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.external.xml \
+    device/openwsa/openwsa_x86_64/external_camera_config.xml:$(TARGET_COPY_OUT_VENDOR)/etc/external_camera_config.xml \
+    device/openwsa/openwsa_x86_64/openwsa.rc:$(TARGET_COPY_OUT_SYSTEM_EXT)/etc/init/openwsa.rc
 
 # The agent writes frames into /dev/video10 but is not in the `camera` group (Android
 # 9 dropped AID_CAMERA from the permission-to-AID map), so the node's DAC mode has to
@@ -124,7 +129,7 @@ PRODUCT_VENDOR_PROPERTIES += \
 PRODUCT_PRODUCT_PROPERTIES += \
     ro.appsearch.feature.enable_isolated_storage=true \
     ro.enable.nonprotected_appsearch_vm=true \
-    ro.openwsa.image.version=1.0.0
+    ro.openwsa.image.version=1.1.0
 
 # Default ARM64 -> x86_64 NativeBridge via Digitalis (ADR-0004).
 #
@@ -153,6 +158,11 @@ $(call inherit-product-if-exists, vendor/digitalis/prebuilts/digitalis-prebuilts
 # during M3/M4 iteration and staged as prebuilts via `aosp17.sh stage --agent`.
 $(call inherit-product-if-exists, device/openwsa/openwsa_x86_64/agent/openwsa-agent-prebuilts.mk)
 $(call inherit-product-if-exists, vendor/openwsa/agent/openwsa-agent-prebuilts.mk)
+
+# POSIX FUSE daemon exposing --share roots at /mnt/openwsa and /storage/emulated/0/OpenWSA (ADR-0013).
+ifneq ($(wildcard device/openwsa/openwsa_x86_64/sharefs/Android.bp),)
+PRODUCT_PACKAGES += openwsa_sharefs
+endif
 
 # microG (ADR-0016): GmsCore, FakeStore, their permission files, and the framework patch
 # staged beside them. Present unless the tree was staged with --no-microg.

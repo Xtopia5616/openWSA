@@ -42,7 +42,7 @@ intel_pstate=disable cpuidle.off=1 cpufreq.default_governor=performance
 
 开机后核对：`/sys/devices/system/cpu/cpufreq/` 为空、`/sys/devices/system/cpu/cpuidle/current_driver` 无输出、`dmesg` 里 `intel_pstate` 显示已禁用且没有 cpufreq 驱动注册。
 
-宿主摄像头桥接用镜像里已有的两样东西：`vendor_dlkm` 的 `v4l2loopback.ko` 和 V4L2 外接摄像头 HAL（`com.google.emulated.camera.provider.hal.v4l2` APEX）。命令行另加 `v4l2loopback.exclusive_caps=1 v4l2loopback.video_nr=10`，由 `dlkm_loader` 读取并传给模块（`exclusive_caps=1` 让节点在有生产者打开后才呈现为采集设备；`video_nr=10` 避开惯例上被忽略的 `/dev/video0`）。`prepare-whp.py`、`BoardConfig.mk` 与 `aosp17.sh preflight` 三处保持一致，且都不再传 `v4l2loopback.card_label`——内核里的模块是 0.12.7，没有这个参数，传了会被静默忽略（第五批验收实测），节点名用模块默认值。设备树还声明 `android.hardware.camera.external`，并通过 `default-permissions` 给客机代理预授 `CAMERA` 与定位权限。客机代理已实现对该节点的 `VIDIOC_S_FMT` 与持续写帧（`test` 色条源可在客机内独立验证）；app 域写 `video_device` 被 AOSP 的 neverallow 挡住，且代理不在 `camera` 组（Android 9 起 `CAMERA` 不再加该组，实测 `errno=13`），需按 [摄像头视频流的 SELinux 方案](../docs/status/2026-12-03-camera-stream-selinux.md) 同时做 neverallow 豁免、`ueventd.rc` 节点模式与 MLS 豁免（代理带 app 类别，`chr_file` 写约束要求 `mlstrustedsubject`；第九批验收实测 allow 在也会 `errno=13`）三处改动。宿主侧的采集与 `CAMERA_PULL` 尚未实现，现在 `openwsa camera push` 只推单帧，见 [镜像第四批构建记录](../docs/status/2026-12-03-image-batch-4.md)。镜像另外默认关闭锁屏与熄屏（覆盖资源，见同一记录），并显式带上 `zh_CN`/`zh_TW`/`zh_HK` 语言包。
+宿主摄像头桥接用镜像里已有的两样东西：`vendor_dlkm` 的 `v4l2loopback.ko` 和 V4L2 外接摄像头 HAL（`com.google.emulated.camera.provider.hal.v4l2` APEX）。命令行另加 `v4l2loopback.exclusive_caps=1 v4l2loopback.video_nr=10`，由 `dlkm_loader` 读取并传给模块（`exclusive_caps=1` 让节点在有生产者打开后才呈现为采集设备；`video_nr=10` 避开惯例上被忽略的 `/dev/video0`）。`prepare-whp.py`、`BoardConfig.mk` 与 `aosp17.sh preflight` 三处保持一致，且都不再传 `v4l2loopback.card_label`——内核里的模块是 0.12.7，没有这个参数，传了会被静默忽略（第五批验收实测），节点名用模块默认值。设备树还声明 `android.hardware.camera.external`，并通过 `default-permissions` 给客机代理预授 `CAMERA` 与定位权限。客机代理已实现对该节点的 `VIDIOC_S_FMT` 与持续写帧（`test` 色条源可在客机内独立验证）；app 域写 `video_device` 被 AOSP 的 neverallow 挡住，且代理不在 `camera` 组（Android 9 起 `CAMERA` 不再加该组，实测 `errno=13`），需按 [摄像头视频流的 SELinux 方案](../docs/status/2026-12-03-camera-stream-selinux.md) 同时做 neverallow 豁免、`ueventd.rc` 节点模式与 MLS 豁免（代理带 app 类别，`chr_file` 写约束要求 `mlstrustedsubject`；第九批验收实测 allow 在也会 `errno=13`）三处改动。宿主侧的采集与 `CAMERA_PULL` 已在 `9a6dc97` / `0ac03da` 落地（`openwsa camera stream`，默认 `mjpg`）；Camera2 要看到外接镜头还依赖设备树切的 `.v4l2` provider 变体、`vendor/etc/external_camera_config.xml` 与代理侧的 mmap/buffer 映射，见 [摄像头 provider 记录](../docs/status/2026-12-06-camera-provider-mjpeg.md)。镜像另外默认关闭锁屏与熄屏（覆盖资源，见同一记录），并显式带上 `zh_CN`/`zh_TW`/`zh_HK` 语言包。
 
 ## OpenWSA 设备树与自编内核接入
 
@@ -75,7 +75,7 @@ microG 默认编入（[ADR-0021](../docs/adr/0021-microg-default-restricted-spoo
 
 ## 系统镜像基线构建
 
-在 x86_64 Linux 构建机上准备 [AOSP 构建依赖和 Repo](https://source.android.com/docs/setup/start/requirements)，配置 Git 姓名和邮箱。构建机按 64 GB 内存和 400 GB 可用磁盘准备，源码和输出放在原生 Linux 文件系统。使用 WSL 时，还要查看 VHDX 所在的 Windows 卷剩余空间。
+在 x86_64 Linux 构建机上准备 [AOSP 构建依赖和 Repo](https://source.android.com/docs/setup/start/requirements)，配置 Git 姓名和邮箱。构建机按 64 GB 内存和 400 GB 可用磁盘准备，做双变体封版构建时按 600 GB（两套 `out/` 与两套 dist 同时在盘上）；源码和输出放在原生 Linux 文件系统。使用 WSL 时，还要查看 VHDX 所在的 Windows 卷剩余空间。
 
 在 OpenWSA 仓库根目录运行：
 
@@ -86,6 +86,19 @@ bash image/aosp17.sh build "$HOME/openwsa-aosp17"
 ```
 
 `check` 显示内存、磁盘和基础工具状态。`init` 单独下载并校验 manifest，适合资源有限时确认源码版本。`sync` 会先初始化，再从锁定的 manifest 标签同步源码。源码以 `--depth=1` 浅克隆，检出所需的对象在同步时一次取齐。以部分克隆（partial clone）初始化的旧目录会被拒绝，需换新目录。同步默认 4 个并发，可用 `OPENWSA_REPO_JOBS` 调整：直连 googlesource 时并发过高会被 `HTTP 429 / RESOURCE_EXHAUSTED` 拒绝，2026-12-02 的云端构建用 16 并发在下载约 119 GiB 后有 127 个项目失败，降到 4 并发并让 `repo sync` 跳过已完成项目后一轮通过。`build` 检查项目提交和工作区状态后调用 `m droid dist updatepackage`。每次构建在 AOSP 的 `out/m2-dist.*` 中生成独立产物目录，包含 `aosp_cf_x86_64_only_phone-img-*.zip`、`cvd-host_package.tar.gz` 和记录各项目提交的 `source-manifest.xml`。产物目录里的 `SHA256SUMS` 在检查完必要的镜像和宿主工具条目后生成，可用 `sha256sum -c SHA256SUMS` 校验传输。
+
+## 1.1.0 封版新增
+
+1.1.0 是最终冻结镜像，接口契约见 [镜像接口契约](../docs/design/image-interface.md)。相对 b12 的镜像侧变化：
+
+- **身份**：`ro.openwsa.image.version=1.1.0`；`preflight` 与构建末都会断言，版本不一致直接失败。
+- **摄像头**：bootconfig 固定 V4L2 外接摄像头 APEX 变体（`com.google.emulated.camera.provider.hal.v4l2`，`prepare-whp.py`、`BoardConfig.mk` 与 `aosp17.sh` 三处一致）；安装 `/vendor/etc/external_camera_config.xml` 并只保留 `/dev/video10`；代理在 `VIDIOC_S_FMT` 后 mmap loopback 共享 buffer，写完首帧置 `sys.openwsa.camera.stream=1`，`openwsa.rc` 据此重启 `vendor.camera.provider-ext`，停流置 0。
+- **共享目录**：`openwsa_sharefs` 编入 `system_ext`，挂 `/mnt/openwsa` 并 bind 到 `/data/media/0/OpenWSA`，复用 5001 的 `FS_*` 协议（ADR-0013）。
+- **NativeBridge 解耦**：构建时从 `system/build.prop` 与 Digitalis 的 `enable_arm64_to_x86_64.mk` 删除静态 `ro.dalvik.vm.native.bridge` / `ro.enable.native.bridge.exec`，改由 `openwsa.rc` 按 `androidboot.openwsa.native_bridge=berberis|libndk|off` 在 early-init 写一次；`openwsa run --native-bridge` 与 `prepare-whp.py --native-bridge` 都能切。
+- **代理热更新**：`STATUS_REPORT` 新增 `agent_version`；同源 `platform` 密钥签名的新代理由宿主提示并经 `APK_INSTALL` 覆盖安装。
+- **受控属性**：`sys.openwsa.*` 由代理设置，`openwsa.rc` 里对应 provider 重启与 sharefs 启停；SELinux 类型与 `property_contexts` 随代理预编译包一起暂存。
+
+`final-build.sh` 会在开跑前断言上述文件、版本与开关都在；`guest/sharefs` 与 Codec2 组件在 `preflight` 阶段先用 `m` 编一次，头文件或 neverallow 的问题在几分钟内暴露。
 
 ## 镜像源
 
@@ -105,16 +118,21 @@ bash image/kernel.sh sync "$HOME/openwsa-kernel"
 
 - `sync` 的并发默认是 4。超过它容易触发 Googlesource 的 `HTTP 429 / RESOURCE_EXHAUSTED`，而失败发生在下载了大半之后；`repo sync` 会跳过已完成的项目，重试即可接着走。
 - `build` 开始前会删除 `out/` 下 0 字节的 `.o`、`.a`、`.so`、`.rsp`。这类空文件是进程被强杀时留下的，ninja 仍视为最新，随后会在无关模块上以 `undefined symbol` 失败。
-- Ubuntu 24.04 上如果每条编译都打印 `Build sandboxing disabled due to nsjail error`，把 `kernel.apparmor_restrict_unprivileged_userns` 设为 0。Trusty 目标直接调用 nsjail 且没有降级路径，否则会以 `mount('/', '/', MS_REC|MS_PRIVATE): Permission denied` 失败。
-- 构建机的带宽与开关机用 [`tools/cloud/ecs-bandwidth.py`](../tools/cloud/README.md) 管理，回传产物前临时提高峰值、传完降回来，任务结束停机。
+- Ubuntu 24.04 上如果每条编译都打印 `Build sandboxing disabled due to nsjail error`，把 `kernel.apparmor_restrict_unprivileged_userns` 设为 0。Trusty 目标直接调用 nsjail 且没有降级路径，否则会以 `mount('/', '/', MS_REC|MS_PRIVATE): Permission denied` 失败。新实例直接跑 `tools/cloud/prep-build-host.sh --apply`，它会连同依赖包、`builder` 账户、数据盘目录与限额一起配好。
+- 构建机的带宽与开关机用 [`tools/cloud/ecs-bandwidth.py`](../tools/cloud/README.md) 管理。带宽档位由用户在控制台决定、设好不动；产物回传与停机用 [`fetch-dist.py`](../tools/cloud/README.md)，任务结束按节能停机。
+
+从零建机、源码同步（含 `OPENWSA_DIGITALIS_SOURCE=1`）与三样本地产物上传见 [`tools/cloud/README.md` 的建机与同步两节](../tools/cloud/README.md)。
 
 一次完整的云端构建、产物校验与 WHP 启动验收记录见 [2026-12-02 M2 云端构建](../docs/status/2026-12-02-m2-cloud-build.md)。
 
-无人值守的构建机建议用 [`tools/cloud/build-image.sh`](../tools/cloud/build-image.sh) 驱动：它先复核内核产物，再跑一次 `stage` 与 `preflight` 并把结果记到源码目录的 `.openwsa-staged`，之后执行 `build`；中断后重复同一条命令即可，`stage`/`preflight` 会被跳过，ninja 从已有 `out/` 继续。它的 `preflight` 带 `--soong`，因此 SELinux neverallow 与 microG 预签名 APK 的问题在几分钟内失败，而不是在全量编译末尾；调试一棵已知这两项都坏的树时用 `OPENWSA_PREFLIGHT_FAILFAST=0` 恢复零编译。它还默认把仓库的 `image/patches` 导出为 `OPENWSA_AOSP_PATCH_DIR`（摄像头的 neverallow 豁免在里面），可以用同名环境变量覆盖；构建日志开头会打印实际使用的补丁目录。
+无人值守的构建机建议用 [`tools/cloud/build-image.sh`](../tools/cloud/README.md) 驱动：它先复核内核产物，再跑一次 `stage` 与 `preflight` 并把结果记到源码目录的 `.openwsa-staged`（按变体各一份），之后执行 `build`；中断后重复同一条命令即可，`stage`/`preflight` 会被跳过，ninja 从已有 `out/` 继续。它的 `preflight` 带 `--soong`，因此 SELinux neverallow 与 microG 预签名 APK 的问题在几分钟内失败，而不是在全量编译末尾；调试一棵已知这两项都坏的树时用 `OPENWSA_PREFLIGHT_FAILFAST=0` 恢复零编译。硬停后再跑时，它还会清空 0 字节产物、丢掉截断的 zip 类中间件，并复位被 per-project 补丁弄脏的 AOSP 项目。它还默认把仓库的 `image/patches` 导出为 `OPENWSA_AOSP_PATCH_DIR`（摄像头的 neverallow 豁免在里面），可以用同名环境变量覆盖；构建日志开头会打印实际使用的补丁目录。
+
+`--variants user,userdebug` 从同一棵源码树依次构建两个变体，产物分别落在 `out/dist-user` 与 `out/dist-userdebug`（各自带 `SHA256SUMS`），回传时 [`fetch-dist.py`](../tools/cloud/README.md) 两种目录布局都认。封版轮用 [`tools/cloud/final-build.sh`](../tools/cloud/README.md)：它固定 `OPENWSA_BUILD_JOBS=4` 与 `OPENWSA_CCACHE=1`，导出 `OPENWSA_REQUIRE_{DIGITALIS,AGENT,MICROG}=1`，并在开跑前断言镜像版本、本轮新增文件与 AOSP 树按 Digitalis 源码方式同步过。
 
 ```bash
 tools/cloud/build-image.sh --source "$HOME/openwsa-aosp17" \
-                           --kernel-dist "$HOME/openwsa-kernel-dist" \
+                           --kernel-dist "$HOME/openwsa-kernel/out/kernel-openwsa.XXXXXX" \
+                           --variants user,userdebug \
                            --log "$HOME/openwsa-build.log"
 ```
 

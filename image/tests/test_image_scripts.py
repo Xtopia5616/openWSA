@@ -818,11 +818,11 @@ class FreezeScopeTests(unittest.TestCase):
         mk = (
             IMAGE_DIR / "device/openwsa_x86_64/openwsa_x86_64.mk"
         ).read_text(encoding="utf-8")
-        self.assertIn("ro.openwsa.image.version=1.0.0", mk)
+        self.assertIn("ro.openwsa.image.version=1.1.0", mk)
 
     def test_preflight_requires_the_image_version_property(self) -> None:
         script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
-        self.assertIn("ro.openwsa.image.version=1.0.0", script)
+        self.assertIn("ro.openwsa.image.version=1.1.0", script)
         self.assertIn("PRODUCT_PRODUCT_PROPERTIES is missing ro.openwsa.image.version", script)
         # PRODUCT_PRODUCT_PROPERTIES land in the product partition's build.prop, not the
         # system one; a build-end check against system/build.prop aborts a good build
@@ -905,7 +905,15 @@ class AgentImageIntegrityTests(unittest.TestCase):
 
     def test_preflight_requires_the_drop_and_window_command_strings(self) -> None:
         script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
-        for op in ("FILE_RECEIVE", "APK_INSTALL", "WINDOW_CREATE"):
+        for op in (
+            "FILE_RECEIVE",
+            "APK_INSTALL",
+            "WINDOW_CREATE",
+            "DISPLAY_DENSITY",
+            "window_id",
+            "sys.openwsa.camera.stream",
+            "agent_version",
+        ):
             self.assertIn(op, script)
         self.assertIn("AGENTOPS", script)
 
@@ -935,7 +943,13 @@ class AgentImageIntegrityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             result = self._run(
                 Path(tmp),
-                {"classes.dex": b"FILE_RECEIVE\x00APK_INSTALL\x00WINDOW_CREATE\x00DISPLAY_DENSITY\x00"},
+                {
+                    "classes.dex": (
+                        b"FILE_RECEIVE\x00APK_INSTALL\x00WINDOW_CREATE\x00"
+                        b"DISPLAY_DENSITY\x00window_id\x00sys.openwsa.camera.stream\x00"
+                        b"agent_version\x00"
+                    )
+                },
             )
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -1014,6 +1028,78 @@ class WebViewOverlayTests(unittest.TestCase):
         # 构建末必须证明文件真的进了 framework-res.apk（静态合并），而不是只查源码。
         self.assertIn("framework-res.apk", script)
         self.assertIn("framework_res", script)
+
+
+class FinalImageIntegrationTests(unittest.TestCase):
+    """最终轮镜像新增项：V4L2 APEX/配置/重启触发器、openwsa_sharefs 与 NativeBridge 解耦。"""
+
+    def test_camera_v4l2_apex_and_external_camera_config(self) -> None:
+        board = (IMAGE_DIR / "device/openwsa_x86_64/BoardConfig.mk").read_text(encoding="utf-8")
+        self.assertIn(
+            "androidboot.vendor.apex.com.google.emulated.camera.provider.hal=com.google.emulated.camera.provider.hal.v4l2",
+            board,
+        )
+        prep = (IMAGE_DIR / "prepare-whp.py").read_text(encoding="utf-8")
+        self.assertIn(
+            '"androidboot.vendor.apex.com.google.emulated.camera.provider.hal": "com.google.emulated.camera.provider.hal.v4l2"',
+            prep,
+        )
+        xml_path = IMAGE_DIR / "device/openwsa_x86_64/external_camera_config.xml"
+        root = ElementTree.parse(xml_path).getroot()
+        self.assertEqual(root.tag, "ExternalCamera")
+        limits = root.findall("./Device/FpsList/Limit")
+        self.assertGreaterEqual(len(limits), 1)
+        prev_w, prev_h, prev_fps = 0, 0, 1000.0
+        for lim in limits:
+            w = int(lim.get("width", "0"))
+            h = int(lim.get("height", "0"))
+            fps = float(lim.get("fpsBound", "0"))
+            self.assertGreater(w, prev_w)
+            self.assertGreater(h, prev_h)
+            self.assertLess(fps, prev_fps)
+            prev_w, prev_h, prev_fps = w, h, fps
+
+    def test_openwsa_rc_has_camera_sharefs_and_native_bridge_triggers(self) -> None:
+        rc = (IMAGE_DIR / "device/openwsa_x86_64/openwsa.rc").read_text(encoding="utf-8")
+        self.assertIn("on property:sys.openwsa.camera.stream=1", rc)
+        self.assertIn("restart vendor.camera.provider-ext", rc)
+        self.assertIn("on property:sys.openwsa.sharefs=1", rc)
+        for mode in ("berberis", "libndk", "off"):
+            self.assertIn(f"property:ro.boot.openwsa.native_bridge={mode}", rc)
+        prop_te = (IMAGE_DIR.parent / "guest/agent/integration/sepolicy/property.te").read_text(encoding="utf-8")
+        self.assertIn("system_internal_prop(openwsa_agent_prop)", prop_te)
+        agent_te = (IMAGE_DIR.parent / "guest/agent/integration/sepolicy/openwsa_agent.te").read_text(encoding="utf-8")
+        self.assertIn("set_prop(openwsa_agent, openwsa_agent_prop)", agent_te)
+
+    def test_sharefs_daemon_and_sepolicy_staged(self) -> None:
+        sharefs = IMAGE_DIR.parent / "guest/sharefs"
+        self.assertTrue((sharefs / "Android.bp").is_file())
+        self.assertTrue((sharefs / "openwsa_sharefs.cpp").is_file())
+        self.assertTrue((sharefs / "openwsa_sharefs.rc").is_file())
+        te = (sharefs / "sepolicy/openwsa_sharefs.te").read_text(encoding="utf-8")
+        self.assertIn("type openwsa_sharefs, domain, coredomain;", te)
+        self.assertIn("unconstrained_vsock_violators", te)
+        self.assertIn("allow mediaprovider_app fuse:", te)
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        self.assertIn("guest/sharefs", script)
+        self.assertIn("openwsa_sharefs", script)
+
+    def test_native_bridge_decoupling_in_aosp17_and_prepare_whp(self) -> None:
+        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
+        self.assertIn("decouple_native_bridge_props", script)
+        self.assertIn("must not hardcode ro.dalvik.vm.native.bridge", script)
+        # Ensure apply_aosp_patches actually iterates over patch dirs and does not recurse.
+        apply_fn = script.split("apply_aosp_patches() {", 1)[1].split("\n}", 1)[0]
+        self.assertIn('apply_patch_dir "$dir" "$record_file"', apply_fn)
+        self.assertNotIn("apply_aosp_patches", apply_fn)
+        # Ensure openwsa.rc lands in system_ext (init domain), not vendor (vendor_init).
+        mk = (IMAGE_DIR / "device/openwsa_x86_64/openwsa_x86_64.mk").read_text(encoding="utf-8")
+        self.assertIn("$(TARGET_COPY_OUT_SYSTEM_EXT)/etc/init/openwsa.rc", mk)
+        self.assertNotIn("$(TARGET_COPY_OUT_VENDOR)/etc/init/openwsa.rc", mk)
+        self.assertIn("system_ext/etc/init/openwsa.rc", script)
+        prep = (IMAGE_DIR / "prepare-whp.py").read_text(encoding="utf-8")
+        self.assertIn("--native-bridge", prep)
+        self.assertIn('"androidboot.openwsa.native_bridge"', prep)
 
 
 if __name__ == "__main__":
