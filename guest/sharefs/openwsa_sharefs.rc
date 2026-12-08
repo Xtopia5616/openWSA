@@ -1,0 +1,13 @@
+# OpenWSA POSIX FUSE 共享目录守护进程（ADR-0013）
+# user=root + group=media_rw(1023) + 仅保留 CAP_SYS_ADMIN：避免使用 DAC_OVERRIDE，
+# 并通过 media_rw 组访问 /data/media/0 挂载 /data/media/0/OpenWSA。
+service openwsa_sharefs /system_ext/bin/openwsa_sharefs
+    class late_start
+    user root
+    group media_rw
+    capabilities SYS_ADMIN
+    disabled
+    oneshot
+
+on property:sys.user.0.ce_available=true
+    start openwsa_sharefs

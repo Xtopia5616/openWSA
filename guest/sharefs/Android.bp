@@ -1,0 +1,27 @@
+// OpenWSA 客机共享目录 FUSE 守护进程（ADR-0013 方案 B1）。
+//
+// 独立原生 C++17 二进制：挂载 /dev/fuse 到 /mnt/openwsa 并绑定暴露到
+// /data/media/0/OpenWSA（经 MediaProvider FUSE 透出至 /storage/emulated/0/OpenWSA），
+// 复用 vsock 5001 数据通道的 FS_* 协议与宿主通信。
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_binary {
+    name: "openwsa_sharefs",
+    system_ext_specific: true,
+    init_rc: ["openwsa_sharefs.rc"],
+
+    srcs: ["openwsa_sharefs.cpp"],
+
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+
+    shared_libs: [
+        "liblog",
+    ],
+}

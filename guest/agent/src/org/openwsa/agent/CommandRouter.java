@@ -114,7 +114,7 @@ final class CommandRouter {
                 case "CAMERA_STREAM_START":
                     error = CameraStream.INSTANCE.start(
                             cmd.optInt("width", 1280), cmd.optInt("height", 720),
-                            cmd.optString("format", "yuyv"), cmd.optInt("fps", 30),
+                            cmd.optString("format", "mjpg"), cmd.optInt("fps", 30),
                             cmd.optString("source", "host"));
                     break;
                 case "CAMERA_STREAM_STOP":

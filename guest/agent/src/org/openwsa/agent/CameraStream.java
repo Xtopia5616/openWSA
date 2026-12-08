@@ -22,6 +22,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class CameraStream {
     static final CameraStream INSTANCE = new CameraStream();
     static final String DEVICE = "/dev/video10";
+    /** Trigger property watched by init.rc to restart vendor.camera.provider-ext once frames flow. */
+    static final String PROP_STREAM = "sys.openwsa.camera.stream";
 
     private static final int MAX_MJPG_BYTES = 4 * 1024 * 1024;
     private static final int MAX_PULL_FAILURES = 50;
@@ -77,6 +79,9 @@ final class CameraStream {
     synchronized void stop() {
         Thread t = worker;
         if (t == null) {
+            if ("1".equals(Props.get(PROP_STREAM))) {
+                Props.set(PROP_STREAM, "0");
+            }
             return;
         }
         stopFlag.set(true);
@@ -87,6 +92,7 @@ final class CameraStream {
             Thread.currentThread().interrupt();
         }
         worker = null;
+        Props.set(PROP_STREAM, "0");
     }
 
     private void run(V4l2Sink sink, int fps, boolean test, AtomicBoolean stop) {
@@ -102,6 +108,7 @@ final class CameraStream {
             // stop() asked for it
         } finally {
             sink.close();
+            Props.set(PROP_STREAM, "0");
             Agent.log("info", "camera stream stopped");
         }
     }
@@ -112,9 +119,14 @@ final class CameraStream {
         final byte[] frame = new byte[w * h * 2];
         final long periodNs = 1_000_000_000L / fps;
         long next = System.nanoTime();
+        boolean signaled = false;
         for (int n = 0; !stop.get(); n++) {
             fillBars(frame, w, h, (n * 4) % w);
             sink.writeFrame(frame, 0, frame.length);
+            if (!signaled) {
+                signaled = true;
+                signalStreamReady();
+            }
             next += periodNs;
             long wait = next - System.nanoTime();
             if (wait > 0) {
@@ -131,6 +143,7 @@ final class CameraStream {
         long seq = 0;
         int failures = 0;
         boolean warnedSize = false;
+        boolean signaled = false;
         while (!stop.get()) {
             DataClient.Reply r;
             try {
@@ -169,6 +182,16 @@ final class CameraStream {
                 continue;
             }
             sink.writeFrame(p, 0, p.length);
+            if (!signaled) {
+                signaled = true;
+                signalStreamReady();
+            }
+        }
+    }
+
+    private static void signalStreamReady() {
+        if (!Props.set(PROP_STREAM, "1")) {
+            Log.w(Agent.TAG, "failed to set " + PROP_STREAM + "=1");
         }
     }
 

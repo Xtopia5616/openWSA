@@ -322,11 +322,13 @@ bool OpenWsaVideoChannel::readExact(char* data, size_t size) {
 }
 
 bool OpenWsaVideoChannel::configure(const char* codec, uint32_t width, uint32_t height,
-                                    bool* hardware, std::string* backend, std::string* error) {
-    char request[256];
+                                    uint32_t inputDelay, bool* hardware, std::string* backend,
+                                    OpenWsaCodecTuning* tuning, std::string* error) {
+    char request[320];
     snprintf(request, sizeof(request),
-             "{\"op\":\"VIDEO_CONFIGURE\",\"codec\":\"%s\",\"width\":%u,\"height\":%u}\n", codec,
-             width, height);
+             "{\"op\":\"VIDEO_CONFIGURE\",\"codec\":\"%s\",\"width\":%u,\"height\":%u,"
+             "\"input_delay\":%u}\n",
+             codec, width, height, inputDelay);
     if (!writeAll(request, strlen(request))) {
         *error = "写 VIDEO_CONFIGURE 失败";
         return false;
@@ -346,6 +348,24 @@ bool OpenWsaVideoChannel::configure(const char* codec, uint32_t width, uint32_t 
     }
     if (backend != nullptr) {
         *backend = jsonString(line, "backend");
+    }
+    if (tuning != nullptr) {
+        int64_t val = -1;
+        if (jsonInt(line, "input_delay", &val)) {
+            tuning->inputDelay = static_cast<int>(val);
+        }
+        if (jsonInt(line, "poll_wait_ms", &val)) {
+            tuning->pollWaitMs = static_cast<int>(val);
+        }
+        if (jsonInt(line, "poll_attempts", &val)) {
+            tuning->pollAttempts = static_cast<int>(val);
+        }
+        if (jsonInt(line, "submit_retries", &val)) {
+            tuning->submitRetries = static_cast<int>(val);
+        }
+        if (jsonInt(line, "drain_poll_wait_ms", &val)) {
+            tuning->drainPollWaitMs = static_cast<int>(val);
+        }
     }
     return true;
 }

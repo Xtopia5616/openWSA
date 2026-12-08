@@ -41,6 +41,18 @@ struct OpenWsaFrame {
 };
 
 /**
+ * 可由宿主 VIDEO_CONFIGURE 应答或系统属性覆盖的运行时调优参数；负值表示未覆盖，
+ * 组件沿用编译期默认值。
+ */
+struct OpenWsaCodecTuning {
+    int inputDelay = -1;
+    int pollWaitMs = -1;
+    int pollAttempts = -1;
+    int submitRetries = -1;
+    int drainPollWaitMs = -1;
+};
+
+/**
  * vsock 5002 的客机客户端（协议见 docs/design/guest-agent.md 3.2）。
  *
  * 一个 Codec2 组件实例一条连接：客机发起，一行 NDJSON 请求/应答，帧与
@@ -64,8 +76,9 @@ public:
     bool connected() const { return mFd >= 0; }
 
     /** VIDEO_CONFIGURE；失败时 `error` 带宿主返回的原因。 */
-    bool configure(const char* codec, uint32_t width, uint32_t height,
-                   bool* hardware, std::string* backend, std::string* error);
+    bool configure(const char* codec, uint32_t width, uint32_t height, uint32_t inputDelay,
+                   bool* hardware, std::string* backend, OpenWsaCodecTuning* tuning,
+                   std::string* error);
 
     /**
      * VIDEO_SUBMIT。宿主输入队列满时返回 false 并置 `retryable`：

@@ -17,13 +17,19 @@ final class V4l2Sink implements AutoCloseable {
 
     private static native int nativeWrite(int fd, byte[] data, int off, int len);
 
+    private static native long nativeMapBuffers(int fd);
+
+    private static native void nativeUnmapBuffers(long mapHandle);
+
     private final ParcelFileDescriptor pfd;
+    private long mapHandle;
     final int width;
     final int height;
     final int fourcc;
 
-    private V4l2Sink(ParcelFileDescriptor pfd, int width, int height, int fourcc) {
+    private V4l2Sink(ParcelFileDescriptor pfd, long mapHandle, int width, int height, int fourcc) {
         this.pfd = pfd;
+        this.mapHandle = mapHandle;
         this.width = width;
         this.height = height;
         this.fourcc = fourcc;
@@ -41,7 +47,8 @@ final class V4l2Sink implements AutoCloseable {
             throw new IOException("v4l2 open " + path + " " + width + "x" + height + " failed errno="
                     + (-fd));
         }
-        return new V4l2Sink(ParcelFileDescriptor.adoptFd(fd), width, height, fourcc);
+        long mapHandle = nativeMapBuffers(fd);
+        return new V4l2Sink(ParcelFileDescriptor.adoptFd(fd), mapHandle, width, height, fourcc);
     }
 
     /** Size of one raw frame, or 0 for a compressed format whose frames vary in size. */
@@ -58,6 +65,10 @@ final class V4l2Sink implements AutoCloseable {
 
     @Override
     public void close() {
+        if (mapHandle != 0) {
+            nativeUnmapBuffers(mapHandle);
+            mapHandle = 0;
+        }
         try {
             pfd.close();
         } catch (IOException ignored) {

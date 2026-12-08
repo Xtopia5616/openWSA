@@ -13,6 +13,9 @@ final class Agent {
     static volatile boolean imeReady;
     static volatile boolean accessibilityReady;
     static volatile boolean notificationReady;
+    /** Target display/window currently focused on the host side; used to guard IME routing. */
+    static volatile int focusedDisplayId;
+    static volatile long focusedWindowId;
 
     private Agent() {}
 

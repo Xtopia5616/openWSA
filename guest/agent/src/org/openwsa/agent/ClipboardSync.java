@@ -9,12 +9,14 @@ import org.json.JSONObject;
 
 /** Two-way clipboard sync; reads/writes the primary clip while the agent IME is default. */
 final class ClipboardSync {
+    private final Context ctx;
     private final ClipboardManager cm;
     private String lastGuest = "";
     private String lastHost = "";
     private boolean disabled;
 
     ClipboardSync(Context ctx) {
+        this.ctx = ctx;
         cm = ctx.getSystemService(ClipboardManager.class);
     }
 
@@ -65,7 +67,7 @@ final class ClipboardSync {
             if (d == null || d.getItemCount() == 0) {
                 return null;
             }
-            CharSequence t = d.getItemAt(0).coerceToText(null);
+            CharSequence t = d.getItemAt(0).coerceToText(ctx);
             return t == null ? null : t.toString();
         } catch (RuntimeException e) {
             return null;

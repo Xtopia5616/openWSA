@@ -1,18 +1,30 @@
 # Build the OpenWSA guest agent APK (docs/design/guest-agent.md section 6).
 #
-#   pwsh guest/agent/build-agent.ps1
+#   pwsh guest/agent/build-agent.ps1 [-KeyDir <dir>] [-DebugSign]
 #
-# Produces guest/agent/build/openwsa-agent.apk (debug-signed, x86_64 native lib only).
-# The AOSP integration path re-signs it with the platform key; see
-# guest/agent/integration/ and make-agent-prebuilts.ps1.
+# Produces guest/agent/build/openwsa-agent.apk (x86_64 native lib only), signed by
+# default with the AOSP public platform key (tools/dev/saf-probe/keys) so local builds
+# can overwrite-install over the frozen system priv-app via APK_INSTALL.
+param(
+    [string]$KeyDir,
+    [switch]$DebugSign
+)
 $ErrorActionPreference = 'Stop'
 
 $root = $PSScriptRoot
 $repo = (Resolve-Path (Join-Path $root '..\..')).Path
+if (-not $KeyDir) { $KeyDir = Join-Path $repo 'tools\dev\saf-probe\keys' }
 
 $sdk = Join-Path $env:LOCALAPPDATA 'Android\Sdk'
 $buildTools = Join-Path $sdk 'build-tools\37.0.0'
 $ndk = Join-Path $repo '.artifacts\ndk\android-ndk-r28c'
+if (-not (Test-Path $ndk)) {
+    $ndkRoot = Join-Path $sdk 'ndk'
+    if (Test-Path $ndkRoot) {
+        $candNdk = Get-ChildItem $ndkRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+        if ($candNdk) { $ndk = $candNdk.FullName }
+    }
+}
 $clang = Join-Path $ndk 'toolchains\llvm\prebuilt\windows-x86_64\bin\clang.exe'
 $sysroot = Join-Path $ndk 'toolchains\llvm\prebuilt\windows-x86_64\sysroot'
 $jbr = 'C:\Program Files\Android\Android Studio\jbr'
@@ -56,11 +68,16 @@ Write-Host '== resources =='
 $aapt2 = Join-Path $buildTools 'aapt2.exe'
 & $aapt2 compile --dir (Join-Path $root 'res') -o (Join-Path $out 'res-compiled')
 if ($LASTEXITCODE -ne 0) { throw 'aapt2 compile failed' }
+$manifestPath = Join-Path $root 'AndroidManifest.xml'
+$manifestText = Get-Content -LiteralPath $manifestPath -Raw
+$versionCode = if ($manifestText -match 'android:versionCode="(\d+)"') { $Matches[1] } else { '1' }
+$versionName = if ($manifestText -match 'android:versionName="([^"]+)"') { $Matches[1] } else { '0.1.0' }
+
 $unsigned = Join-Path $out 'openwsa-agent-unsigned.apk'
 $flata = Get-ChildItem (Join-Path $out 'res-compiled') -Filter '*.flat' | ForEach-Object { $_.FullName }
-& $aapt2 link -o $unsigned -I $androidJar --manifest (Join-Path $root 'AndroidManifest.xml') `
+& $aapt2 link -o $unsigned -I $androidJar --manifest $manifestPath `
     --java (Join-Path $out 'gen') --min-sdk-version 35 --target-sdk-version 35 `
-    --version-code 1 --version-name 0.1.0 @flata
+    --version-code $versionCode --version-name $versionName @flata
 if ($LASTEXITCODE -ne 0) { throw 'aapt2 link failed' }
 
 Write-Host '== java classes =='
@@ -98,23 +115,42 @@ try {
 Write-Host '== sign =='
 $ErrorActionPreference = 'Continue'
 $env:JAVA_HOME = $jbr
-$keystore = Join-Path $root 'build\debug.keystore'
-if (-not (Test-Path $keystore)) {
-    & (Join-Path $jbr 'bin\keytool.exe') -genkeypair -keystore $keystore `
-        -storepass android -keypass android -alias androiddebugkey `
-        -dname 'CN=OpenWSA Agent Debug,O=OpenWSA,C=US' -keyalg RSA -keysize 2048 `
-        -validity 10000 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'keytool failed' }
-}
 $aligned = Join-Path $out 'openwsa-agent-aligned.apk'
 $signed = Join-Path $out 'openwsa-agent.apk'
 & (Join-Path $buildTools 'zipalign.exe') -f -p 4 $unsigned $aligned
 if ($LASTEXITCODE -ne 0) { throw 'zipalign failed' }
-& (Join-Path $buildTools 'apksigner.bat') sign --ks $keystore --ks-pass pass:android `
-    --key-pass pass:android --out $signed $aligned 2>&1 | Where-Object { $_ -notmatch 'WARNING' }
-if ($LASTEXITCODE -ne 0) { throw 'apksigner sign failed' }
-& (Join-Path $buildTools 'apksigner.bat') verify $signed 2>&1 | Where-Object { $_ -notmatch 'WARNING' }
-if ($LASTEXITCODE -ne 0) { throw 'apksigner verify failed' }
+
+$platformKey = Join-Path $KeyDir 'platform.pk8'
+$platformCert = Join-Path $KeyDir 'platform.x509.pem'
+if (-not $DebugSign) {
+    if (-not (Test-Path $platformKey) -or -not (Test-Path $platformCert)) {
+        throw "Missing platform signing keys in $KeyDir (pass -DebugSign to use debug keystore)"
+    }
+    & (Join-Path $buildTools 'apksigner.bat') sign --key $platformKey --cert $platformCert `
+        --out $signed $aligned 2>&1 | Where-Object { $_ -notmatch 'WARNING' }
+    if ($LASTEXITCODE -ne 0) { throw 'apksigner sign (platform) failed' }
+    $verifyOut = & (Join-Path $buildTools 'apksigner.bat') verify --print-certs $signed 2>&1
+    if ($LASTEXITCODE -ne 0) { throw 'apksigner verify failed' }
+    $certLine = ($verifyOut | Where-Object { $_ -match 'SHA-256 digest:' }) -join "`n"
+    if ($certLine -notmatch 'c8a2e9bccf597c2fb6dc66bee293fc13f2fc47ec77bc6b2b0d52c11f51192ab8') {
+        throw "Platform certificate SHA-256 mismatch: $certLine"
+    }
+    Write-Host 'signed with AOSP platform key (c8a2e9bc...92ab8)'
+} else {
+    $keystore = Join-Path $root 'build\debug.keystore'
+    if (-not (Test-Path $keystore)) {
+        & (Join-Path $jbr 'bin\keytool.exe') -genkeypair -keystore $keystore `
+            -storepass android -keypass android -alias androiddebugkey `
+            -dname 'CN=OpenWSA Agent Debug,O=OpenWSA,C=US' -keyalg RSA -keysize 2048 `
+            -validity 10000 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'keytool failed' }
+    }
+    & (Join-Path $buildTools 'apksigner.bat') sign --ks $keystore --ks-pass pass:android `
+        --key-pass pass:android --out $signed $aligned 2>&1 | Where-Object { $_ -notmatch 'WARNING' }
+    if ($LASTEXITCODE -ne 0) { throw 'apksigner sign failed' }
+    & (Join-Path $buildTools 'apksigner.bat') verify $signed 2>&1 | Where-Object { $_ -notmatch 'WARNING' }
+    if ($LASTEXITCODE -ne 0) { throw 'apksigner verify failed' }
+}
 
 $badging = & $aapt2 dump badging $signed 2>&1
 $badging | Where-Object { $_ -match '^package:|native-code' }

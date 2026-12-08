@@ -17,8 +17,11 @@
 #include <fcntl.h>
 #include <linux/videodev2.h>
 #include <poll.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -234,4 +237,83 @@ Java_org_openwsa_agent_V4l2Sink_nativeWrite(JNIEnv *env, jclass clazz, jint fd,
         return -err;
     }
     return n == len ? (jint) n : -EIO;
+}
+
+#define OPENWSA_V4L2_MAX_BUFS 8
+
+struct openwsa_v4l2_mmap {
+    int count;
+    void *ptrs[OPENWSA_V4L2_MAX_BUFS];
+    size_t lens[OPENWSA_V4L2_MAX_BUFS];
+};
+
+/*
+ * 为 v4l2loopback 的共享环形缓冲打上 V4L2_BUF_FLAG_MAPPED 标记，并保持映射直到
+ * sink 关闭：ExternalCameraDeviceSession 在 STREAMON 后会先丢一帧调用
+ * VIDIOC_DQBUF，而 v4l2loopback 0.12.7 要求目标 buffer 已被 mmap，否则返回 -EINVAL。
+ */
+JNIEXPORT jlong JNICALL
+Java_org_openwsa_agent_V4l2Sink_nativeMapBuffers(JNIEnv *env, jclass clazz, jint fd) {
+    (void) env;
+    (void) clazz;
+    if (fd < 0) {
+        return 0;
+    }
+    struct v4l2_requestbuffers req;
+    memset(&req, 0, sizeof(req));
+    req.count = 4;
+    req.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+    req.memory = V4L2_MEMORY_MMAP;
+    if (ioctl(fd, VIDIOC_REQBUFS, &req) != 0 || req.count == 0) {
+        LOGW("VIDIOC_REQBUFS 失败: errno=%d count=%u", errno, req.count);
+        return 0;
+    }
+    struct openwsa_v4l2_mmap *ctx =
+            (struct openwsa_v4l2_mmap *) calloc(1, sizeof(struct openwsa_v4l2_mmap));
+    if (ctx == NULL) {
+        return 0;
+    }
+    unsigned int limit = req.count > OPENWSA_V4L2_MAX_BUFS ? OPENWSA_V4L2_MAX_BUFS : req.count;
+    for (unsigned int i = 0; i < limit; i++) {
+        struct v4l2_buffer buf;
+        memset(&buf, 0, sizeof(buf));
+        buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+        buf.memory = V4L2_MEMORY_MMAP;
+        buf.index = i;
+        if (ioctl(fd, VIDIOC_QUERYBUF, &buf) != 0 || buf.length == 0) {
+            LOGW("VIDIOC_QUERYBUF index=%u 失败: errno=%d", i, errno);
+            continue;
+        }
+        void *ptr = mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                         (off_t) buf.m.offset);
+        if (ptr == MAP_FAILED) {
+            LOGW("v4l2 mmap index=%u len=%u 失败: errno=%d", i, buf.length, errno);
+            continue;
+        }
+        ctx->ptrs[ctx->count] = ptr;
+        ctx->lens[ctx->count] = buf.length;
+        ctx->count++;
+    }
+    if (ctx->count == 0) {
+        free(ctx);
+        return 0;
+    }
+    LOGW("v4l2 已映射 %d 个共享 buffer (fd=%d)", ctx->count, fd);
+    return (jlong) (intptr_t) ctx;
+}
+
+JNIEXPORT void JNICALL
+Java_org_openwsa_agent_V4l2Sink_nativeUnmapBuffers(JNIEnv *env, jclass clazz, jlong handle) {
+    (void) env;
+    (void) clazz;
+    if (handle == 0) {
+        return;
+    }
+    struct openwsa_v4l2_mmap *ctx = (struct openwsa_v4l2_mmap *) (intptr_t) handle;
+    for (int i = 0; i < ctx->count; i++) {
+        if (ctx->ptrs[i] != NULL && ctx->lens[i] > 0) {
+            munmap(ctx->ptrs[i], ctx->lens[i]);
+        }
+    }
+    free(ctx);
 }

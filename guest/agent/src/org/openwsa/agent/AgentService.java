@@ -8,6 +8,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.hardware.display.DisplayManager;
 import android.media.MediaCodecInfo;
@@ -267,6 +268,14 @@ public class AgentService extends Service {
         return openWsaDecoders;
     }
 
+    private long agentVersion() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).getLongVersionCode();
+        } catch (PackageManager.NameNotFoundException | RuntimeException e) {
+            return 0;
+        }
+    }
+
     private void reportStatus() {
         try {
             DisplayManager dm = getSystemService(DisplayManager.class);
@@ -278,6 +287,7 @@ public class AgentService extends Service {
                     .put("notification", Agent.notificationReady)
                     .put("display_count", dm.getDisplays().length)
                     .put("native_bridge", Props.get("ro.dalvik.vm.native.bridge", "0"))
+                    .put("agent_version", agentVersion())
                     // Image identity (ADR-0025): the frozen image sets ro.openwsa.image.version;
                     // ro.build.type tells user from userdebug; decoders is the c2.openwsa.* set.
                     .put("image_version", Props.get("ro.openwsa.image.version"))

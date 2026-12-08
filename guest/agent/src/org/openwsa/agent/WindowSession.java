@@ -9,8 +9,10 @@ import android.media.Image;
 import android.media.ImageReader;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.IBinder;
 import android.util.Log;
 
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -108,6 +110,7 @@ final class WindowSession {
                 throw new IllegalStateException("virtual_display_null");
             }
             displayId = display.getDisplay().getDisplayId();
+            enableLocalIme(displayId);
         } catch (RuntimeException e) {
             cleanupDisplay();
             throw e;
@@ -116,6 +119,28 @@ final class WindowSession {
         Agent.log("info", "window " + windowId + " " + packageName + " display=" + displayId
                 + " " + width + "x" + height + "@" + dpi);
         return displayId;
+    }
+
+    /**
+     * Enables the guest IME on this virtual display (DISPLAY_IME_POLICY_LOCAL = 0) so
+     * InputMethodManagerService attaches ImeService to EditTexts on the virtual display instead
+     * of falling back to Display 0. Requires INTERNAL_SYSTEM_WINDOW (already granted).
+     */
+    private static void enableLocalIme(int displayId) {
+        try {
+            Object binder = Class.forName("android.os.ServiceManager")
+                    .getMethod("getService", String.class).invoke(null, "window");
+            if (binder == null) {
+                return;
+            }
+            Object windowManager = Class.forName("android.view.IWindowManager$Stub")
+                    .getMethod("asInterface", IBinder.class).invoke(null, binder);
+            Method setPolicy = Class.forName("android.view.IWindowManager")
+                    .getMethod("setDisplayImePolicy", int.class, int.class);
+            setPolicy.invoke(windowManager, displayId, 0);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Log.w(TAG, "setDisplayImePolicy(" + displayId + ", LOCAL) skipped: " + e);
+        }
     }
 
     void resize(int newWidth, int newHeight, int newDpi) {

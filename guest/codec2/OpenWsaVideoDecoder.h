@@ -144,6 +144,10 @@ private:
     // 按描述里的 CSD 策略缓存的配置数据，附到第一个访问单元前一起发。
     std::vector<uint8_t> mCsd;
     uint64_t mFramesDelivered = 0;
+    int mPollWaitMs = 10;
+    int mPollAttempts = 4;
+    int mSubmitRetries = 20;
+    int mDrainPollWaitMs = 50;
     bool mHardware = false;
     std::string mBackend;
     bool mSignalledError = false;

@@ -1,0 +1,2 @@
+# OpenWSA agent-controlled internal properties (camera provider restart, sharefs toggle).
+system_internal_prop(openwsa_agent_prop)

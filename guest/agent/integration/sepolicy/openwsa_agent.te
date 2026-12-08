@@ -72,3 +72,8 @@ allow openwsa_agent input_service:service_manager find;
 # gpu_device to appdomain (which this domain joins through app_domain()).
 # Keep it explicit for the same reason as the service finds above.
 allow openwsa_agent gpu_device:chr_file rw_file_perms;
+
+# Controlled property triggers (sys.openwsa.camera.stream, sys.openwsa.sharefs)
+# defined in openwsa.rc. Keeps coredomain boundaries intact while allowing init
+# to restart vendor.camera.provider-ext or toggle openwsa_sharefs.
+set_prop(openwsa_agent, openwsa_agent_prop)

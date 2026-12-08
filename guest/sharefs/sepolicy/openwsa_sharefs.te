@@ -1,0 +1,26 @@
+# OpenWSA FUSE 共享目录守护进程 SELinux 域（SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS）。
+# 通过 init_daemon_domain 运行在 coredomain 内，避开 appdomain/untrusted_app 的
+# fuse_device 与 filesystem mount neverallow；不新增 public 类型以兼容 se_freeze_test。
+type openwsa_sharefs, domain, coredomain;
+type openwsa_sharefs_exec, system_file_type, exec_type, file_type;
+
+init_daemon_domain(openwsa_sharefs)
+
+# vsock 5001 客户端（与 openwsa_agent / mediaswcodec 共用 AVF 豁免属性）。
+typeattribute openwsa_sharefs unconstrained_vsock_violators;
+allow openwsa_sharefs self:vsock_socket { create connect read write getattr getopt setopt shutdown };
+
+# 挂载 /dev/fuse 并作为用户态 FUSE 服务端读写请求。
+allow openwsa_sharefs self:capability sys_admin;
+allow openwsa_sharefs fuse_device:chr_file rw_file_perms;
+allow openwsa_sharefs fuse:filesystem { mount unmount };
+
+# 挂载点：/mnt/openwsa（tmpfs 下）及 /data/media/0/OpenWSA（MediaProvider 底层存储）。
+allow openwsa_sharefs tmpfs:dir { create_dir_perms mounton };
+allow openwsa_sharefs system_data_file:dir search;
+allow openwsa_sharefs media_rw_data_file:dir { create_dir_perms mounton };
+allow openwsa_sharefs fuse:dir r_dir_perms;
+
+# MediaProvider 透过 /data/media/0/OpenWSA（fuse）向上层 /storage/emulated/0/OpenWSA 提供访问。
+allow mediaprovider_app fuse:dir create_dir_perms;
+allow mediaprovider_app fuse:file create_file_perms;

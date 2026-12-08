@@ -2,12 +2,14 @@ package org.openwsa.agent;
 
 import android.content.Context;
 import android.hardware.display.DisplayManager;
+import android.os.IBinder;
 import android.util.Log;
 
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -79,6 +81,10 @@ final class WindowHost {
     synchronized void close(long windowId) {
         WindowSession session = sessions.remove(windowId);
         if (session != null) {
+            if (Agent.focusedWindowId == windowId) {
+                Agent.focusedWindowId = 0;
+                Agent.focusedDisplayId = 0;
+            }
             session.close();
             Agent.log("info", "window " + windowId + " closed");
         }
@@ -147,11 +153,22 @@ final class WindowHost {
             displayId = session.displayId();
         }
         switch (kind) {
-            case "pointer":
-                input.pointer(displayId, event.optString("action"),
+            case "focus":
+                Agent.focusedWindowId = windowId;
+                Agent.focusedDisplayId = displayId;
+                focusGuestDisplay(displayId);
+                break;
+            case "pointer": {
+                String action = event.optString("action");
+                if ("down".equals(action)) {
+                    Agent.focusedWindowId = windowId;
+                    Agent.focusedDisplayId = displayId;
+                }
+                input.pointer(displayId, action,
                         (float) event.optDouble("x"), (float) event.optDouble("y"),
                         event.optInt("button"), event.optInt("buttons"));
                 break;
+            }
             case "key":
                 input.key(displayId, event.optInt("keycode"), event.optBoolean("down"));
                 break;
@@ -162,6 +179,25 @@ final class WindowHost {
                 break;
             default:
                 break;
+        }
+    }
+
+    private static void focusGuestDisplay(int displayId) {
+        if (displayId <= 0) {
+            return;
+        }
+        try {
+            Object binder = Class.forName("android.os.ServiceManager")
+                    .getMethod("getService", String.class).invoke(null, "activity_task");
+            if (binder == null) {
+                return;
+            }
+            Object atm = Class.forName("android.app.IActivityTaskManager$Stub")
+                    .getMethod("asInterface", IBinder.class).invoke(null, binder);
+            Method focusTop = atm.getClass().getMethod("focusTopTask", int.class);
+            focusTop.invoke(atm, displayId);
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            // Optional system API; pointer clicks with FLAG_OWN_FOCUS also focus the display.
         }
     }
 

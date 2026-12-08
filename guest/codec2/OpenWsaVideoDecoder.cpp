@@ -39,7 +39,9 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
+#include <sys/system_properties.h>
 #include <unistd.h>
 #include <vector>
 
@@ -71,6 +73,25 @@ constexpr uint32_t kPlaceholderHeight = 240;
 
 inline uint32_t align128(uint32_t value) {
     return (value + 127u) & ~127u;
+}
+
+int readIntProp(const char* name, int minVal, int maxVal, int fallback) {
+    char buf[PROP_VALUE_MAX] = {};
+    const int len = __system_property_get(name, buf);
+    if (len <= 0) {
+        return fallback;
+    }
+    char* end = nullptr;
+    const long parsed = std::strtol(buf, &end, 10);
+    if (end == buf || *end != '\0') {
+        return fallback;
+    }
+    return std::clamp(static_cast<int>(parsed), minVal, maxVal);
+}
+
+bool hasIntProp(const char* name) {
+    char buf[PROP_VALUE_MAX] = {};
+    return __system_property_get(name, buf) > 0;
 }
 
 #if defined(OPENWSA_CODEC_AVC)
@@ -212,8 +233,11 @@ public:
         // 攒够 5 个访问单元才吐第一帧（SPS 重排深度 + DPB），4 个槽位会在客机侧先把输入喂满：
         // 框架拿不到空闲输入缓冲、客机也不再 poll，双方互等，HEVC 只能回退软解（b12 实测）。
         // 报 8 之后框架申请 8 + 4 = 12 个槽位，输入可以跑在宿主前面。
+        const uint32_t initialInputDelay = static_cast<uint32_t>(readIntProp(
+                "debug.openwsa.video.input_delay", 0, static_cast<int>(kMaxInputDelay),
+                static_cast<int>(kDefaultInputDelay)));
         addParameter(DefineParam(mInputDelay, C2_PARAMKEY_INPUT_DELAY)
-                         .withDefault(new C2PortActualDelayTuning::input(kDefaultInputDelay))
+                         .withDefault(new C2PortActualDelayTuning::input(initialInputDelay))
                          .withFields(
                                  {C2F(mInputDelay, value).inRange(0, kMaxInputDelay)})
                          .withSetter(Setter<decltype(*mInputDelay)>::StrictValueWithNoDeps)
@@ -446,6 +470,7 @@ public:
     }
 
     std::shared_ptr<C2StreamPictureSizeInfo::output> getSize_l() { return mSize; }
+    std::shared_ptr<C2PortActualDelayTuning::input> getInputDelay_l() { return mInputDelay; }
     std::shared_ptr<C2StreamColorAspectsInfo::output> getColorAspects_l() {
         return mColorAspects;
     }
@@ -492,11 +517,13 @@ c2_status_t OpenWsaVideoDecoder::onInit() {
     }
     uint32_t width = 0;
     uint32_t height = 0;
+    uint32_t inputDelay = kDefaultInputDelay;
     {
         IntfImpl::Lock lock = mIntf->lock();
         const std::shared_ptr<C2StreamPictureSizeInfo::output> size = mIntf->getSize_l();
         width = size->width;
         height = size->height;
+        inputDelay = mIntf->getInputDelay_l()->value;
     }
     // Codec2 的 picture-size 参数在 configure 之后才由客户端对齐，init 时往往还是
     // 占位的 320×240。协议里的宽高只是提示，交给宿主自己从码流取；带错提示会让
@@ -508,14 +535,38 @@ c2_status_t OpenWsaVideoDecoder::onInit() {
     }
     std::string backend;
     std::string error;
-    if (!mChannel->configure(mCodec.protocolCodec, width, height, &mHardware, &backend, &error)) {
+    OpenWsaCodecTuning tuning;
+    if (!mChannel->configure(mCodec.protocolCodec, width, height, inputDelay, &mHardware,
+                             &backend, &tuning, &error)) {
         ALOGE("%s: host decoder configuration failed: %s", mCodec.protocolCodec, error.c_str());
         mChannel->close();
         return C2_NOT_FOUND;
     }
+    if (!hasIntProp("debug.openwsa.video.input_delay") && tuning.inputDelay >= 0 &&
+        static_cast<uint32_t>(tuning.inputDelay) <= kMaxInputDelay &&
+        static_cast<uint32_t>(tuning.inputDelay) != inputDelay) {
+        C2PortActualDelayTuning::input delayParam(static_cast<uint32_t>(tuning.inputDelay));
+        std::vector<std::unique_ptr<C2SettingResult>> failures;
+        if (mIntf->config({&delayParam}, C2_MAY_BLOCK, &failures) == C2_OK) {
+            inputDelay = static_cast<uint32_t>(tuning.inputDelay);
+        }
+    }
+    mPollWaitMs = readIntProp(
+            "debug.openwsa.video.poll_wait_ms", 0, 200,
+            tuning.pollWaitMs >= 0 ? std::clamp(tuning.pollWaitMs, 0, 200) : 10);
+    mPollAttempts = readIntProp(
+            "debug.openwsa.video.poll_attempts", 1, 32,
+            tuning.pollAttempts >= 1 ? std::clamp(tuning.pollAttempts, 1, 32) : 4);
+    mSubmitRetries = readIntProp(
+            "debug.openwsa.video.submit_retries", 1, 200,
+            tuning.submitRetries >= 1 ? std::clamp(tuning.submitRetries, 1, 200) : 20);
+    mDrainPollWaitMs = readIntProp(
+            "debug.openwsa.video.drain_poll_wait_ms", 5, 200,
+            tuning.drainPollWaitMs >= 5 ? std::clamp(tuning.drainPollWaitMs, 5, 200) : 50);
     mBackend = backend;
-    ALOGI("%s: host decoder ready (hardware=%s backend=%s)", mCodec.protocolCodec,
-          mHardware ? "true" : "false", mBackend.c_str());
+    ALOGI("%s: host decoder ready (hardware=%s backend=%s input_delay=%u poll=%d/%d)",
+          mCodec.protocolCodec, mHardware ? "true" : "false", mBackend.c_str(), inputDelay,
+          mPollWaitMs, mPollAttempts);
     return C2_OK;
 }
 
@@ -766,7 +817,8 @@ void OpenWsaVideoDecoder::drainHost(const std::shared_ptr<C2BlockPool>& pool,
     int idle = 0;
     for (int attempt = 0; attempt < 200 && idle < 4; ++attempt) {
         OpenWsaFrame frame;
-        const int result = mChannel->connected() ? mChannel->poll(50, &frame, &error) : -1;
+        const int result =
+                mChannel->connected() ? mChannel->poll(mDrainPollWaitMs, &frame, &error) : -1;
         if (result < 0) {
             if (!error.empty()) {
                 ALOGW("poll after drain failed: %s", error.c_str());
@@ -910,7 +962,7 @@ void OpenWsaVideoDecoder::process(const std::unique_ptr<C2Work>& work,
     bool retryable = false;
     std::string error;
     bool submitted = false;
-    for (int attempt = 0; attempt < 20; ++attempt) {
+    for (int attempt = 0; attempt < mSubmitRetries; ++attempt) {
         if (mChannel->submit(inputData, inputSize, ptsUs, true, hintWidth, hintHeight, &retryable,
                              &error)) {
             submitted = true;
@@ -937,8 +989,8 @@ void OpenWsaVideoDecoder::process(const std::unique_ptr<C2Work>& work,
     // 既让输入保持流动，又能把已经就绪的帧及时取走，避免宿主 12 帧队列溢出。
     OpenWsaFrame frame;
     int result = 0;
-    for (int attempt = 0; attempt < 4 && result == 0; ++attempt) {
-        result = mChannel->poll(attempt == 0 ? 0 : 10, &frame, &error);
+    for (int attempt = 0; attempt < mPollAttempts && result == 0; ++attempt) {
+        result = mChannel->poll(attempt == 0 ? 0 : mPollWaitMs, &frame, &error);
     }
     if (result < 0) {
         failChannel(error);
