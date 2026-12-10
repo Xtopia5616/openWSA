@@ -7,6 +7,7 @@ pub mod camera;
 pub(crate) mod commands;
 mod console;
 mod display;
+mod display_sync;
 pub mod keymap;
 pub mod location;
 mod notify;
@@ -147,6 +148,12 @@ pub struct RunConfig {
     pub enable_sensors: bool,
     pub native_bridge: Option<NativeBridge>,
     pub keep_running: bool,
+    /// 实验：让客机分辨率跟随宿主窗口（`--display-follow`，默认关闭）。
+    ///
+    /// crosvm 侧已经能用 `gpu resize-display` 把新模式交给 virtio-gpu，但当前镜像里的
+    /// gfxstream composer 会把模式退回 virtio-gpu 的启动尺寸（720×1600），一次实测里
+    /// 还带着虚拟机退出。默认关闭，等镜像侧的显示模式支持就绪再打开。
+    pub display_follow: bool,
     pub stop_after_idle_secs: Option<u64>,
     pub timeout_secs: u64,
 }
@@ -193,6 +200,7 @@ impl Default for RunConfig {
             enable_sensors: true,
             native_bridge: None,
             keep_running: false,
+            display_follow: false,
             stop_after_idle_secs: None,
             timeout_secs: 120,
         }
@@ -1041,6 +1049,7 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
 
     let mut boot_seconds: Option<f64> = None;
     let mut boot_source = "";
+    let mut display_sync_thread: Option<std::thread::JoinHandle<()>> = None;
     if cfg.boot_probe {
         // 开机判定以客机代理为准：轮询 bridge 落盘的最近一次 STATUS_REPORT（guest-status.json）。
         // 串口 getprop 只在串口上出现 userdebug/eng 的 console shell 提示符时才作为回退，
@@ -1109,6 +1118,21 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
         // 代理升级询问放到最后：它会阻塞等 stdin，而启动完成时焦点通常在客机窗口上，
         // 实测停在 [y/N] 把后面的 DPI 与相机一起卡住（2026-12-09 16:33 那次）。
         maybe_prompt_agent_upgrade(&command_pipe, guest_agent_version, &stop_flag);
+
+        // 窗口尺寸跟随（Windows Subsystem for Android 的行为）：拖动 crosvm 窗口后把
+        // 客户区尺寸同步成客机分辨率，宿主就能 1:1 显示，界面保持物理大小、看到更多内容。
+        if cfg.display_follow {
+            display_sync_thread = Some(display_sync::spawn(
+                display_sync::DisplaySyncConfig {
+                    pid: vmm_pid,
+                    command_pipe: command_pipe.clone(),
+                    control_pipe: control_pipe.clone(),
+                    crosvm: crosvm.clone(),
+                    log_path: run_dir.join("display-sync.log"),
+                },
+                Arc::clone(&stop_flag),
+            ));
+        }
     }
 
     if let Some(secs) = boot_seconds {
@@ -1189,6 +1213,9 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
         final_exit = ExitCode::from(exit_status.code().unwrap_or(1) as u8);
     }
     stop_flag.store(true, Ordering::SeqCst);
+    if let Some(handle) = display_sync_thread {
+        let _ = handle.join();
+    }
     if let Some(handle) = console_script_thread {
         let _ = handle.join();
     }

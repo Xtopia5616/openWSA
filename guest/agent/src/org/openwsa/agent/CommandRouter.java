@@ -138,6 +138,9 @@ final class CommandRouter {
                 case "DISPLAY_DENSITY":
                     error = setDisplayDensity(cmd.optInt("density", 0));
                     break;
+                case "DISPLAY_SIZE":
+                    error = setDisplaySize(cmd.optInt("width", 0), cmd.optInt("height", 0));
+                    break;
                 default:
                     error = "unknown_op:" + op;
             }
@@ -282,6 +285,42 @@ final class CommandRouter {
             }
             Log.w(Agent.TAG, "setForcedDisplayDensityForUser failed: " + e + " cause=" + cause);
             return "display_density:" + cause;
+        }
+    }
+
+    /**
+     * 动态分辨率，与 {@code wm size <宽>x<高>} 等价：{@code
+     * IWindowManager.setForcedDisplaySize(displayId, width, height)}。启动器把宿主窗口的
+     * 客户区尺寸发过来，客机按同一尺寸重新排版，宿主那边就能 1:1 显示、不会把整帧放大。
+     *
+     * <p>只改当前会话：{@code wm size} 默认也会写 {@code Settings.Secure.DISPLAY_SIZE_FORCED}，
+     * 但这里不写，好让每次开机都从启动器请求的尺寸（窗口大小）开始，而不是上一次退出时的
+     * 尺寸。返回 null 表示成功，否则是错误码。
+     */
+    private String setDisplaySize(int width, int height) {
+        if (width < 200 || height < 200 || width > 8192 || height > 8192) {
+            return "invalid_display_size";
+        }
+        try {
+            Object binder = Class.forName("android.os.ServiceManager")
+                    .getMethod("getService", String.class).invoke(null, "window");
+            if (binder == null) {
+                return "display_size_no_window_service";
+            }
+            Object windowManager = Class.forName("android.view.IWindowManager$Stub")
+                    .getMethod("asInterface", IBinder.class).invoke(null, binder);
+            Method setSize = Class.forName("android.view.IWindowManager")
+                    .getMethod("setForcedDisplaySize", int.class, int.class, int.class);
+            setSize.invoke(windowManager, Display.DEFAULT_DISPLAY, width, height);
+            Agent.log("info", "display size forced to " + width + "x" + height);
+            return null;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Throwable cause = e;
+            while (cause.getCause() != null && cause.getCause() != cause) {
+                cause = cause.getCause();
+            }
+            Log.w(Agent.TAG, "setForcedDisplaySize failed: " + e + " cause=" + cause);
+            return "display_size:" + cause;
         }
     }
 

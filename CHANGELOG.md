@@ -23,7 +23,8 @@
 
 ### 已知问题
 
-- 拖动窗口时画面是**整体缩放**（等比铺满），Android 不会按新尺寸重新排版：窗口变宽只是把同样的手机界面放大，看不到更多内容。要做到“窗口变大、界面保持原来的物理大小、显示更多内容”需要客机分辨率跟随窗口（`wm size` 或 virtio-gpu 模式切换），即 Windows Subsystem for Android 的行为，尚未实现。
+- 拖动窗口时画面是**整体缩放**（等比铺满），Android 不会按新尺寸重新排版：窗口变宽只是把同样的手机界面放大，看不到更多内容。让客机分辨率跟随窗口的通道（`--display-follow`，默认关）已经实现并验证到一半，但当前镜像里的 gfxstream composer 收到新的 virtio-gpu 模式后会退回启动尺寸（实测客机重新 `SET_SCANOUT` 成 720×1600，gfxstream 也按 720×1600 重建交换链），一次 `wm size` + 热插拔叠加的实测里虚拟机还退出了。等镜像侧的显示模式支持修好再默认打开。
+- 实验通道的组成：启动器跟踪 crosvm 窗口客户区（`crates/launcher/src/vm/display_sync.rs`）→ 代理 `DISPLAY_SIZE`（反射 `setForcedDisplaySize`）+ crosvm `gpu resize-display`（[`0033-windows-gpu-display-guest-resize.patch`](vmm/crosvm/0033-windows-gpu-display-guest-resize.patch)，更新扫描输出模式并置 `scanouts_updated`）→ `gpu_display::request_display_size` 同步宿主投影框。
 
 ## [0.2.3] — 2026-12-10
 

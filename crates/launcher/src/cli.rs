@@ -220,6 +220,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Command, ParseErr
                 cfg.native_bridge = Some(nb);
             }
             "--keep-running" => cfg.keep_running = true,
+            "--display-follow" => cfg.display_follow = true,
             "--stop-after-idle" => {
                 cfg.stop_after_idle_secs = Some(parse_u64(
                     &next_value(&mut args, "--stop-after-idle")?,

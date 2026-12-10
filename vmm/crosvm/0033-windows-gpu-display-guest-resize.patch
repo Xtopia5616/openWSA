@@ -1,0 +1,365 @@
+diff --git a/devices/src/virtio/gpu/virtio_gpu.rs b/devices/src/virtio/gpu/virtio_gpu.rs
+index 1004fcecb..35e4a625e 100644
+--- a/devices/src/virtio/gpu/virtio_gpu.rs
++++ b/devices/src/virtio/gpu/virtio_gpu.rs
+@@ -849,6 +849,34 @@ impl VirtioGpu {
+         }
+     }
+ 
++    /// 同步客机主屏的新尺寸。
++    ///
++    /// 更新扫描输出的模式（`GET_DISPLAY_INFO` 与 `GET_EDID` 都以它为准）并置
++    /// `scanouts_updated`，设备随后给客机一个 `VIRTIO_GPU_EVENT_DISPLAY`：客机重新读
++    /// 显示信息、做一次 modeset，再按新尺寸 `SET_SCANOUT`，宿主这边就能 1:1 显示。
++    fn resize_display(&mut self, display_id: u32, width: u32, height: u32) -> GpuControlResult {
++        if !(16..=8192).contains(&width) || !(16..=8192).contains(&height) {
++            return GpuControlResult::ErrString(format!("invalid display size {width}x{height}"));
++        }
++        let Some(scanout) = self.scanouts.get_mut(&display_id) else {
++            return GpuControlResult::NoSuchDisplay { display_id };
++        };
++        if scanout.display_params.is_none() {
++            return GpuControlResult::ErrString(format!("display {display_id} has no params"));
++        }
++        if scanout.width == width && scanout.height == height {
++            return GpuControlResult::DisplaysUpdated;
++        }
++        scanout.width = width;
++        scanout.height = height;
++        if let Some(params) = scanout.display_params.as_mut() {
++            params.mode = DisplayMode::Windowed(width, height);
++        }
++        self.scanouts_updated.store(true, Ordering::Relaxed);
++        request_display_size(width, height);
++        GpuControlResult::DisplaysUpdated
++    }
++
+     /// Performs the given command to interact with or modify the device.
+     pub fn process_gpu_control_command(&mut self, cmd: GpuControlCommand) -> GpuControlResult {
+         match cmd {
+@@ -859,6 +887,11 @@ impl VirtioGpu {
+                 display_id,
+                 mouse_mode,
+             } => self.set_display_mouse_mode(display_id, mouse_mode),
++            GpuControlCommand::ResizeDisplay {
++                display_id,
++                width,
++                height,
++            } => self.resize_display(display_id, width, height),
+         }
+     }
+ 
+diff --git a/gpu_display/src/gpu_display_win/mod.rs b/gpu_display/src/gpu_display_win/mod.rs
+index fe8795cf6..f6d996970 100644
+--- a/gpu_display/src/gpu_display_win/mod.rs
++++ b/gpu_display/src/gpu_display_win/mod.rs
+@@ -17,6 +17,9 @@ pub mod window_procedure_thread;
+ use std::collections::HashMap;
+ use std::num::NonZeroU32;
+ use std::rc::Rc;
++use std::sync::atomic::AtomicU64;
++use std::sync::atomic::AtomicUsize;
++use std::sync::atomic::Ordering;
+ use std::sync::mpsc::channel;
+ use std::sync::Arc;
+ use std::sync::Weak;
+@@ -70,6 +73,53 @@ pub(crate) type ObjectId = NonZeroU32;
+ pub struct VirtualDisplaySpace;
+ pub struct HostWindowSpace;
+ 
++/// 客机显示尺寸的进程内通知。
++///
++/// 启动器发现窗口客户区变了之后，通过 GPU 控制通道发 `ResizeDisplay`，设备线程把它记到
++/// 这里，再给显示窗口投一条消息；WndProc 线程随后把投影框换成新尺寸。显示与 GPU 设备在
++/// 同一个进程里，用一个原子量加一条窗口消息就够，不必再开一条管道。
++static GUEST_DISPLAY_SIZE: AtomicU64 = AtomicU64::new(0);
++static DISPLAY_WINDOW: AtomicUsize = AtomicUsize::new(0);
++
++/// 由 GPU 设备在客机显示改成 `width×height` 之后调用，让宿主投影框跟着换。
++pub fn request_display_size(width: u32, height: u32) {
++    if width == 0 || height == 0 {
++        return;
++    }
++    GUEST_DISPLAY_SIZE.store(
++        (u64::from(width) << 32) | u64::from(height),
++        Ordering::Release,
++    );
++    let hwnd = DISPLAY_WINDOW.load(Ordering::Acquire);
++    if hwnd != 0 {
++        // SAFETY: 句柄由 `Surface::new` 在主显窗口上登记；窗口已经销毁时 PostMessageW
++        // 只会返回失败，这里不关心返回值。
++        unsafe {
++            winapi::um::winuser::PostMessageW(
++                hwnd as winapi::shared::windef::HWND,
++                window_message_processor::WM_USER_DISPLAY_SIZE_INTERNAL,
++                0,
++                0,
++            );
++        }
++    }
++}
++
++/// 主显窗口创建后登记句柄，`request_display_size` 用它投消息。
++pub(crate) fn register_display_window(hwnd: winapi::shared::windef::HWND) {
++    DISPLAY_WINDOW.store(hwnd as usize, Ordering::Release);
++}
++
++/// 取走待处理的客机显示尺寸。
++pub(crate) fn take_display_size() -> Option<(u32, u32)> {
++    let packed = GUEST_DISPLAY_SIZE.swap(0, Ordering::AcqRel);
++    if packed == 0 {
++        None
++    } else {
++        Some(((packed >> 32) as u32, packed as u32))
++    }
++}
++
+ pub enum HostDisplayWrapper {
+     Uninitialized,
+     #[cfg(feature = "vulkan_display")]
+diff --git a/gpu_display/src/gpu_display_win/surface.rs b/gpu_display/src/gpu_display_win/surface.rs
+index f556681a7..819547d6d 100644
+--- a/gpu_display/src/gpu_display_win/surface.rs
++++ b/gpu_display/src/gpu_display_win/surface.rs
+@@ -75,6 +75,8 @@ use super::window_message_processor::HANDLE_WINDOW_MESSAGE_TIMEOUT;
+ use super::HostDisplayWrapper;
+ use super::HostWindowSpace;
+ use super::MouseMode;
++use super::register_display_window;
++use super::take_display_size;
+ use crate::EventDeviceKind;
+ 
+ #[cfg(feature = "gfxstream_display")]
+@@ -299,9 +301,11 @@ impl Surface {
+                 error!("Failed to show the display window: {:#}", e);
+             }
+         }
+-        // SAFETY: `window.handle()` is owned by this WndProc thread; enables WM_DROPFILES.
++        // SAFETY: `window.handle()` is owned by this WndProc thread; enables WM_DROPFILES and
++        // lets the GPU device post the guest display size here.
+         unsafe {
+             DragAcceptFiles(window.handle(), TRUE);
++            register_display_window(window.handle());
+         }
+ 
+         let initial_host_viewport_size = window.get_client_rect().context(CONTEXT_MESSAGE)?.size;
+@@ -514,6 +518,7 @@ impl Surface {
+             WindowMessage::HostViewportChange { l_param } => {
+                 self.on_host_viewport_change(window, l_param)
+             }
++            WindowMessage::GuestDisplaySizeChanged => self.on_guest_display_size_change(window),
+             // The following messages are handled by other modules.
+             WindowMessage::WindowActivate { .. }
+             | WindowMessage::Mouse(_)
+@@ -606,4 +611,25 @@ impl Surface {
+         let new_size = size2(LOWORD(l_param as u32) as i32, HIWORD(l_param as u32) as i32);
+         self.update_host_viewport_size(window, &new_size);
+     }
++
++    /// 客机换了显示尺寸（启动器把窗口客户区同步给客机之后）。
++    ///
++    /// 投影框与宿主到客机坐标变换都按新尺寸重算，客户区用窗口当前的实际大小：发尺寸的
++    /// 那一刻窗口可能又动过，按实际客户区算才不会把画面顶偏。
++    fn on_guest_display_size_change(&mut self, window: &GuiWindow) {
++        let Some((width, height)) = take_display_size() else {
++            return;
++        };
++        info!("Guest display resized to {width}x{height}");
++        self.virtual_display_manager
++            .set_virtual_display_size(&size2(width as i32, height as i32));
++        let client_size = match window.get_client_rect() {
++            Ok(rect) => rect.size,
++            Err(e) => {
++                warn!("Failed to read the client area after a guest display resize: {e:#}");
++                return;
++            }
++        };
++        self.update_host_viewport_size(window, &client_size);
++    }
+ }
+diff --git a/gpu_display/src/gpu_display_win/virtual_display_manager.rs b/gpu_display/src/gpu_display_win/virtual_display_manager.rs
+index 94555a3ba..0d8e10b63 100644
+--- a/gpu_display/src/gpu_display_win/virtual_display_manager.rs
++++ b/gpu_display/src/gpu_display_win/virtual_display_manager.rs
+@@ -61,6 +61,13 @@ impl NoopVirtualDisplayManager {
+         Box2D::new(origin, origin + size.to_vector())
+     }
+ 
++    /// 客机把显示改成新尺寸之后同步这里的画面尺寸，投影框与坐标变换随之重算。
++    pub fn set_virtual_display_size(&mut self, size: &VirtualDisplaySize) {
++        self.virtual_display_size = at_least_one_pixel(*size);
++        let host = self.host_viewport_size;
++        self.update_host_guest_transforms(&host);
++    }
++
+     pub fn update_host_guest_transforms(&mut self, host_viewport_size: &HostWindowSize) {
+         self.host_viewport_size = at_least_one_pixel(*host_viewport_size);
+ 
+diff --git a/gpu_display/src/gpu_display_win/window_message_processor.rs b/gpu_display/src/gpu_display_win/window_message_processor.rs
+index 6f1a73284..3603140eb 100644
+--- a/gpu_display/src/gpu_display_win/window_message_processor.rs
++++ b/gpu_display/src/gpu_display_win/window_message_processor.rs
+@@ -83,6 +83,10 @@ pub(crate) const WM_USER_HOST_VIEWPORT_CHANGE_INTERNAL: UINT = WM_USER + 1;
+ /// destructing the message.
+ pub(crate) const WM_USER_HANDLE_DISPLAY_MESSAGE_INTERNAL: UINT = WM_USER + 2;
+ 
++/// 客机显示尺寸改了：`gpu_display::request_display_size` 往主显窗口投这条消息，
++/// WndProc 线程收到后按新尺寸重算投影框。
++pub(crate) const WM_USER_DISPLAY_SIZE_INTERNAL: UINT = WM_USER + 3;
++
+ /// Struct for resources used for Surface creation.
+ pub struct SurfaceResources {
+     pub display_event_dispatcher: DisplayEventDispatcher,
+@@ -291,6 +295,8 @@ pub enum WindowMessage {
+     DisplayChange,
+     /// `WM_USER_HOST_VIEWPORT_CHANGE_INTERNAL`.
+     HostViewportChange { l_param: LPARAM },
++    /// `WM_USER_DISPLAY_SIZE_INTERNAL`；新尺寸由 `gpu_display::request_display_size` 记下。
++    GuestDisplaySizeChanged,
+     /// Not one of the general window messages we care about.
+     Other(MessagePacket),
+ }
+@@ -434,6 +440,7 @@ impl From<&MessagePacket> for WindowMessage {
+             WM_DROPFILES => Self::DropFiles { w_param },
+             WM_DISPLAYCHANGE => Self::DisplayChange,
+             WM_USER_HOST_VIEWPORT_CHANGE_INTERNAL => Self::HostViewportChange { l_param },
++            WM_USER_DISPLAY_SIZE_INTERNAL => Self::GuestDisplaySizeChanged,
+             _ => Self::Other(*packet),
+         }
+     }
+diff --git a/gpu_display/src/lib.rs b/gpu_display/src/lib.rs
+index bea90e4ee..a2909e21e 100644
+--- a/gpu_display/src/lib.rs
++++ b/gpu_display/src/lib.rs
+@@ -49,6 +49,8 @@ pub mod vulkan;
+ pub use event_device::EventDevice;
+ pub use event_device::EventDeviceKind;
+ #[cfg(windows)]
++pub use gpu_display_win::request_display_size;
++#[cfg(windows)]
+ pub use gpu_display_win::WindowProcedureThread;
+ #[cfg(windows)]
+ pub use gpu_display_win::WindowProcedureThreadBuilder;
+diff --git a/src/crosvm/cmdline.rs b/src/crosvm/cmdline.rs
+index e5ba489f1..fd30236da 100644
+--- a/src/crosvm/cmdline.rs
++++ b/src/crosvm/cmdline.rs
+@@ -601,6 +601,7 @@ pub enum GpuSubCommand {
+     AddDisplays(GpuAddDisplaysCommand),
+     ListDisplays(GpuListDisplaysCommand),
+     RemoveDisplays(GpuRemoveDisplaysCommand),
++    ResizeDisplay(GpuResizeDisplayCommand),
+     SetDisplayMouseMode(GpuSetDisplayMouseModeCommand),
+ }
+ 
+@@ -641,6 +642,26 @@ pub struct GpuRemoveDisplaysCommand {
+     pub socket_path: String,
+ }
+ 
++#[cfg(feature = "gpu")]
++#[derive(FromArgs)]
++/// Resize an existing display: the guest resolution is set by the OpenWSA agent, this only
++/// keeps the host projection and the virtio-gpu mode record in sync.
++#[argh(subcommand, name = "resize-display")]
++pub struct GpuResizeDisplayCommand {
++    #[argh(option)]
++    /// display id
++    pub display_id: u32,
++    #[argh(option)]
++    /// display width in pixels
++    pub width: u32,
++    #[argh(option)]
++    /// display height in pixels
++    pub height: u32,
++    #[argh(positional, arg_name = "VM_SOCKET")]
++    /// VM Socket path
++    pub socket_path: String,
++}
++
+ #[cfg(feature = "gpu")]
+ #[derive(FromArgs)]
+ /// Sets the mouse mode of a display attached to the GPU device.
+diff --git a/src/main.rs b/src/main.rs
+index 059bcbd42..af2726e52 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -59,6 +59,7 @@ use sys::windows::setup_metrics_reporting;
+ use uuid::Uuid;
+ #[cfg(feature = "gpu")]
+ use vm_control::client::do_gpu_display_add;
++use vm_control::client::do_gpu_display_resize;
+ #[cfg(feature = "gpu")]
+ use vm_control::client::do_gpu_display_list;
+ #[cfg(feature = "gpu")]
+@@ -594,6 +595,11 @@ fn gpu_display_remove(cmd: cmdline::GpuRemoveDisplaysCommand) -> ModifyGpuResult
+     do_gpu_display_remove(cmd.socket_path, cmd.display_id)
+ }
+ 
++#[cfg(feature = "gpu")]
++fn gpu_display_resize(cmd: cmdline::GpuResizeDisplayCommand) -> ModifyGpuResult {
++    do_gpu_display_resize(cmd.socket_path, cmd.display_id, cmd.width, cmd.height)
++}
++
+ #[cfg(feature = "gpu")]
+ fn gpu_set_display_mouse_mode(cmd: cmdline::GpuSetDisplayMouseModeCommand) -> ModifyGpuResult {
+     do_gpu_set_display_mouse_mode(cmd.socket_path, cmd.display_id, cmd.mouse_mode)
+@@ -605,6 +611,7 @@ fn modify_gpu(cmd: cmdline::GpuCommand) -> std::result::Result<(), ()> {
+         cmdline::GpuSubCommand::AddDisplays(cmd) => gpu_display_add(cmd),
+         cmdline::GpuSubCommand::ListDisplays(cmd) => gpu_display_list(cmd),
+         cmdline::GpuSubCommand::RemoveDisplays(cmd) => gpu_display_remove(cmd),
++        cmdline::GpuSubCommand::ResizeDisplay(cmd) => gpu_display_resize(cmd),
+         cmdline::GpuSubCommand::SetDisplayMouseMode(cmd) => gpu_set_display_mouse_mode(cmd),
+     };
+     match result {
+diff --git a/vm_control/src/client.rs b/vm_control/src/client.rs
+index 219c1f4ea..4fa0d00bd 100644
+--- a/vm_control/src/client.rs
++++ b/vm_control/src/client.rs
+@@ -14,6 +14,7 @@ use remain::sorted;
+ use thiserror::Error;
+ 
+ pub use crate::gpu::do_gpu_display_add;
++pub use crate::gpu::do_gpu_display_resize;
+ pub use crate::gpu::do_gpu_display_list;
+ pub use crate::gpu::do_gpu_display_remove;
+ pub use crate::gpu::do_gpu_set_display_mouse_mode;
+diff --git a/vm_control/src/gpu.rs b/vm_control/src/gpu.rs
+index f6eb52381..bdcde76de 100644
+--- a/vm_control/src/gpu.rs
++++ b/vm_control/src/gpu.rs
+@@ -130,6 +130,15 @@ pub enum GpuControlCommand {
+         display_id: u32,
+         mouse_mode: MouseMode,
+     },
++    /// 客机主屏改成 `width×height`（启动器把窗口客户区同步给客机之后调）。
++    ///
++    /// 只同步宿主与 virtio-gpu 记下的模式：客机侧的分辨率由代理通过 `wm size` 设置，
++    /// 这里不发 `VIRTIO_GPU_EVENT_DISPLAY`，否则客机会按 virtio-gpu 的模式把尺寸改回去。
++    ResizeDisplay {
++        display_id: u32,
++        width: u32,
++        height: u32,
++    },
+ }
+ 
+ #[derive(Serialize, Deserialize, Debug, Clone)]
+@@ -247,3 +256,19 @@ pub fn do_gpu_set_display_mouse_mode<T: AsRef<Path> + std::fmt::Debug>(
+         .map_err(|_| ModifyGpuError::SocketFailed)?
+         .into()
+ }
++
++pub fn do_gpu_display_resize<T: AsRef<Path> + std::fmt::Debug>(
++    control_socket_path: T,
++    display_id: u32,
++    width: u32,
++    height: u32,
++) -> ModifyGpuResult {
++    let request = VmRequest::GpuCommand(GpuControlCommand::ResizeDisplay {
++        display_id,
++        width,
++        height,
++    });
++    handle_request(&request, control_socket_path)
++        .map_err(|_| ModifyGpuError::SocketFailed)?
++        .into()
++}

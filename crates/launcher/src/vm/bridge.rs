@@ -358,6 +358,11 @@ pub enum HostCommand {
     DisplayDensity {
         density: u32,
     },
+    /// 动态改客机主屏分辨率（`IWindowManager.setForcedDisplaySize`，等价 `wm size`）。
+    DisplaySize {
+        width: u32,
+        height: u32,
+    },
     /// 多窗口：在客机建一块可信虚拟显示并返回 `display_id`。
     WindowCreate {
         window_id: u64,
@@ -392,6 +397,7 @@ impl HostCommand {
             Self::LocationClear => "LOCATION_CLEAR",
             Self::Display0Focus => "DISPLAY0_FOCUS",
             Self::DisplayDensity { .. } => "DISPLAY_DENSITY",
+            Self::DisplaySize { .. } => "DISPLAY_SIZE",
             Self::WindowCreate { .. } => "WINDOW_CREATE",
             Self::WindowResize { .. } => "WINDOW_RESIZE",
             Self::WindowClose { .. } => "WINDOW_CLOSE",
@@ -456,6 +462,11 @@ impl HostCommand {
             Self::Display0Focus => format!("{{\"id\":{id},\"op\":\"DISPLAY0_FOCUS\"}}"),
             Self::DisplayDensity { density } => {
                 format!("{{\"id\":{id},\"op\":\"DISPLAY_DENSITY\",\"density\":{density}}}")
+            }
+            Self::DisplaySize { width, height } => {
+                format!(
+                    "{{\"id\":{id},\"op\":\"DISPLAY_SIZE\",\"width\":{width},\"height\":{height}}}"
+                )
             }
             Self::WindowCreate {
                 window_id,

@@ -293,6 +293,23 @@ fn handle_command_request(line: &str, state: &Mutex<BridgeState>, env: &BridgeEn
             );
             format!("{{\"ok\":true,\"command_id\":{id}}}\n")
         }
+        "DISPLAY_SIZE" => {
+            // 动态分辨率：代理调 IWindowManager.setForcedDisplaySize（与 `wm size` 等价），
+            // 由窗口尺寸跟随线程在拖动结束后下发。
+            let width = bridge::extract_json_u64(line, "width").unwrap_or(0);
+            let height = bridge::extract_json_u64(line, "height").unwrap_or(0);
+            if !(200..=8192).contains(&width) || !(200..=8192).contains(&height) {
+                return error_response("invalid_display_size");
+            }
+            let (width, height) = (width as u32, height as u32);
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let id = guard.enqueue(HostCommand::DisplaySize { width, height });
+            env.log_line(
+                "commands.log",
+                &format!("queue {id} DISPLAY_SIZE {width}x{height}"),
+            );
+            format!("{{\"ok\":true,\"command_id\":{id}}}\n")
+        }
         "LOCATION_SET" => {
             let Some(lat) = bridge::extract_json_f64(line, "lat") else {
                 return error_response("missing_lat");
@@ -585,6 +602,11 @@ pub fn query_status(pipe_name: &str) -> Result<GuestStatusView, String> {
 /// `DISPLAY_DENSITY` 命令请求；字段见 `docs/design/guest-agent.md` 2.1。
 pub fn display_density_request(density: u32) -> String {
     format!("{{\"op\":\"DISPLAY_DENSITY\",\"density\":{density}}}")
+}
+
+/// `DISPLAY_SIZE` 命令请求：把客机主屏改成 `width×height`（等价 `wm size`）。
+pub fn display_size_request(width: u32, height: u32) -> String {
+    format!("{{\"op\":\"DISPLAY_SIZE\",\"width\":{width},\"height\":{height}}}")
 }
 
 /// 命令结果轮询间隔（客机 `CMD_POLL` 是 250 ms，所以不必更密）。

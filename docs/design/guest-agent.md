@@ -57,7 +57,7 @@
 | `APP_STOP` | `package` | `force-stop` 该应用 |
 | `APK_INSTALL` | `name`,`size` | 通过数据通道读取宿主暂存的 APK 并静默安装 |
 | `DISPLAY0_FOCUS` | — | 把 `Display 0` 的窗口前置（弹窗兜底） |
-| `DISPLAY_DENSITY` | `density`（>0） | 动态设置主屏密度：先把 `Settings.Secure.DISPLAY_DENSITY_FORCED` 写入持久化，再反射 `IWindowManager.setForcedDisplayDensityForUser(0, density)` 立即生效（等价 `wm density`，`user` 变体没有 `su`/串口 shell 时宿主用它）；反射失败时报 `display_density:…:saved_until_reboot` |
+| `DISPLAY_SIZE` | `width`/`height`（200..8192） | 动态改主屏分辨率：反射 `IWindowManager.setForcedDisplaySize(0, width, height)`（等价 `wm size`，只改当前会话、不写持久化设置）。**实验**：`--display-follow` 用来让客机分辨率跟随宿主窗口；当前镜像里的 gfxstream composer 会退回启动模式，默认关闭 |`n| `DISPLAY_DENSITY` | `density`（>0） | 动态设置主屏密度：先把 `Settings.Secure.DISPLAY_DENSITY_FORCED` 写入持久化，再反射 `IWindowManager.setForcedDisplayDensityForUser(0, density)` 立即生效（等价 `wm density`，`user` 变体没有 `su`/串口 shell 时宿主用它）；反射失败时报 `display_density:…:saved_until_reboot` |
 | `CAMERA_FRAME` | `drop_id`,`name`,`size`,`width`,`height` | 单帧静态图经数据通道取回，落 `MediaStore` 的 `Pictures/OpenWSA`；不写视频节点 |
 | `CAMERA_STREAM_START` | `width`,`height`,`format`（`yuyv`\|`mjpg`，默认 `mjpg`）,`fps`（默认 30，上限 60）,`source`（`host`\|`test`，默认 `host`） | 打开 `/dev/video10` 并 `VIDIOC_S_FMT`，mmap loopback 的共享 buffer（HAL 首次 `DQBUF` 要求 `V4L2_BUF_FLAG_MAPPED`），之后持续写帧；已在运行则按新参数重启。写完首帧置 `sys.openwsa.camera.stream=1`，`openwsa.rc` 据此重启 `vendor.camera.provider-ext` 让它枚举设备；停流置 0。`test` 源只支持 `yuyv`，由客机自己生成滚动色条；`host` 源的帧由宿主数据通道 `CAMERA_PULL` 提供，宿主 `openwsa camera stream` 支持 `yuyv` 与 `mjpg` 两种输出 |
 | `CAMERA_STREAM_STOP` | — | 停止视频流并关闭节点；宿主同时停止摄像头采集 |
