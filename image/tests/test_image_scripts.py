@@ -1134,11 +1134,16 @@ class FinalImageIntegrationTests(unittest.TestCase):
         self.assertIn("DrmDisplay.cpp", patch)
         self.assertIn("DrmDisplay.h", patch)
         self.assertIn("DrmClient.cpp", patch)
+        self.assertIn("ComposerClient.cpp", patch)
         self.assertIn("kModeChanged", patch)
         # The new state must reach SurfaceFlinger as a connect, not be filtered out.
         self.assertIn(".connected = change != DrmHotplugChange::kDisconnected", patch)
         # The comparison has to look at the mode set, not only at the connector status.
         self.assertIn("newModeBlobId != oldModeBlobId", patch)
+        # A reconnect arrives for a display that already exists: re-create it so the reported
+        # config is the new size, and keep the map insert from asserting on the old key.
+        self.assertIn("destroyDisplayLocked(displayId);", patch)
+        self.assertIn("mDisplays[displayId] = std::move(display);", patch)
 
     def test_native_bridge_decoupling_in_aosp17_and_prepare_whp(self) -> None:
         script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")

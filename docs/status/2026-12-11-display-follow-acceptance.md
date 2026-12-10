@@ -49,7 +49,7 @@ python tools\m0\console.py '\\.\pipe\openwsa-console-<id>' <script> --watch <wat
 
 | 位置 | 内容 |
 |---|---|
-| `image/patches/device/generic/goldfish/0001-openwsa-hwc3-report-mode-changes.patch` | HWC3 把「连接状态未变、模式变了」上报为连接事件（`kModeChanged`），SurfaceFlinger 走 `HotplugStatus::Reconnected` 重读 configs |
+| `image/patches/device/generic/goldfish/0001-openwsa-hwc3-report-mode-changes.patch` | HWC3 把「连接状态未变、模式变了」上报为连接事件（`kModeChanged`），SurfaceFlinger 走 `HotplugStatus::Reconnected` 重读 configs；重连时先销毁再重建 HWC 内部的 `Display`，否则重读到的还是启动时的旧 config，且 `mDisplays.emplace` 会在重复键上 `std::terminate` |
 | `crates/launcher/src/vm/display_sync.rs` | `--display-follow` 只发 `gpu resize-display`，删掉 `DISPLAY_SIZE`（forced size）通路与对应的命令管道参数 |
 | `vmm/crosvm/0033-windows-gpu-display-guest-resize.patch` | 无改动，继续提供 `gpu resize-display` 与宿主投影框同步 |
 | `image/tests/test_image_scripts.py` | 新增断言：补丁覆盖三个文件、上报条件为 `change != kDisconnected`、比较项含模式 blob |

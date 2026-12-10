@@ -120,6 +120,7 @@ android.hardware.graphics.composer3-service.ranchu
 
 1. `DrmDisplay::checkAndHandleHotplug()` 在「原本连接、现在仍连接」时比较**模式**（blob id、宽、高），不只是连接状态；模式变了就重设 CRTC 并返回新枚举值 `kModeChanged`。比较在 `mConnector->update()` 之后重新取 `getDefaultMode()` 做，避免用已重建的旧指针。
 2. `DrmClient::handleHotplug()` 把 `kModeChanged` 与 `kConnected` 一样上报为连接事件（`connected = change != kDisconnected`）。SurfaceFlinger 收到后走 `HotplugStatus::Reconnected`：保留 display id、重读 configs、按新模式重排。
+3. `ComposerClient::handleHotplug()` 在连接分支先 `destroyDisplayLocked(displayId)` 再 `createDisplayLocked()`，并把 `createDisplayLocked()` 的 `mDisplays.emplace(...)` 改成 `mDisplays[displayId] = ...`。第二条是必须的：重连事件到达时 display 0 **已经存在**，原来的 `emplace` 撞上同一个键会走 `std::terminate`；即使不掉，SurfaceFlinger 随后通过 `getDisplayConfigurations()` 读到的也还是 HWC 里那份启动时的旧 config。`destroyDisplayLocked()` 对不存在的 id 只打印一行 `no such display?` 并返回 `BadDisplay`，首次连接与热插拔断开路径因此不受影响。
 
 内核与宿主都不需要改：HPD 与新首选模式在内核侧已经正确。
 

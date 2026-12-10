@@ -1,3 +1,29 @@
+diff --git a/ComposerClient.cpp b/ComposerClient.cpp
+index 588cf2b..6cb3d8f 100644
+--- a/ComposerClient.cpp
++++ b/ComposerClient.cpp
+@@ -1319,7 +1319,8 @@ HWC3::Error ComposerClient::createDisplayLocked(int64_t displayId, int32_t activ
+     display->setPowerMode(PowerMode::ON);
+ 
+     DEBUG_LOG("%s: adding display:%" PRIu64, __FUNCTION__, displayId);
+-    mDisplays.emplace(displayId, std::move(display));
++    // A reconnect for an existing display replaces it instead of colliding with its key.
++    mDisplays[displayId] = std::move(display);
+ 
+     error = mResources->addPhysicalDisplay(displayId);
+     if (error != HWC3::Error::None) {
+@@ -1390,6 +1391,11 @@ HWC3::Error ComposerClient::handleHotplug(bool connected, uint32_t id, uint32_t
+                           static_cast<int>(dpiX), static_cast<int>(dpiY), vsyncPeriodNanos)};
+         {
+             std::lock_guard<std::mutex> lock(mDisplaysMutex);
++            // A host-side display resize keeps the connector connected and only changes the mode,
++            // so the display already exists here. Re-create it so getDisplayConfigurations()
++            // reports the new size; creating it on top of the existing entry would both keep the
++            // stale config and make emplace() assert on the duplicate key.
++            destroyDisplayLocked(displayId);
+             createDisplayLocked(displayId, configId, configs);
+         }
+ 
 diff --git a/DrmClient.cpp b/DrmClient.cpp
 index a55e94b..d7d8722 100644
 --- a/DrmClient.cpp
