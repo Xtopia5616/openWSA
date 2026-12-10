@@ -350,6 +350,9 @@ def write_boot_files(
             # No card_label: v4l2loopback 0.12.7 has no such parameter (see BoardConfig.mk).
             "v4l2loopback.exclusive_caps=1",
             "v4l2loopback.video_nr=10",
+            # The external camera HAL needs `numVideoBuffers 4`; the module default
+            # (max_buffers=2) makes VIDIOC_REQBUFS return 2 and the HAL rejects the stream.
+            "v4l2loopback.max_buffers=4",
         ):
             if argument not in cmdline.split():
                 cmdline = f"{cmdline} {argument}".strip()

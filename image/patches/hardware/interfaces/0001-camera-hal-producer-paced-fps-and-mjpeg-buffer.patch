@@ -1,0 +1,33 @@
+diff --git a/camera/device/default/ExternalCameraDeviceSession.cpp b/camera/device/default/ExternalCameraDeviceSession.cpp
+index 4e90a67419..62f44ef506 100644
+--- a/camera/device/default/ExternalCameraDeviceSession.cpp
++++ b/camera/device/default/ExternalCameraDeviceSession.cpp
+@@ -1493,6 +1493,12 @@ int ExternalCameraDeviceSession::setV4l2FpsLocked(double fps) {
+     // Now check if the device is able to accept a capture framerate set.
+     if (!(streamparm.parm.capture.capability & V4L2_CAP_TIMEPERFRAME)) {
+         ALOGW("%s: device does not support V4L2_CAP_TIMEPERFRAME", __FUNCTION__);
++        // v4l2loopback paces frames from the producer and cannot be told a rate.
++        // Remember the requested one anyway: processCaptureRequest() reconfigures the
++        // whole stream whenever requestFpsMax != mV4l2StreamingFps, so leaving this at 0
++        // made the HAL stop/restart streaming (S_FMT+REQBUFS+QBUF+STREAMON) before every
++        // single frame.
++        mV4l2StreamingFps = fps;
+         return -EINVAL;
+     }
+ 
+diff --git a/camera/device/default/ExternalCameraDeviceSession.h b/camera/device/default/ExternalCameraDeviceSession.h
+index 7fee1a4588..9638b0b776 100644
+--- a/camera/device/default/ExternalCameraDeviceSession.h
++++ b/camera/device/default/ExternalCameraDeviceSession.h
+@@ -122,7 +122,10 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
+ 
+     static const int kMaxProcessedStream = 2;
+     static const int kMaxStallStream = 1;
+-    static const uint32_t kMaxBytesPerPixel = 3;
++    // v4l2loopback reports sizeimage = 4 bytes/pixel for MJPEG, and a capture buffer
++    // that was initialised but not yet written keeps bytesused = sizeimage, so a
++    // 3-byte clamp rejects perfectly readable frames.
++    static const uint32_t kMaxBytesPerPixel = 4;
+ 
+     class BufferRequestThread : public SimpleThread {
+       public:
