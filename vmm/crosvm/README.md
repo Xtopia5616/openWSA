@@ -87,6 +87,7 @@ $env:PATH = "$PWD\.m1\gfxstream-clang21;$env:PATH"
 | `0029-windows-vsock-rx-buf-size.patch` | 在 `device_virtio_vsock` Windows RX 分发路径按描述符 `available_bytes() - size_of::<virtio_vsock_hdr>()` 自动切片下发，适配 Linux 6.12 ≤ 4 KiB RX 描述符上限并消除 `WriteZero` 丢包 |
 | `0030-windows-gpu-display-mouse-bridge.patch` | 在 `gpu_display_win` 的鼠标管理器里增加 `OPENWSA_MOUSE_PIPE`：单窗口触摸模式下把右键/中键按下与滚轮按客机像素坐标写成 JSON 行，交给启动器转给客机代理注入 `Display 0`；左键仍走 virtio 触摸，避免重复 |
 | `0031-windows-gpu-display-projection-fix.patch` | 窗口比例：`virtual_display_manager` 的投影框把客机分辨率拿去“适配”窗口（放大或缩小整帧），并且 `gfxstream_backend_setup_window` 把投影框尺寸同时当成颜色缓冲区尺寸传进去，窗口一变交换链就跟着变，画面被拉长或压扁。补丁把颜色缓冲区尺寸固定为客机分辨率，投影框只做“装不下等比缩小、装得下 1:1 居中”，并给 0 或负数的客户区兜底 |
+| `0032-windows-gpu-display-live-resize.patch` | 窗口缩放跟随：gfxstream 后端下 `WM_SIZE` 按 `HostDisplayWrapper::Cpu` 判成 DIB 路径，只重画不更新投影框，渲染子窗口停在启动尺寸（放大后周围留空、缩小后被裁掉）。补丁按“父窗口下有没有 gfxstream 的 `subWin`”区分运行时后端，gfxstream 时把新客户区交给投影更新（子窗口由 gfxstream 的 `setupSubWindow` 移动、重建交换链并重绘），投影框改为保持客机宽高比并铺满窗口（可放大），父窗口只把留白刷黑；投影框尺寸同时作为 `gfxstream_backend_setup_window` 的颜色缓冲区尺寸，避免整帧被裁 |
 
 这些补丁用于 M0–M4 开发与验收，已全部由 CI 中的 `git apply --intent-to-add` 守护。
 

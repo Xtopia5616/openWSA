@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+## [0.2.4] — 2026-12-10
+
+修窗口缩放：拖动窗口改变大小后，客机画面跟着窗口一起缩放，不再停在启动尺寸上。
+
+### 修复
+
+- **gfxstream 后端的缩放消息走错了分支。** 这棵树的 `gfxstream_display` 构建里 `HostDisplayWrapper` 也是 `Cpu`（Vulkan 显示未启用），`WM_SIZE` 因此命中 2D 的 DIB 分支：只重画、不更新投影框，`gfxstream_backend_setup_window` 不再被调用，渲染子窗口一直停在启动尺寸。表现是放大窗口后画面周围留空、缩小窗口后画面被裁掉。补丁按“父窗口下有没有 gfxstream 建的 `subWin`”区分运行时后端（2D 后端没有这个子窗口），gfxstream 时把新的客户区交给投影更新。
+- **投影框改为铺满窗口。** 保持客机宽高比、取能放下的最大矩形并允许放大，窗口变大画面跟着变大；投影框尺寸同时作为 `gfxstream_backend_setup_window` 的颜色缓冲区尺寸（两者必须一致，否则整帧会被裁成左上角一块），父窗口只把留白刷黑。0.2.3 把颜色缓冲区固定成客机分辨率，与 gfxstream 的 1:1 视口对不上，窗口一旦不等于客机分辨率画面就会被裁。
+- 补丁见 [`0032-windows-gpu-display-live-resize.patch`](vmm/crosvm/0032-windows-gpu-display-live-resize.patch)，`virtual_display_manager` 的投影计算加了 6 个单元测试。
+
+### 实测
+
+- gfxstream：720×1600 窗口缩到 1100×600 时投影框 `270×600` 居中（x=415），放大到 900×1900 时投影框 `855×1900`；两种情况下渲染子窗口都跟随投影框，画面不变形。
+- 2D（`--gpu 2d`）：DIB 视口同步更新为同一个等比矩形，缩放行为不变，没有 gfxstream 子窗口时仍走原来的 DIB 分支。
+
 ## [0.2.3] — 2026-12-10
 
 修窗口比例：启动后画面立即按客机分辨率显示，不再被拉伸。
