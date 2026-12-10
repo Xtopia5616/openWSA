@@ -52,7 +52,7 @@
 | 封版轮 | [2026-12-05-image-freeze-b12](status/2026-12-05-image-freeze-b12.md)、[2026-12-06-final-image-plan](status/2026-12-06-final-image-plan.md)、[2026-12-04-remaining-build-plan](status/2026-12-04-remaining-build-plan.md)、[2026-12-08-final-round-status](status/2026-12-08-final-round-status.md) |
 | 0.1.0 收尾 | [2026-12-09-user-acceptance](status/2026-12-09-user-acceptance.md)、[2026-12-09-userdebug-acceptance](status/2026-12-09-userdebug-acceptance.md)、[2026-12-09-gui-polish](status/2026-12-09-gui-polish.md)、[2026-12-09-camera-auto-and-mouse-pipe](status/2026-12-09-camera-auto-and-mouse-pipe.md)、[2026-12-09-camera-auto-and-mouse-bridge-fix](status/2026-12-09-camera-auto-and-mouse-bridge-fix.md) |
 | M5–M8 评估 | [M5](status/m5-virtio-opt-and-snapshot.md)、[M6](status/m6-virtio-media-and-camera.md)、[M7](status/m7-dxgi-dcomp-evaluation.md) |
-| 分辨率跟随窗口 | [诊断结论](status/2026-12-11-display-follow-diagnosis.md)、[验收记录](status/2026-12-11-display-follow-acceptance.md) |
+| 分辨率跟随窗口 | [诊断结论](status/2026-12-11-display-follow-diagnosis.md)、[验收记录](status/2026-12-11-display-follow-acceptance.md)、[进度与阻塞](status/2026-12-11-display-follow-progress.md) |
 
 ## 写文档的约定
 
