@@ -11,6 +11,7 @@
 3. **宿主侧收敛**：`--display-follow` 只发 `gpu resize-display`，`DISPLAY_SIZE`（forced size）通路从 `display_sync.rs` 删掉；`cargo test -p openwsa-launcher` 168 项通过。
 4. **文档**：`docs/README.md` 索引、`docs/design/guest-agent.md`、`vmm/crosvm/README.md`、CHANGELOG 0.2.4「已知问题」按实测重写（旧归因「gfxstream composer 退回启动尺寸」不成立），链接检查 0 个坏链。
 5. **验收记录骨架**：[验收记录](2026-12-11-display-follow-acceptance.md)，已测项与未测项分开写。
+6. **0.2.4 发行包**：`dist/v0.2.4` 四个包 + `SHA256SUMS.txt`，逐项复核无偏差；发布说明草稿在 `.work/notes-0.2.4.txt`（不进版本库）。注意 `pack-release.ps1` 的 `$CrosvmExe` 默认挑 `.m1/crosvm/release/crosvm.exe`（12-09 的旧构建，**没有** `0033`），这一版必须显式传 `.m1/crosvm-025/release/crosvm.exe`，已用 `gpu resize-display --help` 确认打包进去的二进制带该子命令。
 
 ## 阻塞（需要用户处理）
 
@@ -22,9 +23,11 @@
 - 控制台上唯一在跑的实例 `[redacted]`（cn-beijing，`ecs.e-c1m1.large`，2 vCPU / 4 GiB）编不动 AOSP，**没有**离线截图或本地镜像。
 - 本机 WSL2 只有 23 GiB 内存、1 TB 空闲盘，AOSP 17 全量构建按 AGENTS.md 需要 16 核 / 64 GB，未尝试。
 
-因此未完成：双变体镜像重建、900×1000 / 1400×900 验收、连拖十次与最大化/还原、代理 v4 进镜像、0.2.4 四个发行包与 `SHA256SUMS.txt`。
+因此未完成：双变体镜像重建、900×1000 / 1400×900 验收、连拖十次与最大化/还原、代理 v4 进镜像。**发版本身已经做了**（见上节第 6 条），发出去的是不含 HWC 补丁的镜像，这一点在 CHANGELOG 与发布说明里都写明了。
 
 ## 恢复后按这个顺序做
+
+验收判据（新镜像）：`dumpsys display` 的 `mBaseDisplayInfo` 的 `real` 跟着窗口变（宽度按 crosvm 的 64 像素取整，900 → 896）；`logcat` 出现 `RanchuHwc: … mode changed: 720x1600 -> 896x1000` 且**没有** `atomic commit failed`；密度保持 320、应用重排；900×1000 与 1400×900 各一次，连续拖十次，最大化/还原各一次，虚拟机不退出。
 
 1. **建机构建**（用户补足余额或在控制台开一台满足 AGENTS.md 要求的实例：Ubuntu 24.04、16 核 / 64 GB、≥600 GB 独立 ext4 挂 `/data`、`PayByTraffic`；带宽档位保持当前值不动）：
    ```bash
@@ -41,12 +44,8 @@
    python tools/cloud/fetch-dist.py --log /data/builder/logs/build-final.log --dest .artifacts/image-final --seed-bundle .artifacts/image-final/seed-bundle.tar.gz --stop
    ```
    每个变体约 2.5 小时；完了确认 `Status=Stopped` + `StoppedMode=StopCharging`。
-4. **验收**（新 media 导出后换进安装目录）：`openwsa run --no-boot-probe --logcat --display-follow --dpi 320`，配合 `tools/m0/console.py` 的 `netshell`；窗口用 `.work/evidence1/resize-window.ps1`（EnumWindows 找 crosvm 客户区、SetWindowPos 到目标客户区，pwsh 跑才带 DPI 感知）。判据：
-   - `dumpsys display` 的 `mBaseDisplayInfo` 的 `real` 跟着窗口变（宽度按 crosvm 的 64 像素取整，900 → 896）；
-   - `logcat` 出现 `RanchuHwc: … mode changed: 720x1600 -> 896x1000`，且**没有** `atomic commit failed`；
-   - 密度保持 320，应用重排（同样的 dp、更多内容）；
-   - 900×1000 与 1400×900 各一次，连续拖十次，最大化/还原各一次，虚拟机不退出。
-5. **发版**：`tools/installer/pack-release.ps1` 出四个包与 `SHA256SUMS.txt`，发布说明照 `.work/notes-0.2.3.txt` 的写法（`.work/` 不进版本库）；CHANGELOG 把「已知问题」第一条改成已完成并写实测数据。
+4. **验收**（新 media 导出后换进安装目录）：`openwsa run --no-boot-probe --logcat --display-follow --dpi 320`，配合 `tools/m0/console.py` 的 `netshell`；窗口用 `.work/evidence1/resize-window.ps1`（EnumWindows 找 crosvm 客户区、SetWindowPos 到目标客户区，用 `pwsh` 跑才带 DPI 感知）。
+5. **发版**（本轮已完成，只是 media 不含补丁）：镜像重建后重跑 `tools/installer/pack-release.ps1 -SkipBuild -CrosvmExe .m1/crosvm-025/release/crosvm.exe -GfxstreamDll .m1/gfxstream-clang21/gfxstream_backend.dll -MediaDir <.artifacts/whp-prepared>`，并把发布说明里「补丁未随本版发布」那段换成实测数据。
 6. **验收记录**：把 [验收记录](2026-12-11-display-follow-acceptance.md) 的「二、还没测的」整表填上实测值，并把本文件的阻塞段替换成构建参数与耗时。
 
 ## 坑（这次踩到的，别再踩）

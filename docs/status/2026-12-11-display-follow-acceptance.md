@@ -31,6 +31,7 @@ python tools\m0\console.py '\\.\pipe\openwsa-console-<id>' <script> --watch <wat
 | 项 | 状态 |
 |---|---|
 | 双变体镜像重建（`OPENWSA_VARIANTS=user,userdebug tools/cloud/final-build.sh`） | **未执行。** 账户余额不足：`RunInstances` 与 `DryRun` 都返回 `InvalidAccountStatus.NotEnoughBalance`；东京区 `Zone.NotOnSale` 无在售机型；控制台仅有一台 2 vCPU / 4 GiB 的旧实例，编不动 AOSP |
+| 0.2.4 发行包 | 已生成（`dist/v0.2.4`，四个包 + `SHA256SUMS.txt`，逐项复核 0 处不匹配）。`vmm-crosvm` 包用的是带 `0033` 的 `.m1/crosvm-025` 构建（`gpu resize-display` 可用）；`media` 包是当前安装实例里的镜像，**不含** HWC 补丁 |
 | 900×1000 / 1400×900 两种窗口的 `mBaseDisplayInfo` 跟随 | 未测（需要修好的镜像） |
 | 应用重排（同样的 dp、更多内容） | 未测 |
 | 连续拖十次不崩 | 未测 |
