@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+- 客机 HWC3 的模式变化上报补丁（`image/patches/device/generic/goldfish/0001-openwsa-hwc3-report-mode-changes.patch`）已进仓库并通过 `git apply --check`，等双变体镜像重建后随下一个版本发布；届时把 0.2.4「已知问题」里分辨率跟随那几条改成已完成并补实测数据（900×1000 / 1400×900、连拖十次、最大化/还原）。构建机阻塞与恢复步骤见[进度记录](docs/status/2026-12-11-display-follow-progress.md)。
+
 ## [0.2.4] — 2026-12-10
 
 修窗口缩放：拖动窗口改变大小后，客机画面跟着窗口一起缩放，不再停在启动尺寸上。
