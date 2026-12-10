@@ -148,11 +148,10 @@ pub struct RunConfig {
     pub enable_sensors: bool,
     pub native_bridge: Option<NativeBridge>,
     pub keep_running: bool,
-    /// 实验：让客机分辨率跟随宿主窗口（`--display-follow`，默认关闭）。
+    /// 让客机分辨率跟随宿主窗口（`--display-follow`）。
     ///
-    /// crosvm 侧已经能用 `gpu resize-display` 把新模式交给 virtio-gpu，但当前镜像里的
-    /// gfxstream composer 会把模式退回 virtio-gpu 的启动尺寸（720×1600），一次实测里
-    /// 还带着虚拟机退出。默认关闭，等镜像侧的显示模式支持就绪再打开。
+    /// 只走 virtio-gpu 热插拔：窗口客户区稳定后发 `gpu resize-display`，virtio-gpu 更新
+    /// 模式并触发客机重新做 modeset。密度保持预设值，窗口变大看到更多内容。
     pub display_follow: bool,
     pub stop_after_idle_secs: Option<u64>,
     pub timeout_secs: u64,
@@ -1120,12 +1119,11 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
         maybe_prompt_agent_upgrade(&command_pipe, guest_agent_version, &stop_flag);
 
         // 窗口尺寸跟随（Windows Subsystem for Android 的行为）：拖动 crosvm 窗口后把
-        // 客户区尺寸同步成客机分辨率，宿主就能 1:1 显示，界面保持物理大小、看到更多内容。
+        // 客户区尺寸交给 virtio-gpu 热插拔，客机按新分辨率重排，界面保持物理大小。
         if cfg.display_follow {
             display_sync_thread = Some(display_sync::spawn(
                 display_sync::DisplaySyncConfig {
                     pid: vmm_pid,
-                    command_pipe: command_pipe.clone(),
                     control_pipe: control_pipe.clone(),
                     crosvm: crosvm.clone(),
                     log_path: run_dir.join("display-sync.log"),

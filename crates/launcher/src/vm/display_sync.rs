@@ -2,11 +2,9 @@
 //!
 //! crosvm 的显示窗口是用户拖动的那个窗口，客机固定按 `mode=windowed[w,h]` 渲染。窗口
 //! 形状一变，宿主只能把整帧等比缩放，界面跟着变大变小、看不到更多内容。这里轮询窗口
-//! 客户区，尺寸稳定后做两件事：
-//!
-//! 1. 通过命令通道让客机代理把主屏分辨率改成同一个尺寸（代理走
-//!    `IWindowManager.setForcedDisplaySize`，等价 `wm size`，只是不写持久化设置）；
-//! 2. 通过 crosvm 控制通道发 `gpu resize-display`，让宿主侧的投影框切到新尺寸。
+//! 客户区，尺寸稳定后通过 crosvm 控制通道发 `gpu resize-display`：virtio-gpu 更新扫描
+//! 输出的模式并给客机一个配置中断，客机重新读显示信息、按新尺寸做 modeset，宿主投影框
+//! 同时切到新尺寸。客机分辨率只由 virtio-gpu 热插拔驱动，不再走 `wm size`/forced size。
 //!
 //! 密度保持预设值（Phone 为 320）：窗口变大 → 客机分辨率变大 → 同一块屏放得下更多 dp，
 //! 界面元素在宿主上仍是原来的物理大小，看到的是更多内容，而不是被整体放大。
@@ -21,7 +19,6 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
 
-use super::commands;
 use super::run_crosvm_control;
 
 /// 轮询间隔：窗口拖动时 WM_SIZE 很密，这里只做粗采样，真正的去抖靠下面的稳定窗口。
@@ -37,8 +34,6 @@ const MAX_SIZE: u32 = 8192;
 pub struct DisplaySyncConfig {
     /// crosvm 进程号：主显窗口属于它。
     pub pid: u32,
-    /// 客机命令管道（启动器自己的命令服务端）。
-    pub command_pipe: String,
     /// crosvm 控制管道（`gpu resize-display` 的目标）。
     pub control_pipe: String,
     pub crosvm: PathBuf,
@@ -49,7 +44,6 @@ impl Clone for DisplaySyncConfig {
     fn clone(&self) -> Self {
         Self {
             pid: self.pid,
-            command_pipe: self.command_pipe.clone(),
             control_pipe: self.control_pipe.clone(),
             crosvm: self.crosvm.clone(),
             log_path: self.log_path.clone(),
@@ -133,14 +127,6 @@ fn apply(cfg: &DisplaySyncConfig, size: (u32, u32), log_budget: &mut u32) {
         log_budget,
         &format!("window client {width}x{height}: resizing the guest display"),
     );
-    let request = commands::display_size_request(width, height);
-    if let Err(err) = commands::send_request(&cfg.command_pipe, &request) {
-        log(cfg, log_budget, &format!("DISPLAY_SIZE failed: {err}"));
-        return;
-    }
-    // 客机应用新模式要一点时间：先让它跑起来，再把宿主投影框切过去，
-    // 免得中间那一帧被拉伸。
-    thread::sleep(Duration::from_millis(250));
     let args = vec![
         "gpu".to_string(),
         "resize-display".to_string(),
@@ -322,14 +308,6 @@ mod tests {
         assert!(applied.1.abs_diff(same.1) < MIN_DELTA);
         let resized = (1024u32, 1000u32);
         assert!(applied.0.abs_diff(resized.0) >= MIN_DELTA);
-    }
-
-    #[test]
-    fn display_size_request_carries_both_dimensions() {
-        assert_eq!(
-            commands::display_size_request(900, 1000),
-            "{\"op\":\"DISPLAY_SIZE\",\"width\":900,\"height\":1000}"
-        );
     }
 
     #[test]

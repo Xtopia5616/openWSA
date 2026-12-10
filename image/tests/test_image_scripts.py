@@ -1122,6 +1122,24 @@ class FinalImageIntegrationTests(unittest.TestCase):
         self.assertIn("guest/sharefs", script)
         self.assertIn("openwsa_sharefs", script)
 
+    def test_hwc3_reports_host_mode_changes_as_reconnects(self) -> None:
+        # virtio-gpu hotplug keeps the connector connected and only swaps the mode set. The
+        # ranchu HWC3 used to re-apply the new mode to the CRTC and still return kNoChange, so
+        # SurfaceFlinger never re-read the display configs: it kept committing 720x1600 against
+        # a CRTC that was already on the new mode and every atomic commit failed with EINVAL.
+        patch = (
+            IMAGE_DIR
+            / "patches/device/generic/goldfish/0001-openwsa-hwc3-report-mode-changes.patch"
+        ).read_text(encoding="utf-8")
+        self.assertIn("DrmDisplay.cpp", patch)
+        self.assertIn("DrmDisplay.h", patch)
+        self.assertIn("DrmClient.cpp", patch)
+        self.assertIn("kModeChanged", patch)
+        # The new state must reach SurfaceFlinger as a connect, not be filtered out.
+        self.assertIn(".connected = change != DrmHotplugChange::kDisconnected", patch)
+        # The comparison has to look at the mode set, not only at the connector status.
+        self.assertIn("newModeBlobId != oldModeBlobId", patch)
+
     def test_native_bridge_decoupling_in_aosp17_and_prepare_whp(self) -> None:
         script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
         self.assertIn("decouple_native_bridge_props", script)

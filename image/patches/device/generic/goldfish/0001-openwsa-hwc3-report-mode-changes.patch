@@ -1,0 +1,87 @@
+diff --git a/DrmClient.cpp b/DrmClient.cpp
+index a55e94b..d7d8722 100644
+--- a/DrmClient.cpp
++++ b/DrmClient.cpp
+@@ -314,6 +314,10 @@ bool DrmClient::handleHotplug() {
+                 continue;
+             }
+ 
++            // A mode change is reported as a reconnect: SurfaceFlinger keeps the display and its
++            // physical display ID, re-reads getDisplayConfigurations(), and re-lays out the screen
++            // at the new resolution. Reporting kNoChange here is what used to leave the system on
++            // the stale 720x1600 config while the CRTC was already on the new mode.
+             hotplugs.push_back(HotplugToReport{
+                 .id = display->getId(),
+                 .width = display->getWidth(),
+@@ -321,7 +325,7 @@ bool DrmClient::handleHotplug() {
+                 .dpiX = display->getDpiX(),
+                 .dpiY = display->getDpiY(),
+                 .rr = display->getRefreshRateUint(),
+-                .connected = change == DrmHotplugChange::kConnected,
++                .connected = change != DrmHotplugChange::kDisconnected,
+             });
+         }
+     }
+diff --git a/DrmDisplay.cpp b/DrmDisplay.cpp
+index ed1fa68..c49abad 100644
+--- a/DrmDisplay.cpp
++++ b/DrmDisplay.cpp
+@@ -160,11 +160,43 @@ DrmHotplugChange DrmDisplay::checkAndHandleHotplug(::android::base::borrowed_fd
+     DEBUG_LOG("%s: display:%" PRIu32, __FUNCTION__, mId);
+ 
+     const bool oldConnected = mConnector->isConnected();
++    // The mode set, not just the connector status: a host that resizes its display window keeps
++    // the connector connected and publishes a new preferred mode.
++    const DrmMode* oldMode = oldConnected ? mConnector->getDefaultMode() : nullptr;
++    const uint32_t oldModeBlobId = oldMode ? oldMode->getBlobId() : 0;
++    const uint16_t oldWidth = oldMode ? oldMode->hdisplay : 0;
++    const uint16_t oldHeight = oldMode ? oldMode->vdisplay : 0;
++    // Compared by value, not by pointer: DrmConnector::update() rebuilds every DrmMode, so the
++    // pointer from the previous poll is dangling once the connector has been re-read.
++    const auto changed = [&]() {
++        const DrmMode* newMode = mConnector->getDefaultMode();
++        const uint32_t newModeBlobId = newMode ? newMode->getBlobId() : 0;
++        const uint16_t newWidth = newMode ? newMode->hdisplay : 0;
++        const uint16_t newHeight = newMode ? newMode->vdisplay : 0;
++        return newModeBlobId != oldModeBlobId || newWidth != oldWidth || newHeight != oldHeight;
++    };
++
+     mConnector->update(drmFd);
+     const bool newConnected = mConnector->isConnected();
+ 
+     // Likely a modification from the host:
+     if (oldConnected && newConnected) {
++        if (changed()) {
++            // Re-apply the connector's preferred mode: the old one is gone, so leaving the CRTC on
++            // it makes every following atomic commit fail with EINVAL.
++            if (!onDisconnect(drmFd)) {
++                ALOGE("%s: display:%" PRIu32 " failed to disconnect.", __FUNCTION__, mId);
++            }
++            if (!onConnect(drmFd)) {
++                ALOGE("%s: display:%" PRIu32 " failed to connect.", __FUNCTION__, mId);
++            }
++            const DrmMode* newMode = mConnector->getDefaultMode();
++            ALOGI("%s: display:%" PRIu32 " mode changed: %" PRIu16 "x%" PRIu16 " -> %" PRIu16
++                  "x%" PRIu16 ".",
++                  __FUNCTION__, mId, oldWidth, oldHeight, newMode ? newMode->hdisplay : 0,
++                  newMode ? newMode->vdisplay : 0);
++            return DrmHotplugChange::kModeChanged;
++        }
+         if (!onDisconnect(drmFd)) {
+             ALOGE("%s: display:%" PRIu32 " failed to disconnect.", __FUNCTION__, mId);
+         }
+diff --git a/DrmDisplay.h b/DrmDisplay.h
+index 0a349c7..b8fab41 100644
+--- a/DrmDisplay.h
++++ b/DrmDisplay.h
+@@ -38,6 +38,10 @@ enum class DrmHotplugChange {
+     kNoChange,
+     kConnected,
+     kDisconnected,
++    /// The connector stayed connected but the mode set changed (a host-side display resize).
++    /// Callers must report this as a reconnect so SurfaceFlinger re-reads the display configs
++    /// instead of keeping the stale ones and committing them with the now-invalid DRM mode.
++    kModeChanged,
+ };
+ 
+ class DrmDisplay {

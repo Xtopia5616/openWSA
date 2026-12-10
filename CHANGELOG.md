@@ -23,8 +23,11 @@
 
 ### 已知问题
 
-- 拖动窗口时画面是**整体缩放**（等比铺满），Android 不会按新尺寸重新排版：窗口变宽只是把同样的手机界面放大，看不到更多内容。让客机分辨率跟随窗口的通道（`--display-follow`，默认关）已经实现并验证到一半，但当前镜像里的 gfxstream composer 收到新的 virtio-gpu 模式后会退回启动尺寸（实测客机重新 `SET_SCANOUT` 成 720×1600，gfxstream 也按 720×1600 重建交换链），一次 `wm size` + 热插拔叠加的实测里虚拟机还退出了。等镜像侧的显示模式支持修好再默认打开。
-- 实验通道的组成：启动器跟踪 crosvm 窗口客户区（`crates/launcher/src/vm/display_sync.rs`）→ 代理 `DISPLAY_SIZE`（反射 `setForcedDisplaySize`）+ crosvm `gpu resize-display`（[`0033-windows-gpu-display-guest-resize.patch`](vmm/crosvm/0033-windows-gpu-display-guest-resize.patch)，更新扫描输出模式并置 `scanouts_updated`）→ `gpu_display::request_display_size` 同步宿主投影框。
+- **客机分辨率跟随窗口的镜像侧修复还没有随本版发布。** 拖动窗口时画面仍是**整体等比缩放**（`0032` 保证不变形），Android 不会按新尺寸重新排版：窗口变宽只是把同样的界面放大，看不到更多内容。`--display-follow`（默认关）会在窗口稳定后发 `gpu resize-display` 把新尺寸交给 virtio-gpu，但当前镜像里的 HWC 不会把这个变化转给 SurfaceFlinger。原因已经查清并写成补丁（`image/patches/device/generic/goldfish/0001-openwsa-hwc3-report-mode-changes.patch`），双变体镜像还没有重建，所以本版不带这项修复，默认仍关闭 `--display-follow`。
+- 退回层在客机 HWC，不在内核、不在 gfxstream composer：`gpu resize-display` 之后内核 connector 的首选模式已经变成新尺寸（`card0-Virtual-1/modes` 首项 `720x1600` → `896x1000`），HPD 也到达了用户态，但 `DrmDisplay::checkAndHandleHotplug()` 把新模式重设到 CRTC 之后返回“无变化”，`DrmClient` 因此不上报 hotplug 事件，SurfaceFlinger 收不到连接事件就不重读 configs，继续按 720×1600 提交，原子提交持续返回 `EINVAL`（`RanchuHwc: Commit:51: atomic commit failed: Invalid argument`）。重启 HWC 与 SurfaceFlinger 之后新模式立即生效，说明初始化路径能读到新模式、只有运行期热插拔路径漏报。证据与日志原文见[诊断记录](docs/status/2026-12-11-display-follow-diagnosis.md)。
+- 0.2.4 之前的归因「gfxstream composer 收到新 virtio-gpu 模式后退回启动尺寸」不成立：这个镜像跑的是 `hwcomposer.ranchu`（`ro.boot.hardware.hwcomposer=ranchu`、`ro.vendor.hwcomposer.display_finder_mode=drm`），交换链按 720×1600 重建只是跟随客机仍然停在旧模式这一结果。
+- 宿主侧不再叠 `wm size`：`--display-follow` 只发 `gpu resize-display`，`DISPLAY_SIZE` 通路从窗口跟随线程里删掉了。同时用 forced size 与热插拔会把客机拉回 forced size。
+- 验收记录与未完成项见[验收记录](docs/status/2026-12-11-display-follow-acceptance.md)。
 
 ## [0.2.3] — 2026-12-10
 
