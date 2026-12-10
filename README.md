@@ -4,7 +4,7 @@ OpenWSA 让安卓应用在 Windows 11 上以接近原生的性能运行：每个
 
 项目定位为 Windows Subsystem for Android（WSA）停止服务后的开源继任者。系统镜像自建，虚拟化底座选用可裁剪的 VMM，性能目标为同一台机器上原生 Windows 成绩的 90%（CPU 跑分）与 80%（GPU 跑分）。项目不做商业发行版。OpenWSA 为工作名，正式名称在首个公开版本前确定。
 
-> **当前状态：0.2.0，已提供成品安装包。** 在 [Releases](https://github.com/Xtopia5616/openWSA/releases) 下载 `OpenWSA-v0.2.0-win64-bundle.zip`（约 1.4 GB，含启动器、crosvm、gfxstream 与 Android 系统镜像），解压后双击 `openwsa-gui.exe` 即可，不需要自己构建镜像。也可以只下启动器包，在图形界面的「组件与下载」页按需拉取 VMM 运行时与镜像。镜像来自 2026-12-09/10 两个变体的封版构建（`android-17.0.0_r2` 之前的 `r1` 源码清单，系统版本 1.1.0），本机实测 42 秒完成启动、显示与只读启动探针正常。功能完成度见 [路线图](docs/roadmap.md)，逐项证据见 [进度与交接](docs/status/2026-12-10-handoff.md)，本轮改动见 [CHANGELOG](CHANGELOG.md)。
+> **当前状态：0.2.1，已提供成品安装包。** 在 [Releases](https://github.com/Xtopia5616/openWSA/releases) 下载 `OpenWSA-v0.2.1-win64-bundle.zip`（约 1.4 GB，含启动器、crosvm、gfxstream 与 Android 系统镜像），解压后双击 `openwsa-gui.exe` 即可，不需要自己构建镜像。也可以只下启动器包，在图形界面的「组件与下载」页按需拉取 VMM 运行时与镜像。镜像来自 2026-12-09/10 两个变体的封版构建（`android-17.0.0_r2` 之前的 `r1` 源码清单，系统版本 1.1.0），本机实测 42 秒完成启动、显示与只读启动探针正常。功能完成度见 [路线图](docs/roadmap.md)，逐项证据见 [进度与交接](docs/status/2026-12-10-handoff.md)，本轮改动见 [CHANGELOG](CHANGELOG.md)。
 
 M0、M1、M2 与 M5、M8 已完成，M3/M4 桌面集成与启动器正收口，M6/M7 已完成大部分端到端验证。M1 在 Intel Arc B390 上验证了 gfxstream 的 Vulkan 与 GLES 通路，按四项标准选定 crosvm 为虚拟化底座；参考机的 Google Play Games PC 对照标记为无法启动，不计入完成判定。
 
@@ -80,10 +80,10 @@ M0、M1、M2 与 M5、M8 已完成，M3/M4 桌面集成与启动器正收口，M
 
 | 发行包 | 内容 | 大小 |
 |---|---|---|
-| `OpenWSA-v0.2.0-win64-bundle.zip` | 开箱即用：启动器、crosvm、gfxstream 运行时 DLL、`media/` 系统镜像、客机代理 APK | 约 1.4 GB |
-| `OpenWSA-v0.2.0-win64-launcher.zip` | 只含启动器与安装脚本，组件在「组件与下载」页按需下载 | 约 8 MB |
-| `OpenWSA-v0.2.0-win64-vmm-crosvm.zip` | VMM 运行时：`crosvm.exe`、`gfxstream_backend.dll`、`libslirp-0.dll`、`r8Brain.dll` | 约 7 MB |
-| `OpenWSA-v0.2.0-win64-media.zip` | Android 系统镜像目录 `media/` | 约 1.4 GB |
+| `OpenWSA-v0.2.1-win64-bundle.zip` | 开箱即用：启动器、crosvm、gfxstream 运行时 DLL、`media/` 系统镜像、客机代理 APK | 约 1.4 GB |
+| `OpenWSA-v0.2.1-win64-launcher.zip` | 只含启动器与安装脚本，组件在「组件与下载」页按需下载 | 约 8 MB |
+| `OpenWSA-v0.2.1-win64-vmm-crosvm.zip` | VMM 运行时：`crosvm.exe`、`gfxstream_backend.dll`、`libslirp-0.dll`、`r8Brain.dll` | 约 7 MB |
+| `OpenWSA-v0.2.1-win64-media.zip` | Android 系统镜像目录 `media/` | 约 1.4 GB |
 
 整合包解压到任意目录后双击 `openwsa-gui.exe`，启动器会按本机硬件生成推荐配置，首次启动时若图形界面提示缺少 WHP，可按引导一键启用。校验命令：`Get-FileHash <包名> -Algorithm SHA256`，与 Release 上的 `SHA256SUMS.txt` 对照。
 

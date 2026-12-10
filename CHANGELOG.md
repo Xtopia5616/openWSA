@@ -1,8 +1,19 @@
 # 变更记录
 
-格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。0.1.0 是仓库公开时的状态；0.2.0 是第一个带成品安装包的版本。
+格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。0.1.0 是仓库公开时的状态；0.2.x 是带成品安装包的版本，0.2.1 修掉了 0.2.0 的安装缺陷。
 
 ## [Unreleased]
+
+## [0.2.1] — 2026-12-10
+
+修复 0.2.0 的发行包装不起来的问题。
+
+### 修复
+
+- **安装后的 crosvm 缺依赖 DLL，进程 0xC0000135 直接退出。** 运行时包与整合包里四个文件都齐（`crosvm.exe`、`gfxstream_backend.dll`、`libslirp-0.dll`、`r8Brain.dll`），但 `install-openwsa.ps1` 只拷了 `crosvm.exe` 与 `gfxstream_backend.dll`，装完的实例一启动 crosvm 就在加载阶段退出，日志里没有内容。现在安装脚本会把 crosvm 同目录的 DLL 全部装上，装完立刻用 `crosvm.exe --help` 自检，返回 `0xC0000135` 就报错并列出实际安装的 DLL。
+- 启动器内置的组件安装（`components.rs`）同样加上了装后自检，缺依赖时给出可读错误而不是装出一个起不来的实例。
+
+已经装过 0.2.0 的机器，重新运行 0.2.1 的安装脚本或把 `libslirp-0.dll` 与 `r8Brain.dll` 直接放进安装目录即可。
 
 ## [0.2.0] — 2026-12-10
 

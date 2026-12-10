@@ -832,7 +832,9 @@ pub fn install_from_directory(
             .notes
             .push(format!("已安装 crosvm.exe → {}", crosvm_dst.display()));
 
-        // 复制 crosvm.exe 同目录的 *.dll（例如 gfxstream_backend.dll 等运行时依赖）
+        // 复制 crosvm.exe 同目录的 *.dll（例如 gfxstream_backend.dll 等运行时依赖）。
+        // crosvm 静态加载 libslirp-0.dll 与 r8Brain.dll，缺任一文件进程会在加载阶段
+        // 直接退出（0xC0000135），日志里什么也不留，所以这里不能只认 gfxstream。
         if let Some(parent) = crosvm_src.parent()
             && let Ok(rd) = fs::read_dir(parent)
         {
@@ -847,15 +849,39 @@ pub fn install_from_directory(
                     let dst = install_root.join(name);
                     copy_file_checked(&p, &dst)?;
                     summary.files_copied += 1;
+                    summary.notes.push(format!(
+                        "已安装运行时 DLL {} → {}",
+                        name.to_string_lossy(),
+                        dst.display()
+                    ));
                     if name
                         .to_string_lossy()
                         .eq_ignore_ascii_case("gfxstream_backend.dll")
                     {
                         summary.gfxstream_installed = Some(dst.clone());
-                        summary
-                            .notes
-                            .push(format!("已安装 gfxstream_backend.dll → {}", dst.display()));
                     }
+                }
+            }
+            // 装完立刻确认 crosvm 能加载依赖，避免装出一台起不来的实例。
+            match Command::new(&crosvm_dst)
+                .arg("--help")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+            {
+                Ok(status) if status.code() == Some(-1073741515) => {
+                    return Err(format!(
+                        "crosvm.exe 无法加载依赖 DLL（0xC0000135）：{} 里缺少 gfxstream_backend.dll、libslirp-0.dll 或 r8Brain.dll",
+                        install_root.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    summary
+                        .notes
+                        .push(format!("未能试运行 crosvm.exe 自检：{e}"));
                 }
             }
         }

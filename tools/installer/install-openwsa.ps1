@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
 OpenWSA Windows 首次安装、WHP 启用引导与自动配置脚本。
 
@@ -261,6 +261,24 @@ if ($PSCmdlet.ShouldProcess($InstallDir, '创建安装目录并复制 OpenWSA �
         Copy-Item -Force -LiteralPath $GfxstreamDll -Destination (Join-Path $InstallDir 'gfxstream_backend.dll')
     } else {
         Write-Warning '未找到 gfxstream_backend.dll，图形渲染可能回退为 2d 模式。'
+    }
+
+    # crosvm 静态加载 libslirp-0.dll 与 r8Brain.dll；缺任一文件进程会以 0xC0000135
+    # 在加载阶段就退出，日志里什么也不留。所以把 crosvm.exe 同目录下的运行时 DLL
+    # 全部装上，装完再实际跑一次确认它能加载。
+    if ($installedCrosvm) {
+        $crosvmDir = Split-Path -Parent $CrosvmExe
+        foreach ($dll in Get-ChildItem -LiteralPath $crosvmDir -Filter '*.dll' -File -ErrorAction SilentlyContinue) {
+            $dest = Join-Path $InstallDir $dll.Name
+            if ((Test-Path -LiteralPath $dest) -and ((Get-Item -LiteralPath $dest).Length -eq $dll.Length)) { continue }
+            Copy-Item -Force -LiteralPath $dll.FullName -Destination $dest
+        }
+        $probe = Start-Process -FilePath $installedCrosvm -ArgumentList '--help' -NoNewWindow -Wait -PassThru `
+            -RedirectStandardOutput ([System.IO.Path]::GetTempFileName()) -RedirectStandardError ([System.IO.Path]::GetTempFileName())
+        if ($probe.ExitCode -eq -1073741515) {
+            $have = (Get-ChildItem -LiteralPath $InstallDir -Filter '*.dll' -File | ForEach-Object Name) -join ', '
+            throw "安装后的 crosvm.exe 无法加载依赖 DLL（0xC0000135）。安装目录里现有的 DLL：$have；来源目录 $crosvmDir 应含 gfxstream_backend.dll、libslirp-0.dll、r8Brain.dll。"
+        }
     }
 
     if ($MediaDir) {
