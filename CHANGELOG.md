@@ -13,11 +13,17 @@
 - **gfxstream 后端的缩放消息走错了分支。** 这棵树的 `gfxstream_display` 构建里 `HostDisplayWrapper` 也是 `Cpu`（Vulkan 显示未启用），`WM_SIZE` 因此命中 2D 的 DIB 分支：只重画、不更新投影框，`gfxstream_backend_setup_window` 不再被调用，渲染子窗口一直停在启动尺寸。表现是放大窗口后画面周围留空、缩小窗口后画面被裁掉。补丁按“父窗口下有没有 gfxstream 建的 `subWin`”区分运行时后端（2D 后端没有这个子窗口），gfxstream 时把新的客户区交给投影更新。
 - **投影框改为铺满窗口。** 保持客机宽高比、取能放下的最大矩形并允许放大，窗口变大画面跟着变大；投影框尺寸同时作为 `gfxstream_backend_setup_window` 的颜色缓冲区尺寸（两者必须一致，否则整帧会被裁成左上角一块），父窗口只把留白刷黑。0.2.3 把颜色缓冲区固定成客机分辨率，与 gfxstream 的 1:1 视口对不上，窗口一旦不等于客机分辨率画面就会被裁。
 - 补丁见 [`0032-windows-gpu-display-live-resize.patch`](vmm/crosvm/0032-windows-gpu-display-live-resize.patch)，`virtual_display_manager` 的投影计算加了 6 个单元测试。
+- **`--dpi auto` 把宿主缩放乘了两遍。** 窗口客户区本来就是客机屏幕的物理像素（`mode=windowed[720,1600]` 直接当客户区尺寸），`host_scaled_dpi` 又按宿主 192 dpi / 96 乘了一次，720×1600 的屏幕被算成 640 dpi：Android 只看到 180×400 dp，图标、文字全部放大一倍，主屏一行只剩两个图标。现在 auto 直接用预设的基准密度（Phone 320，对应 360×800 dp），宿主缩放不再参与。
 
 ### 实测
 
 - gfxstream：720×1600 窗口缩到 1100×600 时投影框 `270×600` 居中（x=415），放大到 900×1900 时投影框 `855×1900`；两种情况下渲染子窗口都跟随投影框，画面不变形。
 - 2D（`--gpu 2d`）：DIB 视口同步更新为同一个等比矩形，缩放行为不变，没有 gfxstream 子窗口时仍走原来的 DIB 分支。
+- 密度：720×1600 的客机在 640 dpi 下主屏一行只有两个图标、文字明显偏大；同一窗口下发 `DISPLAY_DENSITY 320` 后恢复成 360×800 dp 的正常手机布局。
+
+### 已知问题
+
+- 拖动窗口时画面是**整体缩放**（等比铺满），Android 不会按新尺寸重新排版：窗口变宽只是把同样的手机界面放大，看不到更多内容。要做到“窗口变大、界面保持原来的物理大小、显示更多内容”需要客机分辨率跟随窗口（`wm size` 或 virtio-gpu 模式切换），即 Windows Subsystem for Android 的行为，尚未实现。
 
 ## [0.2.3] — 2026-12-10
 

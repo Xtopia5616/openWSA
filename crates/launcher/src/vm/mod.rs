@@ -748,7 +748,7 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
     let (width, height) = cfg.preset.dimensions();
     let effective_dpi = match cfg.dpi {
         Some(dpi) => dpi,
-        None if cfg.auto_dpi => display::host_scaled_dpi(cfg.preset),
+        None if cfg.auto_dpi => display::auto_dpi(cfg.preset),
         None => cfg.preset.default_dpi(),
     };
 

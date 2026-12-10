@@ -1,9 +1,4 @@
-//! 显示预设、分辨率与宿主 DPI 计算。
-
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn GetDpiForSystem() -> u32;
-}
+//! 显示预设、分辨率与密度计算。
 
 /// 窗口显示的尺寸与默认像素密度预设，对齐 Cuttlefish / run-direct 约定。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,20 +81,14 @@ egl=false,gles=false,glx=false,vulkan=true,wsi=vulkan,surfaceless=true"
     }
 }
 
-/// 读取系统当前 DPI 并按基准预设缩放，结果限制在合理范围 `[120, 640]`。
-pub fn host_scaled_dpi(preset: DisplayPreset) -> u32 {
-    // SAFETY: GetDpiForSystem 无参数，始终安全，失败时返回 0。
-    let sys_dpi = unsafe { GetDpiForSystem() };
-    scale_dpi_for_host(preset, sys_dpi)
-}
-
-pub fn scale_dpi_for_host(preset: DisplayPreset, host_dpi: u32) -> u32 {
-    let base = preset.default_dpi();
-    if host_dpi == 0 {
-        return base;
-    }
-    let scaled = (u64::from(base) * u64::from(host_dpi) + 48) / 96;
-    scaled.clamp(120, 640) as u32
+/// `--dpi auto` 使用的客机显示密度。
+///
+/// 窗口客户区就是客机屏幕的物理像素（`mode=windowed[w,h]` 直接当客户区尺寸），宿主的
+/// 显示缩放比例已经体现在窗口大小里，不能再乘一次：720×1600 的屏幕按 200% 宿主缩放
+/// 算成 640 dpi 时，Android 只看到 180×400 dp，整个界面被放大一倍。这里直接用预设的
+/// 基准密度（Phone 为 320，对应 360×800 dp）。
+pub fn auto_dpi(preset: DisplayPreset) -> u32 {
+    preset.default_dpi()
 }
 
 #[cfg(test)]
@@ -115,11 +104,9 @@ mod tests {
     }
 
     #[test]
-    fn host_dpi_scaling() {
-        assert_eq!(scale_dpi_for_host(DisplayPreset::Phone, 0), 320);
-        assert_eq!(scale_dpi_for_host(DisplayPreset::Phone, 96), 320);
-        assert_eq!(scale_dpi_for_host(DisplayPreset::Phone, 144), 480);
-        assert_eq!(scale_dpi_for_host(DisplayPreset::Legacy, 288), 640);
+    fn auto_dpi_keeps_the_preset_density() {
+        assert_eq!(auto_dpi(DisplayPreset::Phone), 320);
+        assert_eq!(auto_dpi(DisplayPreset::Legacy), 280);
     }
 
     #[test]
