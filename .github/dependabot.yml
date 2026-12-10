@@ -1,0 +1,22 @@
+version: 2
+updates:
+  # Rust dependencies of the launcher (Cargo.lock is tracked).
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
+    groups:
+      rust-dependencies:
+        patterns: ["*"]
+    commit-message:
+      prefix: "launcher"
+
+  # Version bumps of the actions used in .github/workflows.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci"

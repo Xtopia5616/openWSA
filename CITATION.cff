@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "引用本仓库时请用下面的信息。"
+title: OpenWSA
+abstract: 让安卓应用在 Windows 11 上以接近原生的性能运行的虚拟化底座：crosvm（WHP）+ gfxstream，自建 AOSP 17 镜像与客机桌面代理。
+version: 0.1.0
+date-released: 2026-12-10
+license: GPL-3.0-or-later
+type: software
+authors:
+  - given-names: OpenWSA contributors
+    alias: Xtopia5616
+repository-code: "https://github.com/Xtopia5616/openWSA"
+url: "https://github.com/Xtopia5616/openWSA"
+keywords:
+  - android
+  - windows-subsystem-for-android
+  - crosvm
+  - whp
+  - gfxstream
+  - aosp

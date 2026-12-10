@@ -28,7 +28,13 @@
 | [ADR-0022](0022-per-app-window-frame-transport.md) | 保留单窗口直上屏，多窗口改用宿主侧窗口加客机虚拟显示回传，帧不做编解码 | 已接受（首发只启用单窗口） |
 | [ADR-0023](0023-guest-codec2-vsock-host-decode.md) | 客机 Codec2 组件经 vsock 5002 把码流交给宿主解码，帧以 NV12 回传 | 已接受 |
 | [ADR-0024](0024-ffmpeg-video-backend.md) | 视频解码增加可选的 ffmpeg 子进程后端（不链接 libav*，二进制不随仓库分发） | 已接受 |
-| [ADR-0025](0025-image-freeze-scope.md) | 镜像冻结：沿用 test-keys、user 与 userdebug 双变体、四种解码组件、镜像版本属性、WebView 提供者与接口契约 | 已接受 |
+| [ADR-0025](0025-image-freeze-scope.md) | 镜像冻结：沿用 test-keys、user 与 userdebug 双变体、四种解码组件、镜像版本属性、WebView 提供者与接口契约 | 已接受，两个变体均已构建并通过启动验收（[user](../status/2026-12-09-user-acceptance.md)、[userdebug](../status/2026-12-09-userdebug-acceptance.md)） |
+
+## 相关文档
+
+- 索引：[docs/README.md](../README.md)
+- 当前进度：[status/2026-12-10-handoff.md](../status/2026-12-10-handoff.md)
+- 决策涉及的用户可见行为：`docs/roadmap.md` 与 `docs/design/`
 
 ## 写一条新 ADR
 

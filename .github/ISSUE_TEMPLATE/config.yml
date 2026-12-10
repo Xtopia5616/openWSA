@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 显卡兼容性结果
+    url: https://github.com/Xtopia5616/openWSA/blob/main/docs/gpu-compatibility.md
+    about: 提交 NVIDIA、AMD 或 Intel 独显上的 gfxstream 验证结果前，先看这里的判据与所需证据。
+  - name: 安全漏洞
+    url: https://github.com/Xtopia5616/openWSA/security/advisories/new
+    about: 漏洞请走私密报告，不要开公开 issue。

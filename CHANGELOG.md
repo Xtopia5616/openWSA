@@ -1,0 +1,60 @@
+# 变更记录
+
+格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。项目尚未发布正式版本，0.1.0 指仓库公开时的状态。
+
+## [Unreleased]
+
+### 变更
+
+- 仓库不再提交 APK、`classes.dex`、`.class`、`debug.keystore` 等构建产物；`guest/agent/build-agent.ps1` 一次生成代理 APK 与 `stage --agent` 预编译包，首次 clone 后先跑它再构建镜像。
+- 平台签名密钥移到 `tools/dev/android-test-keys/`，附 [NOTICE](tools/dev/android-test-keys/NOTICE.md)：经 SHA-256 核对为 AOSP 公开的 `test-keys`。
+- `tools/dev/check-links.py` 只检查本仓库文档，并支持仓库根相对链接；此前的扫描范围包含 `.m0/`、`.m1/` 里的上游源码，CI 必然失败。
+- 提交要求 DCO 签署，全文见 [DCO](DCO)。
+
+### 新增
+
+- 文档索引 [docs/README.md](docs/README.md)、当前进度与交接 [docs/status/2026-12-10-handoff.md](docs/status/2026-12-10-handoff.md)、[CHANGELOG.md](CHANGELOG.md)、[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) 与 [CITATION.cff](CITATION.cff)。
+- GitHub 的 issue 表单、PR 模板与 Dependabot 配置。
+
+## [0.1.0] — 2026-12-10
+
+首个公开状态，功能范围以 [README](README.md) 与 [路线图](docs/roadmap.md) 为准。
+
+### 启动器
+
+- `openwsa` 单文件双入口：无参数打开 `eframe`/`egui` 图形启动器，带子命令时是命令行工具；`openwsa-gui.exe` 为无控制台入口。
+- 子命令：`setup`、`doctor`、`run`、`stop`、`balloon`、`display`、`apps`、`launch`、`kill`、`install`、`status`、`focus`、`ime`、`shortcuts`、`snapshot`、`location`、`camera`（含 `stream` / `stop`）、`video`、`keymap`、`tray`、`settings`、`gui`、`version`、`help`，完整选项见 `openwsa help`。
+- `doctor` 检查 Windows 版本、WHP、VBS、Vulkan 硬件设备、可用提交内存与监控程序厂商，`--strict` 供脚本与 CI 使用。
+- 图形界面七个页面、`Ctrl+1..7` 页面切换、窗口尺寸与主题记忆（`%LOCALAPPDATA%\OpenWSA\gui.toml`）、系统托盘、拖放 `.apk` 安装（[记录](docs/status/2026-12-09-gui-polish.md)）。
+- 命令管道读写加超时，客机代理未接通时不再永久阻塞启动流程（[记录](docs/status/2026-12-09-camera-auto-and-mouse-bridge-fix.md)）。
+- `openwsa run --camera-auto` 启动后自动把宿主摄像头接进客机，默认关闭，`--camera-auto-size` 可选档位。
+
+### 镜像与内核
+
+- 自建 AOSP 17（`android-17.0.0_r1`，`5bc9a7ce`）`openwsa_x86_64` 桌面产品，x86_64_only，`user` 与 `userdebug` 双变体，`test-keys`。
+- 自编内核 `6.12.74-android16-6-g17d50baab172`：Hyper-V 客户机支持、无滴答、只走 HLT、气球与页回报、v4l2loopback 摄像头通路。
+- Digitalis 以源码方式接入 ARM64 翻译；microG 默认编入，签名伪造限定在固定包名与证书。
+- 启动验收：11 项判据在两个变体上全部通过，`sys.boot_completed` 28.4–62.6 s，Vulkan 与 GLES 3.2（ANGLE）走宿主 Intel Arc B390（[user](docs/status/2026-12-09-user-acceptance.md)、[userdebug](docs/status/2026-12-09-userdebug-acceptance.md)）。
+### VMM
+
+- crosvm（WHP 后端）为唯一底座，28 个补丁覆盖合成时钟与合成特性、Doorbell 通知端口、纯 Win32 受限令牌沙箱、气球页回报与工作集丢弃、gfxstream 窗口显示、输入法上屏桥、拖放、鼠标桥与 vsock RX 修复。
+- 纯 Win32 沙箱不依赖调试版 UCRT（[记录](docs/status/2026-12-02-pure-win32-sandbox.md)）。
+
+### 客机代理
+
+- `OpenWSAAgent`（平台签名系统应用）：应用列表、`APK_INSTALL`、输入注入、输入法、通知、剪贴板、定位、摄像头视频流、窗口托管、代理热更新、SAF 文档提供者与 `openwsa_sharefs` FUSE 共享目录（[设计](docs/design/guest-agent.md)）。
+- `openwsa_sharefs`、`c2.openwsa.*` Codec2 解码组件（H.264 / HEVC / VP9 / AV1），码流经 vsock 5002 交给宿主 ffmpeg 解码（[ADR-0023](docs/adr/0023-guest-codec2-vsock-host-decode.md)、[ADR-0024](docs/adr/0024-ffmpeg-video-backend.md)）。
+
+### 工具
+
+- `tools/cloud`：云构建机的建机准备、带宽与停机、镜像构建、产物回传、火种包、本机 WSL2 封版驱动。
+- `tools/m2/accept.ps1` 一条命令完成解包、`assemble_cvd`、`prepare-whp`、启动与判据解析。
+- `tools/compat/run-compat.py` 兼容性测试平台与自动生成的[兼容性报告](docs/compat/COMPATIBILITY.md)。
+- `tools/installer`：安装、卸载、发布包打包与 `doctor --strict` 预检。
+
+### 已知限制
+
+- 首发只启用单窗口；多窗口（ADR-0022）已在本机落代码，尚未随镜像发版。
+- 32 位应用不支持；ARM 应用依赖 Digitalis。
+- 不实现 Play Integrity 通过或绕过，不对抗模拟器检测（[ADR-0006](docs/adr/0006-play-integrity.md)、[ADR-0007](docs/adr/0007-emulator-detection.md)）。
+- `docs/saf-probe` 等探针与测试应用只用于开发验收，不属于发行内容。
