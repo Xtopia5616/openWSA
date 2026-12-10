@@ -44,6 +44,11 @@ pub struct LauncherSettings {
     pub host_ime: bool,
     pub clipboard_enabled: bool,
     pub mic_capture: bool,
+    /// 启动完成后自动打开宿主摄像头视频流（默认关闭，会让物理摄像头指示灯常亮）。
+    pub camera_auto: bool,
+    /// 自动开启时的推流分辨率（`WxH`，默认 1280x720）。外接摄像头 HAL 只报生产者
+    /// S_FMT 成的那一档，所以这个值就是客机相机应用能看到的唯一尺寸。
+    pub camera_auto_size: String,
     pub host_proxy: bool,
     pub enable_sensors: bool,
     pub enable_sandbox: bool,
@@ -76,6 +81,8 @@ impl Default for LauncherSettings {
             host_ime: true,
             clipboard_enabled: true,
             mic_capture: true,
+            camera_auto: false,
+            camera_auto_size: "1280x720".to_string(),
             host_proxy: false,
             enable_sensors: true,
             enable_sandbox: false,
@@ -175,6 +182,8 @@ impl LauncherSettings {
                 "host_ime" => s.host_ime = v == "true",
                 "clipboard_enabled" => s.clipboard_enabled = v == "true",
                 "mic_capture" => s.mic_capture = v == "true",
+                "camera_auto" => s.camera_auto = v == "true",
+                "camera_auto_size" => s.camera_auto_size = unescape_toml_str(v),
                 "host_proxy" => s.host_proxy = v == "true",
                 "enable_sensors" => s.enable_sensors = v == "true",
                 "enable_sandbox" => s.enable_sandbox = v == "true",
@@ -215,6 +224,8 @@ release_mirror = \"{}\"\n\
 host_ime = {}\n\
 clipboard_enabled = {}\n\
 mic_capture = {}\n\
+camera_auto = {}\n\
+camera_auto_size = \"{}\"\n\
 host_proxy = {}\n\
 enable_sensors = {}\n\
 enable_sandbox = {}\n\
@@ -242,6 +253,8 @@ minimize_to_tray = {}\n",
             self.host_ime,
             self.clipboard_enabled,
             self.mic_capture,
+            self.camera_auto,
+            escape_toml_str(&self.camera_auto_size),
             self.host_proxy,
             self.enable_sensors,
             self.enable_sandbox,
@@ -329,6 +342,14 @@ minimize_to_tray = {}\n",
         }
         if !self.mic_capture {
             args.push("--no-mic".into());
+        }
+        if self.camera_auto {
+            args.push("--camera-auto".into());
+            let size = self.camera_auto_size.trim();
+            if !size.is_empty() {
+                args.push("--camera-auto-size".into());
+                args.push(size.to_string());
+            }
         }
         if self.host_proxy {
             args.push("--host-proxy".into());
@@ -582,6 +603,8 @@ mod tests {
             host_ime: false,
             clipboard_enabled: false,
             mic_capture: false,
+            camera_auto: true,
+            camera_auto_size: "1920x1080".to_string(),
             host_proxy: true,
             enable_sensors: false,
             enable_sandbox: true,

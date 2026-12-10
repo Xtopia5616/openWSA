@@ -15,6 +15,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::TrySendError;
+use std::sync::mpsc::sync_channel;
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -34,6 +37,9 @@ pub struct ConsoleHandle {
     shell_seen: Arc<AtomicBool>,
     reader_thread: Option<JoinHandle<()>>,
     writer: Option<std::fs::File>,
+    /// 探测命令走独立写线程的队列：8250 输入侧没有流控，客机忙时 `write` 会阻塞，
+    /// 直接在这里写会把整个启动后序列（DPI、相机、升级询问）一起卡住。
+    probe_tx: Option<SyncSender<Vec<u8>>>,
 }
 
 impl ConsoleHandle {
@@ -47,6 +53,28 @@ impl ConsoleHandle {
     ) -> io::Result<Self> {
         let mut pipe_read = open_client_pipe(pipe_path, true, timeout, Some(&stop))?;
         let writer = pipe_read.try_clone()?;
+
+        // 探测写线程：队列长度 1，写不出去就丢掉这次探测（下一轮 600ms 后再来），
+        // 保证 `wait_for_boot` 的循环永远不会卡在串口写上。
+        let (probe_tx, probe_rx) = sync_channel::<Vec<u8>>(1);
+        let probe_stop = Arc::clone(&stop);
+        let mut probe_writer = writer.try_clone()?;
+        let _ = thread::Builder::new()
+            .name("openwsa-console-w".to_string())
+            .spawn(move || {
+                while !probe_stop.load(Ordering::Relaxed) {
+                    match probe_rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(bytes) => {
+                            if probe_writer.write_all(&bytes).is_err() {
+                                break;
+                            }
+                            let _ = probe_writer.flush();
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })?;
 
         if let Some(parent) = log_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -130,6 +158,7 @@ impl ConsoleHandle {
             shell_seen,
             reader_thread: Some(reader_thread),
             writer: Some(writer),
+            probe_tx: Some(probe_tx),
         })
     }
 
@@ -147,18 +176,30 @@ impl ConsoleHandle {
 
     /// 往 ttyS0 写一行 `getprop sys.boot_completed` 探测（回退通道；调用方须先确认
     /// `shell_seen()`，否则 user 镜像上没人读这行）。
+    ///
+    /// 写操作在独立线程里做：队列满（上一次还没写出去）时直接返回 Ok，丢掉这次探测。
+    /// 8250 输入侧没有流控，客机忙时 `write` 会一直阻塞——之前就是它把 `wait_for_boot`
+    /// 卡死，连带 DPI 与 `--camera-auto` 全都不执行（2026-12-10 夜间实跑）。
     pub fn send_boot_probe(&mut self, token: &str) -> io::Result<()> {
-        let Some(writer) = self.writer.as_mut() else {
+        let Some(tx) = self.probe_tx.as_ref() else {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "console writer 已关闭",
             ));
         };
-        writer.write_all(build_boot_probe_command(token).as_bytes())?;
-        writer.flush()
+        match tx.try_send(build_boot_probe_command(token).into_bytes()) {
+            Ok(()) => Ok(()),
+            // 上一次探测还没写出去：跳过这一轮，不阻塞调用方。
+            Err(TrySendError::Full(_)) => Ok(()),
+            Err(TrySendError::Disconnected(_)) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "console writer 已关闭",
+            )),
+        }
     }
 
     pub fn join(mut self) {
+        drop(self.probe_tx.take());
         drop(self.writer.take());
         if let Some(handle) = self.reader_thread.take() {
             let _ = handle.join();

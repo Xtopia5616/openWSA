@@ -7,6 +7,7 @@
 
 pub mod backend;
 mod pages;
+mod prefs;
 mod theme;
 mod tray;
 
@@ -28,6 +29,7 @@ use crate::vm::tray::LauncherSettings;
 pub use backend::Backend;
 use backend::{EventBus, InstanceSnapshot, TrayAction, UiEvent, VmRunState};
 use pages::vm_state_colors;
+use prefs::GuiPrefs;
 use theme::{
     Palette, apply_style, install_windows_fonts, make_app_icon, primary_button, status_pill,
 };
@@ -139,6 +141,9 @@ pub(crate) struct OpenWsaApp {
 
     pub active_page: Page,
     pub dark_mode: bool,
+    prefs: GuiPrefs,
+    last_inner_size: Option<Vec2>,
+    pending_size_since: Option<Instant>,
 
     pub settings_path: PathBuf,
     pub settings: LauncherSettings,
@@ -169,6 +174,7 @@ pub(crate) struct OpenWsaApp {
     pub dev_disp_spec: String,
     pub dev_disp_rm: String,
     pub dev_cam_size: String,
+    pub dev_cam_fps: u32,
     pub dev_location: String,
     pub dev_snap_dir: String,
     pub dev_snap_compress: bool,
@@ -187,9 +193,9 @@ pub(crate) struct OpenWsaApp {
 }
 
 impl OpenWsaApp {
-    fn new(cc: &eframe::CreationContext<'_>, cfg: GuiConfig) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, cfg: GuiConfig, prefs: GuiPrefs) -> Self {
         install_windows_fonts(&cc.egui_ctx);
-        let dark_mode = false;
+        let dark_mode = prefs.dark_mode;
         apply_style(&cc.egui_ctx, dark_mode);
 
         let settings_path = LauncherSettings::default_path();
@@ -216,6 +222,9 @@ impl OpenWsaApp {
             tray,
             active_page,
             dark_mode,
+            prefs,
+            last_inner_size: prefs.window_size,
+            pending_size_since: None,
             settings_path,
             settings_draft: settings.clone(),
             settings,
@@ -239,7 +248,8 @@ impl OpenWsaApp {
             dev_balloon_mib: "2048".into(),
             dev_disp_spec: "1280x720@240".into(),
             dev_disp_rm: "1".into(),
-            dev_cam_size: "1280x720".into(),
+            dev_cam_size: "640x480".into(),
+            dev_cam_fps: 30,
             dev_location: "31.2304,121.4737".into(),
             dev_snap_dir: String::new(),
             dev_snap_compress: false,
@@ -291,6 +301,15 @@ impl OpenWsaApp {
 
     pub fn set_status_bar(&mut self, text: impl Into<String>) {
         self.status_bar_text = text.into();
+    }
+
+    /// 把当前主题与窗口尺寸写回 `gui.toml`（切换主题时立即写，退出时再写一次尺寸）。
+    fn save_prefs(&mut self) {
+        self.prefs.dark_mode = self.dark_mode;
+        self.prefs.window_size = self.last_inner_size;
+        if let Err(err) = self.prefs.save_to(&prefs::default_path()) {
+            self.bus.log(format!("保存窗口偏好失败：{err}"));
+        }
     }
 
     pub fn switch_page(&mut self, page: Page) {
@@ -614,6 +633,11 @@ impl OpenWsaApp {
                         self.vm_state = st;
                         self.tray
                             .set_tooltip(&format!("OpenWSA 启动器 - {}", st.label()));
+                        // 标题栏同步运行状态，最小化到托盘后从任务栏也能分辨是否在跑。
+                        ctx.send_viewport_cmd(ViewportCommand::Title(format!(
+                            "OpenWSA 启动器 - {}",
+                            st.label()
+                        )));
                     }
                 }
                 UiEvent::StatusUpdated(snap) => {
@@ -640,6 +664,9 @@ impl OpenWsaApp {
                 }
                 UiEvent::AppsUpdated(res) => match res {
                     Ok(list) => {
+                        // 客机返回的顺序取决于安装时间；按显示名排序，长列表里更好找人。
+                        let mut list = list;
+                        sort_app_list(&mut list);
                         let count = list.len();
                         self.all_apps = list;
                         if let Some(sel) = &self.selected_app_pkg
@@ -769,6 +796,41 @@ impl OpenWsaApp {
         }
     }
 
+    /// 全局快捷键：`Ctrl+1..7` 切换页面、`F5` 刷新实例状态（设置页的 `Ctrl+S` 由保存栏处理）。
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.pending_dialog.is_some() {
+            return;
+        }
+        const PAGE_KEYS: [egui::Key; 7] = [
+            egui::Key::Num1,
+            egui::Key::Num2,
+            egui::Key::Num3,
+            egui::Key::Num4,
+            egui::Key::Num5,
+            egui::Key::Num6,
+            egui::Key::Num7,
+        ];
+        let mut jump = None;
+        let mut refresh = false;
+        ctx.input(|i| {
+            if i.modifiers.command {
+                for (idx, key) in PAGE_KEYS.iter().enumerate() {
+                    if i.key_pressed(*key) {
+                        jump = Page::from_index(idx);
+                    }
+                }
+            }
+            refresh = i.key_pressed(egui::Key::F5);
+        });
+        if let Some(page) = jump {
+            self.switch_page(page);
+        }
+        if refresh {
+            self.set_status_bar("正在刷新实例状态...");
+            self.backend.poll_status(self.effective_log_dir());
+        }
+    }
+
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
@@ -790,7 +852,12 @@ impl OpenWsaApp {
                 || file_name_lower == "gfxstream_backend.dll"
                 || (path.is_dir() && crate::vm::is_media_dir(path));
             if is_apk {
-                self.install_apk_path(path);
+                // 与界面上的「安装 APK...」保持一致：客机代理未连上时直接说明原因。
+                if self.vm_state == VmRunState::Running || self.snapshot.connected {
+                    self.install_apk_path(path);
+                } else {
+                    self.set_status_bar("⚠ 安装 APK 需要先启动 OpenWSA 实例");
+                }
             } else if is_component {
                 self.switch_page(Page::Components);
                 self.action_import_component_path(path);
@@ -950,9 +1017,38 @@ impl OpenWsaApp {
     }
 }
 
+/// 按显示名（大小写不敏感）排序应用列表；同名时按包名，保证顺序稳定。
+fn sort_app_list(list: &mut [(String, String)]) {
+    list.sort_by(|(a_label, a_pkg), (b_label, b_pkg)| {
+        a_label
+            .to_lowercase()
+            .cmp(&b_label.to_lowercase())
+            .then_with(|| a_pkg.cmp(b_pkg))
+    });
+}
+
 impl eframe::App for OpenWsaApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+        self.handle_shortcuts(ctx);
+        // 记住窗口内部尺寸：拖动缩放停止约 0.8 秒后写进 gui.toml，退出时再写一次。
+        // 这样即使用户把窗口最小化到托盘（不会触发 on_exit）或被强制结束，尺寸也已经落盘。
+        if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+            let size = rect.size();
+            let changed = self
+                .last_inner_size
+                .is_none_or(|old| (old - size).length() > 1.0);
+            if changed {
+                self.last_inner_size = Some(size);
+                self.pending_size_since = Some(Instant::now());
+            }
+            if let Some(since) = self.pending_size_since
+                && since.elapsed() >= Duration::from_millis(800)
+            {
+                self.pending_size_since = None;
+                self.save_prefs();
+            }
+        }
 
         // 点击标题栏关闭按钮时，若启用了最小化到托盘且托盘正常，则隐藏窗口而非退出。
         if ctx.input(|i| i.viewport().close_requested())
@@ -1092,6 +1188,7 @@ impl eframe::App for OpenWsaApp {
                     {
                         self.dark_mode = !self.dark_mode;
                         apply_style(&ctx, self.dark_mode);
+                        self.save_prefs();
                     }
                 });
             });
@@ -1145,6 +1242,7 @@ impl eframe::App for OpenWsaApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_prefs();
         self.bus.close();
     }
 }
@@ -1152,11 +1250,12 @@ impl eframe::App for OpenWsaApp {
 /// 启动 OpenWSA 图形化启动器主窗口。
 pub fn run(cfg: GuiConfig) -> ExitCode {
     let icon = Arc::new(make_app_icon());
+    let prefs = GuiPrefs::load();
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("OpenWSA 启动器")
-            .with_inner_size([1060.0, 720.0])
-            .with_min_inner_size([880.0, 620.0])
+            .with_inner_size(prefs.initial_window_size())
+            .with_min_inner_size([prefs::MIN_WIDTH, prefs::MIN_HEIGHT])
             .with_drag_and_drop(true)
             .with_icon(icon),
         ..Default::default()
@@ -1165,7 +1264,7 @@ pub fn run(cfg: GuiConfig) -> ExitCode {
     match eframe::run_native(
         "OpenWSA 启动器",
         options,
-        Box::new(move |cc| Ok(Box::new(OpenWsaApp::new(cc, cfg)))),
+        Box::new(move |cc| Ok(Box::new(OpenWsaApp::new(cc, cfg, prefs)))),
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -1196,5 +1295,18 @@ mod tests {
         assert_eq!(icon.width, 32);
         assert_eq!(icon.height, 32);
         assert_eq!(icon.rgba.len(), 32 * 32 * 4);
+    }
+
+    #[test]
+    fn apps_are_sorted_case_insensitively_by_label_then_package() {
+        let mut apps = vec![
+            ("zeta".to_string(), "com.b".to_string()),
+            ("Alpha".to_string(), "com.c".to_string()),
+            ("alpha".to_string(), "com.a".to_string()),
+        ];
+        sort_app_list(&mut apps);
+        let order: Vec<&str> = apps.iter().map(|(label, _)| label.as_str()).collect();
+        // 小写比较后同名，再按包名：com.a 排在 com.c 前。
+        assert_eq!(order, vec!["alpha", "Alpha", "zeta"]);
     }
 }
