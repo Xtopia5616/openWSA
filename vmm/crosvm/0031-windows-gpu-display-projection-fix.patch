@@ -1,0 +1,188 @@
+diff --git a/gpu_display/src/gpu_display_win/virtual_display_manager.rs b/gpu_display/src/gpu_display_win/virtual_display_manager.rs
+index 78aa521..0ec87b6 100644
+--- a/gpu_display/src/gpu_display_win/virtual_display_manager.rs
++++ b/gpu_display/src/gpu_display_win/virtual_display_manager.rs
+@@ -12,7 +12,7 @@ use super::HostWindowSpace;
+ use super::VirtualDisplaySpace;
+ 
+ type HostWindowSize = Size2D<i32, HostWindowSpace>;
+-type VirtualDisplaySize = Size2D<i32, VirtualDisplaySpace>;
++pub type VirtualDisplaySize = Size2D<i32, VirtualDisplaySpace>;
+ type HostToGuestTransform = Transform2D<f64, HostWindowSpace, VirtualDisplaySpace>;
+ 
+ /// 客机画面在宿主窗口里的等比居中矩形，以及由它导出的宿主到客机坐标变换。
+@@ -24,6 +24,10 @@ type HostToGuestTransform = Transform2D<f64, HostWindowSpace, VirtualDisplaySpac
+ pub struct NoopVirtualDisplayManager {
+     host_viewport_size: HostWindowSize,
+     virtual_display_size: VirtualDisplaySize,
++    /// 颜色缓冲区的尺寸（客机分辨率），不受窗口尺寸影响。
++    /// gfxstream 的交换链按它创建，所以宿主这一侧只把整帧等比铺进窗口：
++    /// 装不下就等比缩小，装得下就 1:1 居中、四周留黑边，从不放大。
++    framebuffer_size: VirtualDisplaySize,
+     host_to_guest_transform: HostToGuestTransform,
+ }
+ 
+@@ -33,24 +37,31 @@ impl NoopVirtualDisplayManager {
+         virtual_display_size: &VirtualDisplaySize,
+     ) -> Self {
+         let mut manager = Self {
+-            host_viewport_size: *host_viewport_size,
++            host_viewport_size: at_least_one_pixel(*host_viewport_size),
+             virtual_display_size: *virtual_display_size,
++            framebuffer_size: *virtual_display_size,
+             host_to_guest_transform: Default::default(),
+         };
+-        manager.update_host_guest_transforms(host_viewport_size);
++        manager.update_host_guest_transforms(&at_least_one_pixel(*host_viewport_size));
+         manager
+     }
+ 
+-    /// Returns the rectangle to show the virtual display in the host window coordinate.
++    /// 返回客机画面在宿主窗口里的落点。
+     ///
+-    /// 窗口小于客机分辨率时等比缩进窗口，大于客机分辨率时按 1:1 居中（不放大）。
++    /// 宿主负责的是把整帧（`framebuffer_size`）等比铺进窗口：窗口比客机分辨率小就等比缩小，
++    /// 比它大就按 1:1 居中、四周留黑边。用客机分辨率去“适配”窗口会把整帧放大，
++    /// 而 gfxstream 再按放大后的尺寸重配交换链时画面就被拉长或压扁。
+     pub fn get_virtual_display_projection_box(&self) -> Box2D<i32, HostWindowSpace> {
+         let host = self.host_viewport_size;
+-        let guest = self.virtual_display_size;
+-        if host.width <= 0 || host.height <= 0 || guest.width <= 0 || guest.height <= 0 {
++        let framebuffer = self.framebuffer_size;
++        if host.width <= 0
++            || host.height <= 0
++            || framebuffer.width <= 0
++            || framebuffer.height <= 0
++        {
+             return Default::default();
+         }
+-        let size = fit_client_size(guest.cast_unit(), host);
++        let size = fit_client_size(framebuffer.cast_unit(), host);
+         let origin = point2(
+             (host.width - size.width) / 2,
+             (host.height - size.height) / 2,
+@@ -58,8 +69,12 @@ impl NoopVirtualDisplayManager {
+         Box2D::new(origin, origin + size.to_vector())
+     }
+ 
++    pub fn get_framebuffer_size(&self) -> &VirtualDisplaySize {
++        &self.framebuffer_size
++    }
++
+     pub fn update_host_guest_transforms(&mut self, host_viewport_size: &HostWindowSize) {
+-        self.host_viewport_size = *host_viewport_size;
++        self.host_viewport_size = at_least_one_pixel(*host_viewport_size);
+ 
+         let projection = self.get_virtual_display_projection_box();
+         let display = self.virtual_display_size;
+@@ -86,3 +101,9 @@ impl NoopVirtualDisplayManager {
+         &self.host_to_guest_transform
+     }
+ }
++
++/// 窗口在缩放或最小化过程中会短暂出现 0 或负数的客户区，按 1 像素处理，
++/// 避免除零以及把错误尺寸固化进投影框与坐标变换。
++fn at_least_one_pixel(size: HostWindowSize) -> HostWindowSize {
++    Size2D::new(size.width.max(1), size.height.max(1))
++}
+diff --git a/gpu_display/src/gpu_display_win/surface.rs b/gpu_display/src/gpu_display_win/surface.rs
+index 6743c5d..a1c3a7f 100644
+--- a/gpu_display/src/gpu_display_win/surface.rs
++++ b/gpu_display/src/gpu_display_win/surface.rs
+@@ -34,6 +34,10 @@ use winapi::shared::minwindef::LPARAM;
+ use winapi::shared::minwindef::LRESULT;
+ use winapi::shared::minwindef::TRUE;
+ use winapi::shared::minwindef::WPARAM;
++use winapi::um::winuser::GetWindow;
++use winapi::um::winuser::SetWindowPos;
++use winapi::um::winuser::GW_CHILD;
++use winapi::um::winuser::SWP_NOREDRAW;
+ use winapi::um::winuser::ValidateRect;
+ use winapi::um::winuser::GWL_EXSTYLE;
+ use winapi::um::winuser::GWL_STYLE;
+@@ -55,6 +59,7 @@ use super::math_util::Rect;
+ use super::math_util::Size2DCheckedCast;
+ use super::mouse_input_manager::MouseInputManager;
+ use super::virtual_display_manager::NoopVirtualDisplayManager as VirtualDisplayManager;
++use super::virtual_display_manager::VirtualDisplaySize;
+ use super::window::fit_client_size;
+ use super::window::BasicWindow;
+ use super::window::GuiWindow;
+@@ -93,6 +98,7 @@ fn update_virtual_display_projection(
+     #[allow(unused)] host_display: impl Deref<Target = HostDisplayWrapper>,
+     #[allow(unused)] window: &GuiWindow,
+     #[allow(unused)] projection_box: &Box2D<i32, HostWindowSpace>,
++    #[allow(unused)] framebuffer_size: &VirtualDisplaySize,
+ ) {
+     #[cfg(feature = "vulkan_display")]
+     if let HostDisplayWrapper::Initialized(ref host_display) = *host_display {
+@@ -109,15 +115,35 @@ fn update_virtual_display_projection(
+     // Safe because `Window` object won't outlive the HWND.
+     #[cfg(feature = "gfxstream_display")]
+     unsafe {
++
++        // 前四个参数是画面在窗口里的落点（投影框），后两个是颜色缓冲区尺寸。
++        // 两者必须分开传：交换链按 fb_* 创建，若也传投影框尺寸，窗口一变
++        // gfxstream 就把整帧拉伸到新尺寸，画面被拉长或压扁。
+         gfxstream_backend_setup_window(
+             window.handle() as *const c_void,
+             projection_box.min.x,
+             projection_box.min.y,
+             projection_box.width(),
+             projection_box.height(),
+-            projection_box.width(),
+-            projection_box.height(),
++            framebuffer_size.width,
++            framebuffer_size.height,
+         );
++        // gfxstream 的 setup 只在第一次调用时创建并定位渲染子窗口，之后尺寸和位置都留在
++        // 初始值，窗口放大后画面不跟着铺满。这里显式把子窗口移到投影框，
++        // 子窗口是 gfxstream 用 WS_CHILD 建在主窗口下的那一个。
++        let child = GetWindow(window.handle(), GW_CHILD);
++        if !child.is_null() {
++            // SetWindowPos 以父窗口客户区为坐标系，正好和投影框一致。
++            SetWindowPos(
++                child,
++                std::ptr::null_mut(),
++                projection_box.min.x,
++                projection_box.min.y,
++                projection_box.width(),
++                projection_box.height(),
++                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW,
++            );
++        }
+     }
+ }
+ 
+@@ -266,6 +292,7 @@ impl Surface {
+             host_display.lock(),
+             window,
+             &virtual_display_manager.get_virtual_display_projection_box(),
++            &virtual_display_manager.get_framebuffer_size(),
+         );
+ 
+         let SurfaceResources {
+@@ -349,6 +376,7 @@ impl Surface {
+             self.host_display.lock(),
+             window,
+             &virtual_display_projection_box,
++            &self.virtual_display_manager.get_framebuffer_size(),
+         );
+         self.mouse_input.update_host_to_guest_transform(
+             *self.virtual_display_manager.get_host_to_guest_transform(),
+@@ -520,6 +548,15 @@ impl Surface {
+                     CpuDisplay::invalidate(unsafe { window.handle() });
+                     return Some(0);
+                 }
++                // gfxstream 路径原先在这里直接返回，窗口缩放后投影框与渲染子窗口都不更新，
++                // 画面停在旧尺寸上。这里按新的客户区重算一次。
++                let client_size = size2(
++                    i32::from(LOWORD(l_param as u32)),
++                    i32::from(HIWORD(l_param as u32)),
++                );
++                if client_size.width > 0 && client_size.height > 0 {
++                    self.update_host_viewport_size(window, &client_size);
++                }
+                 return None;
+             }
+             // "An application should return TRUE if it processes this message."
