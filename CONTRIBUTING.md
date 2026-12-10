@@ -10,7 +10,7 @@
 
 ## 开发环境
 
-Windows 11 x86_64，Rust 1.100 或更高，MSVC 工具链。工具链版本固定在 `rust-toolchain.toml`，rustup 会自动安装对应版本与组件。启动器没有第三方依赖，离线也能构建。
+Windows 11 x86_64，Rust 1.99 或更高，MSVC 工具链。工具链版本固定在 `rust-toolchain.toml`，rustup 会自动安装对应版本与组件。启动器除了 `eframe`、`rfd` 与 `windows-sys` 没有自己的第三方绑定，离线构建见 `tools/dev/vendor.sh`。
 
 提交前运行：
 

@@ -28,7 +28,8 @@ use crate::vm;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// 默认开源发布仓库（可在应用内「组件与下载」页面修改，或通过环境变量 `OPENWSA_RELEASE_REPO` 覆盖）。
-pub const DEFAULT_RELEASE_REPO: &str = "OpenWSA/OpenWSA";
+/// 指向本项目的 GitHub Releases；发行包命名见 `tools/installer/pack-release.ps1`。
+pub const DEFAULT_RELEASE_REPO: &str = "Xtopia5616/openWSA";
 
 /// 组件发行包分类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

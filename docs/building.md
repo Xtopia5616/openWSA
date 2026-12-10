@@ -5,7 +5,7 @@
 ### 环境
 
 - Windows 11 x86_64，Build 22000 或更高
-- Rust 1.100 或更高，默认 `x86_64-pc-windows-msvc` 工具链；版本与组件（`rustfmt`、`clippy`）由仓库根目录的 `rust-toolchain.toml` 固定，rustup 首次运行时会自动安装
+- Rust 1.99 或更高，默认 `x86_64-pc-windows-msvc` 工具链；版本与组件（`rustfmt`、`clippy`）由仓库根目录的 `rust-toolchain.toml` 固定，rustup 首次运行时会自动安装
 - 已安装 Visual Studio 生成工具（C++ 桌面开发工作负载）
 
 启动器（`openwsa.exe` 与 `openwsa-gui.exe`）使用 `eframe`（`egui` + `glow`）与 `rfd` 构建高 DPI 图形界面及原生系统对话框，并通过 `windows-sys` 实现原生 CLI、管道 I/O、注册表探测、多窗口渲染与托盘集成；可通过 `tools/dev/vendor.sh` 配合 `cargo vendor` 保持离线环境可构建。
@@ -63,7 +63,7 @@ M0 与 M1 使用 Google 预编译的 Cuttlefish 镜像，不需要先搭建构�
 
 ## VMM（crosvm Windows 分支）
 
-[ADR-0002](adr/0002-vmm-base-selection.md) 已选定 crosvm 为唯一 VMM 底座。crosvm 源码位于仓库外（许可证 BSD-3-Clause，与上游一致以便回馈），自带 `rust-toolchain.toml`（Rust 1.88），与本仓库启动器的 Rust 1.100 并存，rustup 会按目录自动切换：
+[ADR-0002](adr/0002-vmm-base-selection.md) 已选定 crosvm 为唯一 VMM 底座。crosvm 源码位于仓库外（许可证 BSD-3-Clause，与上游一致以便回馈），自带 `rust-toolchain.toml`（Rust 1.88），与本仓库启动器的 Rust 1.99 并存，rustup 会按目录自动切换：
 
 ```powershell
 .\tools\m0\build-crosvm.ps1

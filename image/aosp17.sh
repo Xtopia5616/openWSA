@@ -7,8 +7,8 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$script_dir/lib.sh"
 
 manifest_url=https://android.googlesource.com/platform/manifest
-manifest_ref=refs/tags/android-17.0.0_r1
-manifest_commit=5bc9a7ce1cd78dd53613bbfd0ebf506e1e4adb0f
+manifest_ref=refs/tags/android-17.0.0_r2
+manifest_commit=8946a827cad2f74782fc4aa96ce9196e56a40d15
 default_product=aosp_cf_x86_64_only_phone
 openwsa_product=openwsa_x86_64
 openwsa_device_dir=device/openwsa/openwsa_x86_64

@@ -1,8 +1,23 @@
 # 变更记录
 
-格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。项目尚未发布正式版本，0.1.0 指仓库公开时的状态。
+格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。0.1.0 是仓库公开时的状态；0.2.0 是第一个带成品安装包的版本。
 
 ## [Unreleased]
+
+## [0.2.0] — 2026-12-10
+
+第一个提供成品安装包的版本。发布包见 GitHub Releases：启动器、VMM 运行时（crosvm 与 gfxstream 等 DLL）、Android 系统镜像与开箱即用整合包，以及 `SHA256SUMS.txt`。
+
+### 新增
+
+- `tools/installer/pack-release.ps1` 生成四种发行包与校验清单；VMM 运行时包与整合包现在同时带上 `libslirp-0.dll` 与 `r8Brain.dll`，此前只发 `crosvm.exe` 与 `gfxstream_backend.dll`，缺这两个文件 crosvm 会静默退出。
+- 启动器「组件与下载」页默认指向本仓库的 Releases（`Xtopia5616/openWSA`），可用 `OPENWSA_RELEASE_REPO` 覆盖；此前内置的是占位符 `OpenWSA/OpenWSA`。
+
+### 升级
+
+- AOSP 源码清单由 `android-17.0.0_r1`（`5bc9a7ce`）升到 `android-17.0.0_r2`（`8946a827`）。
+- 客机代理 `0.2.0`（versionCode 2）升到 `0.2.1`（versionCode 3），启动器会在首次启动时提示升级客机代理。
+- 启动器 `windows-sys` 由 0.61 升到 0.101；其余 Rust 依赖随 `cargo update` 取当前最新（`eframe` 0.38、`rfd` 0.18 已是 crates.io 上最新）。
 
 ### 变更
 
@@ -11,7 +26,7 @@
 - `tools/dev/check-links.py` 只检查本仓库文档，并支持仓库根相对链接；此前的扫描范围包含 `.m0/`、`.m1/` 里的上游源码，CI 必然失败。
 - 提交要求 DCO 签署，全文见 [DCO](DCO)。
 
-### 新增
+### 文档
 
 - 文档索引 [docs/README.md](docs/README.md)、当前进度与交接 [docs/status/2026-12-10-handoff.md](docs/status/2026-12-10-handoff.md)、[CHANGELOG.md](CHANGELOG.md)、[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) 与 [CITATION.cff](CITATION.cff)。
 - GitHub 的 issue 表单、PR 模板与 Dependabot 配置。

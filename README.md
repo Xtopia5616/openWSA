@@ -4,7 +4,7 @@ OpenWSA 让安卓应用在 Windows 11 上以接近原生的性能运行：每个
 
 项目定位为 Windows Subsystem for Android（WSA）停止服务后的开源继任者。系统镜像自建，虚拟化底座选用可裁剪的 VMM，性能目标为同一台机器上原生 Windows 成绩的 90%（CPU 跑分）与 80%（GPU 跑分）。项目不做商业发行版。OpenWSA 为工作名，正式名称在首个公开版本前确定。
 
-> **当前状态：0.1.0，源码与镜像流水线公开，尚无成品发行包。** 项目在 2026-12-10 开源。启动器、crosvm 补丁栈、自建 AOSP 17 镜像与客机代理都能从头构建；从 clone 到第一次启动需要一次 AOSP 同步与一次镜像构建（云构建机每个变体约 2.5 小时）。启动器的环境探测与图形界面不依赖镜像，可以立即运行。功能完成度见 [路线图](docs/roadmap.md)，逐项证据见 [进度与交接](docs/status/2026-12-10-handoff.md)，本轮改动见 [CHANGELOG](CHANGELOG.md)。
+> **当前状态：0.2.0，已提供成品安装包。** 在 [Releases](https://github.com/Xtopia5616/openWSA/releases) 下载 `OpenWSA-v0.2.0-win64-bundle.zip`（约 1.4 GB，含启动器、crosvm、gfxstream 与 Android 系统镜像），解压后双击 `openwsa-gui.exe` 即可，不需要自己构建镜像。也可以只下启动器包，在图形界面的「组件与下载」页按需拉取 VMM 运行时与镜像。镜像来自 2026-12-09/10 两个变体的封版构建（`android-17.0.0_r2` 之前的 `r1` 源码清单，系统版本 1.1.0），本机实测 42 秒完成启动、显示与只读启动探针正常。功能完成度见 [路线图](docs/roadmap.md)，逐项证据见 [进度与交接](docs/status/2026-12-10-handoff.md)，本轮改动见 [CHANGELOG](CHANGELOG.md)。
 
 M0、M1、M2 与 M5、M8 已完成，M3/M4 桌面集成与启动器正收口，M6/M7 已完成大部分端到端验证。M1 在 Intel Arc B390 上验证了 gfxstream 的 Vulkan 与 GLES 通路，按四项标准选定 crosvm 为虚拟化底座；参考机的 Google Play Games PC 对照标记为无法启动，不计入完成判定。
 
@@ -74,32 +74,35 @@ M0、M1、M2 与 M5、M8 已完成，M3/M4 桌面集成与启动器正收口，M
 
 - Windows 11 x86_64，Build 22000 或更高
 - 已启用“Windows 虚拟机监控程序平台”功能（WHP；未开启时可通过安装脚本、`openwsa setup --enable-whp` 或图形界面一键提权启用）
-- 从源码构建时需要 Rust 1.100 或更高，MSVC 工具链（版本由 `rust-toolchain.toml` 固定，rustup 会自动安装）
+- 从源码构建时需要 Rust 1.99 或更高（MSRV 1.91），MSVC 工具链（版本由 `rust-toolchain.toml` 固定，rustup 会自动安装）
 
-### 方式一：一键安装与自动配置（需要有镜像）
+### 方式一：下载发行包（推荐）
 
-项目还没有发布成品安装包，下面的脚本在**发行包解压目录**（同目录含 `openwsa.exe`、`crosvm.exe`、`gfxstream_backend.dll`、`media/`）或**源码仓库**（支持 `-AutoBuild` 自动编译）上都能用。仓库里不含镜像：需要先按 [构建指南](docs/building.md) 与 [系统镜像构建](image/README.md) 跑通一次镜像构建，再用 `image/aosp17.sh` 导出的 `media/` 目录安装。
+| 发行包 | 内容 | 大小 |
+|---|---|---|
+| `OpenWSA-v0.2.0-win64-bundle.zip` | 开箱即用：启动器、crosvm、gfxstream 运行时 DLL、`media/` 系统镜像、客机代理 APK | 约 1.4 GB |
+| `OpenWSA-v0.2.0-win64-launcher.zip` | 只含启动器与安装脚本，组件在「组件与下载」页按需下载 | 约 8 MB |
+| `OpenWSA-v0.2.0-win64-vmm-crosvm.zip` | VMM 运行时：`crosvm.exe`、`gfxstream_backend.dll`、`libslirp-0.dll`、`r8Brain.dll` | 约 7 MB |
+| `OpenWSA-v0.2.0-win64-media.zip` | Android 系统镜像目录 `media/` | 约 1.4 GB |
+
+整合包解压到任意目录后双击 `openwsa-gui.exe`，启动器会按本机硬件生成推荐配置，首次启动时若图形界面提示缺少 WHP，可按引导一键启用。校验命令：`Get-FileHash <包名> -Algorithm SHA256`，与 Release 上的 `SHA256SUMS.txt` 对照。
+
+也可以把解压目录交给安装脚本，部署到 `%LOCALAPPDATA%\OpenWSA`、注册开始菜单与 `.apk` 关联：
 
 ```powershell
-# 自动探测组件、检查/提权开启 WHP、部署到 %LOCALAPPDATA%\OpenWSA、注册开始菜单与 .apk 关联，
-# 并按本机 CPU / 内存 / Vulkan 显卡自动生成推荐配置
-.\tools\installer\install-openwsa.ps1
-
-# 源码仓库中尚未编译时可加 -AutoBuild；自定义镜像目录可传 -MediaDir
-.\tools\installer\install-openwsa.ps1 -AutoBuild -MediaDir <导出的镜像目录>
+.\install-openwsa.ps1                 # 发行包或源码仓库都可用
+.\install-openwsa.ps1 -AutoBuild      # 源码仓库中尚未编译时自动编译
 ```
 
-安装完成后，从开始菜单打开 **OpenWSA** 即可使用。首次启动图形化启动器时，若尚未存在 `%LOCALAPPDATA%\OpenWSA\settings.toml`，启动器也会自动按本机硬件生成推荐配置，并在概览页展示启动前就绪检查清单；缺少 WHP 或组件路径时可直接按弹窗引导一键处理。
+### 方式二：从源码构建与运行
 
-### 方式二：命令行直接运行与引导（不需要镜像）
-
-克隆之后先做两件事：编启动器，看本机是否满足条件。
+构建指南见 [docs/building.md](docs/building.md)：启动器几秒钟，客机代理需要 Android SDK/NDK，crosvm 需要拉上游源码并应用 [`vmm/crosvm`](vmm/crosvm/README.md) 的补丁栈，系统镜像需要一次 AOSP 同步与整包构建（云构建机每个变体约 2.5 小时）。只验证本机条件时不需要镜像：
 
 ```powershell
 git clone https://github.com/Xtopia5616/openWSA.git
 cd openWSA
 cargo build --workspace
-cargo run -p openwsa-launcher                       # 图形化启动器（等价于双击 openwsa.exe）
+cargo run -p openwsa-launcher                       # 图形化启动器
 cargo run -p openwsa-launcher -- setup --auto       # 首次使用引导：就绪检查 + 按硬件写入推荐配置
 cargo run -p openwsa-launcher -- setup --enable-whp # WHP 未开启时通过 UAC 一键启用
 cargo run -p openwsa-launcher -- doctor             # 只做环境探测

@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
 打包 OpenWSA 的 GitHub Release 分发压缩包（支持纯启动器包、VMM 组件包、系统镜像包与开箱即用整合包）。
 
@@ -28,7 +28,7 @@ if (-not $Version) {
     if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
         $Version = $Matches[1]
     } else {
-        $Version = '0.1.0'
+        $Version = '0.2.0'
     }
 }
 if (-not $OutDir) {
@@ -44,6 +44,10 @@ function Find-FirstFile {
     }
     return $null
 }
+
+# 与 crosvm.exe 同目录的运行时 DLL。crosvm 静态加载这些库，缺任一文件都会在没有提示的情况下退出，
+# 所以 VMM 运行时包与整合包必须把它同目录下的 DLL 一起发。
+$runtimeDlls = @('gfxstream_backend.dll', 'libslirp-0.dll', 'r8Brain.dll')
 
 function Test-OpenWsaMediaDir {
     param([string]$Dir)
@@ -161,6 +165,16 @@ if ($CrosvmExe) {
     if ($GfxstreamDll) {
         Copy-Item -Force -LiteralPath $GfxstreamDll -Destination (Join-Path $vmmStage 'gfxstream_backend.dll')
     }
+    $crosvmDir = Split-Path -Parent $CrosvmExe
+    foreach ($dll in $runtimeDlls) {
+        if ($dll -eq 'gfxstream_backend.dll') { continue }
+        $path = Join-Path $crosvmDir $dll
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            Copy-Item -Force -LiteralPath $path -Destination $vmmStage
+        } else {
+            throw "crosvm.exe 依赖 $dll，但它的目录 $crosvmDir 里没有；缺这个文件 crosvm 会静默退出。"
+        }
+    }
     $vmmZip = Join-Path $OutDir "OpenWSA-v$Version-win64-vmm-crosvm.zip"
     Compress-FolderZip $vmmStage $vmmZip
     $artifacts += $vmmZip
@@ -190,6 +204,15 @@ if ($CrosvmExe -and $MediaDir) {
     Copy-Item -Force -LiteralPath $CrosvmExe -Destination (Join-Path $bundleStage 'crosvm.exe')
     if ($GfxstreamDll) {
         Copy-Item -Force -LiteralPath $GfxstreamDll -Destination (Join-Path $bundleStage 'gfxstream_backend.dll')
+    }
+    foreach ($dll in $runtimeDlls) {
+        if ($dll -eq 'gfxstream_backend.dll') { continue }
+        $path = Join-Path (Split-Path -Parent $CrosvmExe) $dll
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            Copy-Item -Force -LiteralPath $path -Destination $bundleStage
+        } else {
+            throw "整合包缺少 crosvm 依赖的 $dll；缺这个文件 crosvm 会静默退出。"
+        }
     }
     $bundleMedia = Join-Path $bundleStage 'media'
     New-Item -ItemType Directory -Force -Path $bundleMedia | Out-Null
