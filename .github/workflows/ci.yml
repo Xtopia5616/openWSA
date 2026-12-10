@@ -70,12 +70,17 @@ jobs:
 
       - name: Check crosvm patch stack against pinned commit
         run: |
-          crosvm_dir=$(mktemp -d)
-          git init -q "$crosvm_dir"
-          git -C "$crosvm_dir" remote add origin https://chromium.googlesource.com/crosvm/crosvm
-          git -C "$crosvm_dir" fetch --depth 1 --filter=blob:none origin 573d0db04bf77a7ed439d03b2c5619004bffd1c4
-          git -C "$crosvm_dir" checkout -q FETCH_HEAD
+          # The .patch files are the source of truth; the checkout itself carries the
+          # stack already applied (that is how tools/m0/build-crosvm.ps1 leaves it), so
+          # an incremental patch such as 0031 would be reported as conflicting. Apply
+          # the files in order on top of a clean pinned tree instead.
+          base=$(mktemp -d)
+          git init -q "$base"
+          git -C "$base" remote add origin https://chromium.googlesource.com/crosvm/crosvm
+          git -C "$base" fetch --depth 1 --filter=blob:none origin 573d0db04bf77a7ed439d03b2c5619004bffd1c4
+          git -C "$base" checkout -q FETCH_HEAD
+          git -C "$base" clean -qfdx
           for patch in vmm/crosvm/*.patch; do
             echo "Checking $patch"
-            git -C "$crosvm_dir" apply --intent-to-add "$PWD/$patch"
+            git -C "$base" apply "$PWD/$patch"
           done
