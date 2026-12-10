@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        大多数启动与图形问题都与宿主机环境有关，请附上 `openwsa doctor` 的输出（也可在图形化启动器「环境诊断」页一键复制）。从源码构建时在仓库根目录运行 `cargo run -p openwsa-launcher -- doctor`，安装版运行 `%LOCALAPPDATA%\OpenWSA\openwsa.exe doctor`。
+        大多数启动与图形问题都与宿主机环境有关，请附上 `openwsa doctor` 的输出（也可在图形化启动器「环境诊断」页一键复制）。
   - type: textarea
     id: environment
     attributes:

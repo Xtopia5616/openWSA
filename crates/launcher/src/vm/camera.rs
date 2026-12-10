@@ -583,78 +583,6 @@ fn read_jpeg_frame<R: Read>(reader: &mut R, carry: &mut Vec<u8>) -> std::io::Res
     }
 }
 
-/// 从 `ffmpeg -list_options true -f dshow -i video=<设备>` 的输出里取采集模式。
-///
-/// 每行形如 `pixel_format=yuyv422  min s=1280x720 fps=15 max s=1280x720 fps=30`，
-/// 只取 `min s=WxH`（同一模式的最大值就是最小值，dshow 每个模式是固定尺寸）。
-fn parse_capture_modes(text: &str) -> Vec<(u32, u32)> {
-    let mut out: Vec<(u32, u32)> = Vec::new();
-    for line in text.lines() {
-        let Some(pos) = line.find("min s=") else {
-            continue;
-        };
-        let rest = &line[pos + "min s=".len()..];
-        let Some((w, h)) = rest.split_once('x') else {
-            continue;
-        };
-        let Ok(width) = w.trim().parse::<u32>() else {
-            continue;
-        };
-        let height = h
-            .split_whitespace()
-            .next()
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(0);
-        if width > 0 && height > 0 && !out.contains(&(width, height)) {
-            out.push((width, height));
-        }
-    }
-    out
-}
-
-/// 选 dshow 输入尺寸：优先精确命中，其次同宽高比里最接近的档位。
-///
-/// 返回 `None` 表示没有同比例的档位，此时不传 `-video_size`（用驱动默认模式），
-/// 由后面的 `force_original_aspect_ratio` 滤镜保证画面不变形。
-fn pick_capture_mode(modes: &[(u32, u32)], want: (u32, u32)) -> Option<(u32, u32)> {
-    if modes.is_empty() {
-        return None;
-    }
-    if modes.contains(&want) {
-        return Some(want);
-    }
-    let want_ar = want.0 as f64 / want.1 as f64;
-    let mut best: Option<((u32, u32), u64)> = None;
-    for &mode in modes {
-        let ar = mode.0 as f64 / mode.1 as f64;
-        if (ar - want_ar).abs() > 0.02 * want_ar {
-            continue;
-        }
-        let cost = u64::from(mode.0.abs_diff(want.0)) * 2 + u64::from(mode.1.abs_diff(want.1));
-        if best.is_none_or(|(_, c)| cost < c) {
-            best = Some((mode, cost));
-        }
-    }
-    best.map(|(mode, _)| mode)
-}
-
-/// 用 `-list_options` 问一次设备支持的采集模式；失败返回空表（退化为驱动默认模式）。
-fn probe_capture_modes(ffmpeg: &std::path::Path, device: &str) -> Vec<(u32, u32)> {
-    let exe = ffmpeg.to_path_buf();
-    let device = device.to_string();
-    let Ok(output) = Command::new(exe)
-        .args(["-hide_banner", "-list_options", "true", "-f", "dshow", "-i"])
-        .arg(format!("video={device}"))
-        .stdin(Stdio::null())
-        .output()
-    else {
-        return Vec::new();
-    };
-    let mut text = String::from_utf8_lossy(&output.stderr).into_owned();
-    text.push_str(&String::from_utf8_lossy(&output.stdout));
-    parse_capture_modes(&text)
-}
-
 /// 启动摄像头连续帧源（ffmpeg dshow → rawvideo YUYV 或 MJPEG 管道）。
 ///
 /// 返回时只保证进程已启动；用 [`CameraStreamHandle::wait_first_frame`] 等首帧。
@@ -680,43 +608,28 @@ pub fn start_camera_stream(cfg: &CameraStreamConfig) -> Result<CameraStreamHandl
                 .ok_or_else(|| "本机没有可用的摄像头".to_string())?
         }
     };
-    // 关键：裸 `scale=W:H` 会把不同宽高比的输入硬拉伸塞进目标尺寸。这台机器的
-    // `Integrated Camera` 实测有 800x800 / 1920x1080 / 1280x720 / 960x540 / 640x480 /
-    // 640x360 六个档位，dshow 默认档是 4:3 的 640x480 或 1:1 的 800x800，推到 16:9 的
-    // 1280x720 时人就被压扁/拉长——这就是客机里看到的“变形”。两步修：
-    //   1) 选与目标同宽高比、最接近的采集档位（`-video_size`），多数情况等于目标尺寸，
-    //      不做缩放；
-    //   2) 滤镜用 `force_original_aspect_ratio=decrease` + `pad` 兜底，任何输入都不会变形。
-    let input_mode = pick_capture_mode(
-        &probe_capture_modes(&ffmpeg, &device),
-        (cfg.width, cfg.height),
-    );
-    let scale = format!(
-        "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black",
-        w = cfg.width,
-        h = cfg.height
-    );
+    let scale = format!("scale={}:{}", cfg.width, cfg.height);
     let mut command = Command::new(&ffmpeg);
-    command.args([
-        "-hide_banner",
-        "-nostats",
-        "-loglevel",
-        "error",
-        "-f",
-        "dshow",
-    ]);
-    if let Some((in_w, in_h)) = input_mode {
-        command.args(["-video_size", &format!("{in_w}x{in_h}")]);
-    }
-    command.arg("-i").arg(format!("video={device}")).args([
-        "-vf",
-        &scale,
-        "-an",
-        "-sn",
-        "-dn",
-        "-r",
-        &cfg.fps.to_string(),
-    ]);
+    command
+        .args([
+            "-hide_banner",
+            "-nostats",
+            "-loglevel",
+            "error",
+            "-f",
+            "dshow",
+            "-i",
+        ])
+        .arg(format!("video={device}"))
+        .args([
+            "-vf",
+            &scale,
+            "-an",
+            "-sn",
+            "-dn",
+            "-r",
+            &cfg.fps.to_string(),
+        ]);
     match cfg.format {
         CameraFormat::Yuyv => {
             command.args(["-pix_fmt", "yuyv422", "-f", "rawvideo", "pipe:1"]);
@@ -785,38 +698,6 @@ mod tests {
         // 本机可能有摄像头也可能没有，但 Media Foundation 初始化与枚举必须安全返回而不崩溃。
         let res = enumerate_cameras();
         assert!(res.is_ok(), "enumerate_cameras failed: {:?}", res.err());
-    }
-
-    #[test]
-    fn parses_dshow_capture_modes() {
-        let text = "\
-[in#0 @ 0000]   pixel_format=yuyv422  min s=800x800 fps=15 max s=800x800 fps=30\n\
-[in#0 @ 0000]   pixel_format=nv12  min s=800x800 fps=15 max s=800x800 fps=30\n\
-[in#0 @ 0000]   pixel_format=yuyv422  min s=1280x720 fps=15 max s=1280x720 fps=30\n";
-        assert_eq!(parse_capture_modes(text), vec![(800, 800), (1280, 720)]);
-        assert!(parse_capture_modes("no modes here").is_empty());
-    }
-
-    #[test]
-    fn capture_mode_follows_the_requested_aspect_ratio() {
-        let modes = [
-            (800, 800),
-            (1920, 1080),
-            (1280, 720),
-            (960, 540),
-            (640, 480),
-            (640, 360),
-        ];
-        // 精确命中时不缩放。
-        assert_eq!(pick_capture_mode(&modes, (1280, 720)), Some((1280, 720)));
-        assert_eq!(pick_capture_mode(&modes, (1920, 1080)), Some((1920, 1080)));
-        // 同比例里挑最接近的宽度，而不是把 4:3 硬拉成 16:9。
-        assert_eq!(pick_capture_mode(&modes, (854, 480)), Some((960, 540)));
-        // 方形目标应命中 1:1 的 800x800。
-        assert_eq!(pick_capture_mode(&modes, (960, 960)), Some((800, 800)));
-        // 没有同比例档位：返回 None，交给 pad 滤镜兜底。
-        assert_eq!(pick_capture_mode(&[(640, 480)], (1280, 720)), None);
-        assert_eq!(pick_capture_mode(&[], (1280, 720)), None);
     }
 
     /// 测试用帧源：按 `Read` 语义从通道取帧，模拟摄像头 stdout 的节奏。

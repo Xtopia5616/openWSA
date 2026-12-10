@@ -558,19 +558,10 @@ class CameraBridgeCmdlineTests(unittest.TestCase):
         board = (IMAGE_DIR / "device/openwsa_x86_64/BoardConfig.mk").read_text(encoding="utf-8")
         cmdline = [line for line in board.splitlines()
                    if line.startswith("BOARD_KERNEL_CMDLINE") and "v4l2loopback" in line]
-        joined = "\n".join(cmdline)
-        for option in ("v4l2loopback.exclusive_caps=1", "v4l2loopback.video_nr=10",
-                       "v4l2loopback.max_buffers=4"):
-            self.assertIn(option, joined)
-        self.assertNotIn("card_label", joined)
-
-    def test_loopback_buffer_count_matches_the_external_camera_hal(self) -> None:
-        # `numVideoBuffers 4` in external_camera_config.xml; the module default of 2 makes
-        # VIDIOC_REQBUFS return 2 and the HAL fails the stream.
-        prep = (IMAGE_DIR / "prepare-whp.py").read_text(encoding="utf-8")
-        self.assertIn("v4l2loopback.max_buffers=4", prep)
-        script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
-        self.assertIn("v4l2loopback.max_buffers=4", script)
+        self.assertEqual(len(cmdline), 1, cmdline)
+        for option in ("v4l2loopback.exclusive_caps=1", "v4l2loopback.video_nr=10"):
+            self.assertIn(option, cmdline[0])
+        self.assertNotIn("card_label", cmdline[0])
 
     def test_prepare_whp_does_not_pass_the_unknown_parameter(self) -> None:
         prep = (IMAGE_DIR / "prepare-whp.py").read_text(encoding="utf-8")
@@ -579,19 +570,6 @@ class CameraBridgeCmdlineTests(unittest.TestCase):
     def test_preflight_rejects_a_regressed_card_label(self) -> None:
         script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
         self.assertIn("must not set v4l2loopback.card_label", script)
-
-    def test_loopback_dqbuf_no_longer_requires_a_userspace_mmap(self) -> None:
-        # The AOSP external camera HAL DQBUFs one frame right after STREAMON and only
-        # mmaps when it actually keeps a frame; the upstream MAPPED assertion turns that
-        # into -EINVAL and configureStreams fails ("DQBUF fails: Invalid argument").
-        # v4l2loopback is built from the kernel tree (kernel-dist/v4l2loopback.ko), so
-        # the fix lives in the virtual-device kernel patch, not in image/patches.
-        patch = (IMAGE_DIR / "kernel/virtual-device-openwsa-x86_64.patch").read_text(
-            encoding="utf-8")
-        self.assertIn("v4l2loopback/v4l2loopback.c", patch)
-        self.assertIn("dev->buffers[index].buffer.flags", patch)
-        self.assertIn("V4L2_BUF_FLAG_MAPPED", patch)
-        self.assertIn("-			return -EINVAL;", patch)
 
 
 class DesktopAppPruningTests(unittest.TestCase):
@@ -1080,22 +1058,6 @@ class FinalImageIntegrationTests(unittest.TestCase):
             self.assertGreater(h, prev_h)
             self.assertLess(fps, prev_fps)
             prev_w, prev_h, prev_fps = w, h, fps
-
-    def test_camera_hal_stops_reconfiguring_the_stream_for_every_frame(self) -> None:
-        # v4l2loopback has no V4L2_CAP_TIMEPERFRAME, so setV4l2FpsLocked() returned -EINVAL
-        # without recording the rate; processCaptureRequest() then saw
-        # requestFpsMax != mV4l2StreamingFps on every request and stopped/restarted the
-        # whole stream (S_FMT+REQBUFS+QBUF+STREAMON) before each frame. REQBUFS resets every
-        # buffer's bytesused to sizeimage, so the next DQBUF could return 4 bytes/pixel
-        # against the 3 bytes/pixel clamp and the session died.
-        patch = (
-            IMAGE_DIR
-            / "patches/hardware/interfaces/0001-camera-hal-producer-paced-fps-and-mjpeg-buffer.patch"
-        ).read_text(encoding="utf-8")
-        self.assertIn("ExternalCameraDeviceSession.cpp", patch)
-        self.assertIn("mV4l2StreamingFps = fps;", patch)
-        self.assertIn("ExternalCameraDeviceSession.h", patch)
-        self.assertIn("kMaxBytesPerPixel = 4", patch)
 
     def test_openwsa_rc_has_camera_sharefs_and_native_bridge_triggers(self) -> None:
         rc = (IMAGE_DIR / "device/openwsa_x86_64/openwsa.rc").read_text(encoding="utf-8")

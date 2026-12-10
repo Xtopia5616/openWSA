@@ -45,23 +45,3 @@ diff --git a/BUILD.bazel b/BUILD.bazel
      ],
      strip_prefix = strip_prefix.files_only(),
      visibility = ["//visibility:private"],
-
-diff --git a/v4l2loopback/v4l2loopback.c b/v4l2loopback/v4l2loopback.c
-index e5955ab..7c5729c 100644
---- a/v4l2loopback/v4l2loopback.c
-+++ b/v4l2loopback/v4l2loopback.c
-@@ -1856,8 +1856,13 @@ static int vidioc_dqbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
- 			  (long long)(opener->read_position - 1), index);
- 		if (!(dev->buffers[index].buffer.flags &
- 		      V4L2_BUF_FLAG_MAPPED)) {
-+			/* OpenWSA: AOSP 的外接摄像头 HAL 在 STREAMON 之后先
-+			 * DQBUF 一帧再看内容，mmap 发生在取到首帧之后，这里
-+			 * 把“还没映射”判成 -EINVAL 会让 configureStreams
-+			 * 必然失败（logcat 里是 configureV4l2StreamLocked:
-+			 * DQBUF fails: Invalid argument）。缓冲区由驱动自己
-+			 * 分配，未映射只是用户态暂时拿不到地址。 */
- 			dprintk("trying to return not mapped buf[%d]\n", index);
--			return -EINVAL;
- 		}
- 		unset_flags(&dev->buffers[index]);
- 		*buf = dev->buffers[index].buffer;

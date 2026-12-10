@@ -109,22 +109,6 @@ pub struct RunConfig {
     pub host_ime: bool,
     pub clipboard_enabled: bool,
     pub mic_capture: bool,
-    /// 启动探测成功后自动把宿主摄像头推成客机连续视频流（`--camera-auto`）。
-    ///
-    /// `/dev/video10` 是 `exclusive_caps=1` 的 v4l2loopback，没有生产者时客机相机应用
-    /// 看不到外接镜头，所以默认关闭、按需用 `openwsa camera stream` 打开；打开这个开关
-    /// 等于开机后立刻占用物理摄像头（指示灯常亮）。见
-    /// `docs/status/2026-12-09-camera-auto-and-mouse-pipe.md`。
-    pub camera_auto: bool,
-    /// `--camera-auto` 推流的分辨率（`--camera-auto-size`，默认 1280x720）。
-    ///
-    /// 这个值不只决定宿主 ffmpeg 的缩放：`/dev/video10` 是 v4l2loopback，生产者
-    /// `VIDIOC_S_FMT` 成多大，驱动 `VIDIOC_ENUM_FRAMESIZES` 就只报那一档（未协商格式时
-    /// 报连续范围，而外接摄像头 HAL 只处理 DISCRETE），客机相机应用能选的尺寸因此
-    /// 只有生产者这一个。默认 16:9：客机预览面是竖屏（`updatePreviewTransform` 518x1056），
-    /// 16:9 会被铺满整宽；1:1 的 960x960 反而让相机应用反复重开会话（2026-12-10 实测
-    /// Camera 110 打开 11 次 / closeCamera 45 次），所以默认回到 720p，960x960 仍可显式指定。
-    pub camera_auto_size: (u32, u32),
     /// 把 Windows 的 HTTP 代理同步给客机（默认关闭）。见 `bridge::PROXY_INFO`：
     /// 客机经 slirp 只能到达 `10.0.2.2`，宿主代理必须在该网关上可连，否则全局
     /// `http_proxy` 会让联机探测全部失败、网络停在“未验证”。
@@ -173,8 +157,6 @@ impl Default for RunConfig {
             host_ime: true,
             clipboard_enabled: true,
             mic_capture: true,
-            camera_auto: false,
-            camera_auto_size: (1280, 720),
             host_proxy: false,
             restore: None,
             fixed_memory: false,
@@ -571,16 +553,6 @@ pub fn build_kernel_cmdline(raw_cmdline: &str, quiet_serial: bool) -> String {
         tokens.push("loglevel=4");
     } else {
         tokens.push("earlycon=uart8250,io,0x3f8");
-    }
-    // v4l2loopback 的 `max_buffers` 默认是 2，`VIDIOC_REQBUFS(4)` 会被截成 2，而镜像里
-    // external camera HAL 的 `external_camera_config.xml` 是 `numVideoBuffers 4`，它会拿
-    // `bufReq.count != 4` 直接判失败（logcat：`VIDIOC_REQBUFS expected 4 buffers, got 2
-    // instead` → `V4L configuration failed!` → 相机应用报“未连接到相机”）。
-    // dlkm_loader 从内核命令行读 `module.param=value`，所以这里补上就够了，不用重打镜像；
-    // 与 BoardConfig.mk / prepare-whp.py 三处保持一致。
-    const LOOPBACK_BUFFERS: &str = "v4l2loopback.max_buffers=4";
-    if !tokens.contains(&LOOPBACK_BUFFERS) {
-        tokens.push(LOOPBACK_BUFFERS);
     }
     tokens.join(" ")
 }
@@ -1065,7 +1037,6 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
         );
         // 镜像身份（ADR-0025）：冻结版镜像在 STATUS_REPORT 里上报 `ro.openwsa.image.version`、
         // `ro.build.type` 与 `c2.openwsa.*` 解码组件；启动时打印一份，验收时不用再翻日志。
-        let mut guest_agent_version: u64 = 0;
         if let Ok(status) = commands::query_status(&command_pipe) {
             if !status.image_version.is_empty() {
                 println!("客机镜像版本：{}", status.image_version);
@@ -1079,7 +1050,7 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
             if status.agent_version > 0 {
                 println!("客机代理版本：v{}", status.agent_version);
             }
-            guest_agent_version = status.agent_version;
+            maybe_prompt_agent_upgrade(&command_pipe, status.agent_version, &stop_flag);
         }
         if cfg.dpi.is_some() || cfg.auto_dpi || cfg.preset != DisplayPreset::Legacy {
             // DPI 走代理命令通道：写 Settings.Secure.DISPLAY_DENSITY_FORCED（与 wm density 等价）。
@@ -1094,21 +1065,6 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
                 Err(err) => eprintln!("openwsa：动态 DPI 下发失败：{err}"),
             }
         }
-        // 相机：镜像里的外接镜头是 `exclusive_caps=1` 的 v4l2loopback，只有宿主推流之后
-        // 才呈现为采集设备。默认按需（`openwsa camera stream`），`--camera-auto` 在启动
-        // 完成后立刻打开，代价是物理摄像头指示灯常亮。
-        if cfg.camera_auto {
-            let (cam_w, cam_h) = cfg.camera_auto_size;
-            auto_start_camera_stream(&command_pipe, &stop_flag, (cam_w, cam_h));
-        } else {
-            eprintln!(
-                "openwsa：宿主摄像头未提供（未开启 --camera-auto）；客机相机应用看不到外接镜头时，\
-                 先在宿主执行 `openwsa camera stream --format mjpg --size 1280x720`"
-            );
-        }
-        // 代理升级询问放到最后：它会阻塞等 stdin，而启动完成时焦点通常在客机窗口上，
-        // 实测停在 [y/N] 把后面的 DPI 与相机一起卡住（2026-12-09 16:33 那次）。
-        maybe_prompt_agent_upgrade(&command_pipe, guest_agent_version, &stop_flag);
     }
 
     if let Some(secs) = boot_seconds {
@@ -1205,100 +1161,12 @@ fn run_inner(cfg: RunConfig) -> Result<ExitCode, String> {
     Ok(final_exit)
 }
 
-/// 启动探测完成后自动打开宿主摄像头视频流（`--camera-auto`）。
-///
-/// 时序：`CAMERA_STREAM_START` 让客机代理打开 `/dev/video10` 并启动写帧线程，代理写完
-/// 首帧才置 `sys.openwsa.camera.stream=1`，`openwsa.rc` 再重启
-/// `vendor.camera.provider-ext` 让 Camera2 枚举到设备。命令应答只代表写帧线程起来了，
-/// 所以还要给首帧 + provider 重启留时间（3 秒）才认为摄像头可用。
-///
-/// 失败只打日志，不影响 VM 本身：物理摄像头不存在、被别的程序占用或驱动不支持 MJPEG
-/// 时客机侧会回到“没有外接镜头”，用户仍可手动 `openwsa camera stream`。
-///
-/// `size` 同时是宿主 ffmpeg 的输出尺寸和客机能看到的唯一尺寸：`/dev/video10` 是
-/// v4l2loopback，生产者 `VIDIOC_S_FMT` 成什么，驱动 `VIDIOC_ENUM_FRAMESIZES` 就只报
-/// 那一档（未协商时给的是 CONTINUOUS 范围，而外接摄像头 HAL 只认 DISCRETE），
-/// 所以客机相机应用的分辨率完全由这里决定。
-fn auto_start_camera_stream(command_pipe: &str, stop: &AtomicBool, size: (u32, u32)) {
-    // 客机 Camera2 只认 MJPEG/Z16，必须用 `mjpg`。
-    //
-    // 默认 1280x720（16:9）：宿主摄像头原生档，ffmpeg 不缩放；客机预览面是竖屏，
-    // 16:9 铺满整宽且相机应用不会反复重开会话。1:1 的 960x960 仍是可选项，但实测会让
-    // 应用每秒重开一次会话（`closeCamera` 45 次/50 秒）。
-    let (width, height) = size;
-    const FPS: u32 = 30;
-    // 首帧写入 loopback + provider 重启的观察窗口。
-    const READY_DELAY: Duration = Duration::from_secs(3);
-    let req = format!(
-        "{{\"op\":\"CAMERA_STREAM_START\",\"width\":{width},\"height\":{height},\"fps\":{FPS},\"format\":\"mjpg\",\"source\":\"host\"}}"
-    );
-    // 串口回退的开机路径（agent 还没连上命令管道）会让第一次请求报 broken pipe：
-    // 等 20 秒，每 2 秒重试一次，只打一条等待提示。
-    let mut reply = None;
-    for attempt in 1..=10u32 {
-        match commands::send_request(command_pipe, &req) {
-            Ok(r) => {
-                reply = Some(r);
-                break;
-            }
-            Err(err) if attempt < 10 => {
-                if attempt == 1 {
-                    eprintln!(
-                        "openwsa：自动开启摄像头：命令通道未就绪（{err}），等待客机代理连上…"
-                    );
-                }
-                thread::sleep(Duration::from_secs(2));
-            }
-            Err(err) => {
-                eprintln!("openwsa：自动开启摄像头失败（命令通道）：{err}");
-                return;
-            }
-        }
-    }
-    let Some(reply) = reply else {
-        return;
-    };
-    if bridge::extract_json_bool(&reply, "ok") == Some(false) {
-        let err = bridge::extract_json_string(&reply, "error")
-            .unwrap_or_else(|| reply.trim().to_string());
-        eprintln!("openwsa：自动开启摄像头失败（宿主采集）：{err}");
-        return;
-    }
-    let Some(id) = bridge::extract_json_u64(&reply, "command_id") else {
-        eprintln!(
-            "openwsa：自动开启摄像头失败：客机应答缺少 command_id（{}）",
-            reply.trim()
-        );
-        return;
-    };
-    if let Err(err) =
-        commands::wait_for_command_result(command_pipe, id, Duration::from_secs(20), stop)
-    {
-        eprintln!("openwsa：自动开启摄像头失败（客机未确认）：{err}");
-        return;
-    }
-    thread::sleep(READY_DELAY);
-    println!(
-        "openwsa：已自动开启宿主摄像头流（{width}x{height}@{FPS} mjpg），客机相机应用可直接使用"
-    );
-}
-
 fn maybe_prompt_agent_upgrade(command_pipe: &str, guest_version: u64, stop: &AtomicBool) {
     use std::io::{IsTerminal, Write};
 
     let Some(bundled) = apps::detect_bundled_agent() else {
         return;
     };
-    if guest_version == 0 {
-        // 客机代理还没上报版本（串口回退的开机路径会在代理连上之前就报“启动完成”，
-        // 老代理也不报这个字段）。此时不能判断新旧，误报会卡在 [y/N] 上——而启动完成时
-        // 焦点通常在客机窗口里，[y/N] 根本打不进去。
-        println!(
-            "openwsa：客机代理版本尚未上报，跳过升级询问（需要时执行 `openwsa install \"{}\"`）",
-            bundled.apk_path.display()
-        );
-        return;
-    }
     if bundled.version_code <= guest_version {
         return;
     }
@@ -1312,7 +1180,7 @@ fn maybe_prompt_agent_upgrade(command_pipe: &str, guest_version: u64, stop: &Ato
         return;
     }
     print!(
-        "检测到新版客机代理 v{}（客机当前 v{}），是否立即安装升级？[y/N]（直接回车跳过；请先把焦点切回本终端） ",
+        "检测到新版客机代理 v{}（客机当前 v{}），是否立即安装升级？[y/N] ",
         bundled.version_code, guest_version
     );
     let _ = std::io::stdout().flush();
@@ -2087,27 +1955,6 @@ mod tests {
 
         let verbose = build_kernel_cmdline(raw, false);
         assert!(verbose.contains("console=ttyS0 earlycon=uart8250,io,0x3f8"));
-    }
-
-    #[test]
-    fn kernel_cmdline_always_allows_four_loopback_buffers() {
-        // 外接摄像头 HAL 要 numVideoBuffers=4；模块默认 max_buffers=2 会让 REQBUFS 只回 2 个。
-        let media = "printk.devkmsg=on v4l2loopback.exclusive_caps=1 v4l2loopback.video_nr=10";
-        let cmdline = build_kernel_cmdline(media, false);
-        assert_eq!(
-            cmdline.matches("v4l2loopback.max_buffers=4").count(),
-            1,
-            "{cmdline}"
-        );
-        // 已经带上的媒体不再重复追加。
-        let with_param =
-            "v4l2loopback.exclusive_caps=1 v4l2loopback.video_nr=10 v4l2loopback.max_buffers=4";
-        let cmdline = build_kernel_cmdline(with_param, false);
-        assert_eq!(
-            cmdline.matches("v4l2loopback.max_buffers=4").count(),
-            1,
-            "{cmdline}"
-        );
     }
 
     fn temp_run_dir(name: &str) -> PathBuf {

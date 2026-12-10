@@ -904,7 +904,11 @@ fn json_unescape(raw: &str) -> String {
 }
 
 pub(crate) fn extract_json_string(line: &str, key: &str) -> Option<String> {
-    let val = json_val_after_key(line, key)?;
+    let pat = format!("\"{key}\"");
+    let pos = line.find(&pat)?;
+    let after_key = &line[pos + pat.len()..];
+    let colon = after_key.find(':')?;
+    let val = after_key[colon + 1..].trim_start();
     if !val.starts_with('"') {
         return None;
     }
@@ -928,29 +932,12 @@ pub(crate) fn extract_json_string(line: &str, key: &str) -> Option<String> {
     Some(json_unescape(&val[1..end]))
 }
 
-/// 在 JSON 行里定位 `"key":` 的值起点（跳过空白）。
-///
-/// 必须只认“真正的对象键”：`"axis":"y"` 里那个 `"y"` 是**值**，早先的实现用
-/// `line.find("\"y\"")` 会先命中它，于是鼠标滚轮的 `"y":917` 被解析成紧随其后的
-/// `"delta":-120`（取不到数字就返回 0）。表现就是 `mouse.log` 里滚轮坐标恒为 0/120，
-/// 客机把滚动注入到屏幕顶端，列表不动。判定规则：键前后只允许空白，键之前必须是 `{`
-/// 或 `,`。
 fn json_val_after_key<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let pat = format!("\"{key}\"");
-    let mut from = 0;
-    while let Some(rel) = line[from..].find(&pat) {
-        let pos = from + rel;
-        let after_key = &line[pos + pat.len()..];
-        let colon = after_key.find(':')?;
-        if after_key[..colon].trim().is_empty() {
-            let before = line[..pos].trim_end();
-            if before.ends_with('{') || before.ends_with(',') {
-                return Some(after_key[colon + 1..].trim_start());
-            }
-        }
-        from = pos + pat.len();
-    }
-    None
+    let pos = line.find(&pat)?;
+    let after_key = &line[pos + pat.len()..];
+    let colon = after_key.find(':')?;
+    Some(after_key[colon + 1..].trim_start())
 }
 
 pub(crate) fn extract_json_u64(line: &str, key: &str) -> Option<u64> {
@@ -969,7 +956,11 @@ pub(super) fn extract_json_f64(line: &str, key: &str) -> Option<f64> {
 }
 
 pub(crate) fn extract_json_bool(line: &str, key: &str) -> Option<bool> {
-    let val = json_val_after_key(line, key)?;
+    let pat = format!("\"{key}\"");
+    let pos = line.find(&pat)?;
+    let after_key = &line[pos + pat.len()..];
+    let colon = after_key.find(':')?;
+    let val = after_key[colon + 1..].trim_start();
     if val.starts_with("true") {
         Some(true)
     } else if val.starts_with("false") {
@@ -2725,28 +2716,6 @@ mod tests {
         assert!(reply.contains("\"button\":2,\"buttons\":2"), "{reply}");
         assert!(reply.contains("\"kind\":\"wheel\""), "{reply}");
         assert!(reply.contains("\"delta\":120"), "{reply}");
-    }
-
-    #[test]
-    fn wheel_axis_does_not_steal_the_y_coordinate() {
-        // `"axis":"y"` 里的 `"y"` 是值不是键；解析 y 必须拿到真正的坐标，否则滚轮会被
-        // 注入到屏幕顶端（y=0），列表不动。
-        let line = "{\"type\":\"mouse_wheel\",\"axis\":\"y\",\"delta\":-120,\"x\":371,\"y\":917}\n";
-        assert_eq!(extract_json_u64(line, "x"), Some(371));
-        assert_eq!(extract_json_u64(line, "y"), Some(917));
-        assert_eq!(extract_json_string(line, "axis").as_deref(), Some("y"));
-
-        let state = Mutex::new(BridgeState::default());
-        let env = BridgeEnv::for_tests(false).with_display0_input(true);
-        handle_mouse_bridge_line(line, &state, &env);
-        let reply = handle_control_request("{\"op\":\"EVENT_POLL\",\"wait_ms\":0}\n", &state, &env);
-        assert!(reply.contains("\"kind\":\"wheel\""), "{reply}");
-        assert!(reply.contains("\"x\":371,\"y\":917"), "{reply}");
-
-        // 带空格的 JSON 仍按对象键解析。
-        let spaced = "{\"op\": \"STATUS\", \"ok\": true, \"display_count\": 2}";
-        assert_eq!(extract_json_u64(spaced, "display_count"), Some(2));
-        assert_eq!(extract_json_bool(spaced, "ok"), Some(true));
     }
 
     #[test]

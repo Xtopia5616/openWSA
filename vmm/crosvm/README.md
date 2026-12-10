@@ -20,40 +20,6 @@ OpenWSA 的 crosvm Windows 分支说明。源码在独立仓库，许可证 BSD-
 `overlay.img` / `persistent_composite.img` 是 composite disk 描述符，必须显式
 打开。
 
-### 带 GPU 的构建（gfxstream）
-
-窗口与 GPU 需要 gfxstream 后端，`build-crosvm.ps1` 只有在传入
-`-GfxstreamLibDir` 时才打开 `gfxstream,gfxstream_display`。后端要从源码编一次：
-
-```powershell
-# 1) 取固定提交（b8537e6d4db20caaa581d769a8543bddb377a30b）
-git clone https://github.com/google/gfxstream .m1/src/gfxstream
-git -C .m1/src/gfxstream checkout --detach b8537e6d4db20caaa581d769a8543bddb377a30b
-
-# 2) 打 Windows 补丁（tools/m1/gfxstream-win-string-log.patch），然后用
-#    vcvars64 的 MSVC 环境 + clang-cl + ninja 编（Ninja 在 VS 的
-#    Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja 下）
-cmake -S .m1/src/gfxstream -B .m1/gfxstream-clang21 -G Ninja `
-  -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
-  -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-DWIN32_LEAN_AND_MEAN `
-  -DCMAKE_CXX_FLAGS=-DWIN32_LEAN_AND_MEAN
-cmake --build .m1/gfxstream-clang21
-
-# 3) 用产出的导入库重编 crosvm；产物落在 .m1/crosvm
-tools/m0/build-crosvm.ps1 -GfxstreamLibDir .m1/gfxstream-clang21/host
-
-# 4) 运行时必须让 gfxstream_backend.dll 在 PATH 里，否则 crosvm 起不来
-$env:PATH = "$PWD\.m1\gfxstream-clang21;$env:PATH"
-```
-
-两个坑：
-
-- cargo 的 build script 把临时目录建在 `$TMP` 下，仓外目录在受控环境里会报
-  `os error 5 拒绝访问`，表现为 proto 阶段随机失败。`build-crosvm.ps1` 已把
-  `TMP`/`TEMP` 指到仓内 `.m0/tmp`，脚本外部手工跑 cargo 时也要照做。
-- 缺 `gfxstream_backend.dll` 时 crosvm 的退出码是 `0xC0000135`（找不到 DLL），
-  与镜像无关；先查 PATH 再查镜像。
-
 ## 补丁
 
 | 补丁 | 原因 |

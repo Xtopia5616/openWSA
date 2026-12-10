@@ -35,26 +35,6 @@ cargo run -p openwsa-launcher -- doctor
 - `windows-latest`：执行格式化检查、Clippy、测试、构建与 `doctor` 冒烟运行，按 `rust-toolchain.toml` 安装固定版本工具链。
 - `ubuntu-latest`：对 `image/*.sh` 运行 `bash -n` 与 `shellcheck -x`，运行 `image/tests/` 下的 Python 单元测试，并对固定上游提交（`573d0db04bf77a7ed439d03b2c5619004bffd1c4`）的 crosvm 顺序验证 `vmm/crosvm/*.patch` 应用无冲突，防止脚本与补丁随提交腐化。
 
-## 客机代理与探针 APK
-
-`guest/` 与 `tools/dev/` 下的 APK 都由仓库里的 PowerShell 脚本现编，需要的工具是 Android SDK（`build-tools/37.0.0`、`platforms/android-37`）、NDK 与 JDK（默认取 Android Studio 自带的 JBR）。构建产物全部写在各自的 `build/` 目录，不入库。
-
-```powershell
-# 客机代理：产出 guest/agent/build/openwsa-agent.apk 与 stage --agent 预编译包
-pwsh guest/agent/build-agent.ps1
-
-# 验收与诊断用的探针、测试应用
-pwsh tools/dev/e2e-probe/build-e2e-probe.ps1
-pwsh tools/dev/saf-probe/build-saf-probe.ps1
-pwsh tools/dev/sig-probe/build-sig-probe.ps1
-pwsh guest/videotest/build-videotest.ps1
-pwsh guest/audiotest/build-audiotest.ps1
-```
-
-`build-agent.ps1` 用 AOSP 公开的 `test-keys`（[`tools/dev/android-test-keys`](../tools/dev/android-test-keys/NOTICE.md)）签名，因为镜像也是用这组密钥构建的，只有同一密钥签出的代理才能通过 `APK_INSTALL` 覆盖系统分区里的副本；`-DebugSign` 改用本地 debug 密钥。`debug.keystore` 在 `build/` 下首次使用时自动生成，删掉 `build/` 不会破坏后续构建。
-
-代理 APK 与预编译包同时是启动器与镜像构建的输入：启动器按 `guest/agent/build/openwsa-agent.apk` 判断是否要提示升级客机代理，`image/aosp17.sh stage --agent` 与 `tools/cloud/final-build.sh` 都要预编译包目录。首次 clone 后先跑上面第一条命令，再做其他构建。
-
 ## 系统镜像（M2）
 
 客机内核与系统镜像分开构建。内核用 `image/kernel.sh` 按官方内核的源码清单以 Kleaf 编译，构建机按 Linux x86_64、16 个以上逻辑 CPU、32 GB 内存与 150 GB 可用磁盘估算；日常直接跑 `preflight` + `build ... openwsa`，无需每次先编 `stock`。系统镜像用 `image/aosp17.sh` 从固定版本的 AOSP 17 源码构建基线及 `openwsa_x86_64` 产品，构建机按 64 GB 内存与 400 GB 可用磁盘准备（双变体封版构建按 600 GB），云端建机、同步与收尾见 [云构建机工具](../tools/cloud/README.md)；同步前脚本会强制校验最低可用磁盘，`stage` 采用校验后增量同步以保留未改动文件时间戳（并支持 `--digitalis` 与 `--agent` 解耦预编译包暂存），构建前先用 `preflight`（完整源码树可加 `--soong` 跑 `m nothing`）校验 `lunch` 变量、内核命令行、已暂存拷贝文件与第一阶段模块列表，支持 `--patches` 在干净检出基础上临时应用与复位 AOSP 项目补丁，增量重编镜像时可设置 `OPENWSA_SKIP_HOST_PACKAGE=1` 复用已有 host 包及 `OPENWSA_CCACHE=1` 启用宿主 `ccache`。构建命令、产物和 Windows 启动验收见 [系统镜像构建](../image/README.md)。
@@ -73,7 +53,7 @@ M0 与 M1 使用 Google 预编译的 Cuttlefish 镜像，不需要先搭建构�
 
 注意：
 
-- `vmm/crosvm/` 存放 M0 以来积累的补丁栈（现为 28 个编号补丁，编号到 `0030`，中间有空号），CI 对固定的上游提交 `573d0db0` 逐个校验能否应用。
+- 当前 `vmm/crosvm/` 存放了 M0–M1 积累的 18 个补丁文件，M3 将收敛为独立 fork 仓库上的主题提交栈，避免多个显示补丁叠加修改同一文件引发冲突。
 - 实验阶段的 `-Sandbox` 构建（补丁 `0019`）因链接 Chromium 预编译 `libsandbox.lib` 而依赖机器上的 MSVC 调试版 UCRT（`ucrtbased.dll`），仅限装有 Windows SDK 的开发机使用；M4 发版前将移除该调试运行时依赖（[ADR-0017](adr/0017-vmm-sandbox-performance.md)）。
 - 现已由 `openwsa` 原生启动器（`openwsa run` / `openwsa` 图形界面）直接接管 VM 进程编排，不再要求用户机器安装 PowerShell 7 或 Python 3；`vmm/crosvm/run-direct.ps1` 仅保留用于早期实验复现。
 

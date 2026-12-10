@@ -24,8 +24,7 @@ pub const DISPLAY_OPTIONS: &[&str] = &["phone", "compact", "highres", "legacy"];
 pub const GPU_OPTIONS: &[&str] = &["gfxstream-guest-angle", "2d"];
 pub const WIN_MODE_OPTIONS: &[&str] = &["single", "multi"];
 pub const FPS_OPTIONS: &[u32] = &[30, 60, 90, 120, 144, 240];
-pub const CAMERA_SIZE_OPTIONS: &[&str] = &["1280x720", "960x960", "1920x1080", "640x480"];
-pub const CAMERA_FPS_OPTIONS: &[u32] = &[15, 30, 60];
+pub const CAMERA_SIZE_OPTIONS: &[&str] = &["640x480", "1280x720", "1920x1080"];
 
 /// 渲染当前激活页面。
 pub fn render_active_page(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
@@ -68,8 +67,13 @@ fn render_dashboard(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
             // ---- 卡片 1：实例控制 ----
             card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                // 页面标题栏右上角已经常驻同一枚运行状态徽章，这里不再重复。
-                section_title(ui, p, "实例控制");
+                ui.horizontal(|ui| {
+                    section_title(ui, p, "实例控制");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (fg, bg) = vm_state_colors(app.vm_state, p);
+                        status_pill(ui, fg, bg, app.vm_state.label());
+                    });
+                });
 
                 // 当前生效配置摘要标签
                 let s = &app.settings;
@@ -101,8 +105,6 @@ fn render_dashboard(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
                 let is_active = app.vm_state != VmRunState::Stopped || app.snapshot.connected;
                 let can_stop = matches!(app.vm_state, VmRunState::Running | VmRunState::Starting)
                     || app.snapshot.connected;
-                // 命令管道要等客机代理连上才可用；启动中或已停止时按钮置灰，避免必然失败的调用。
-                let guest_ready = app.vm_state == VmRunState::Running || app.snapshot.connected;
 
                 ui.horizontal_wrapped(|ui| {
                     if primary_button(ui, p, "启动 OpenWSA", !is_active).clicked() {
@@ -114,11 +116,7 @@ fn render_dashboard(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
                     if danger_button(ui, p, "强制结束", has_managed).clicked() {
                         app.backend.force_kill_vm();
                     }
-                    if ui
-                        .add_enabled(guest_ready, Button::new("前置系统窗口"))
-                        .on_disabled_hover_text("需要先启动 OpenWSA 实例")
-                        .clicked()
-                    {
+                    if ui.button("前置系统窗口").clicked() {
                         let mut args = vec!["focus".into()];
                         app.append_log_dir_arg(&mut args);
                         app.backend.run_cli_async("前置系统窗口", args, None);
@@ -144,38 +142,19 @@ fn render_dashboard(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
                     });
                 });
 
-                // 快捷操作里的四项都要走客机命令管道，实例未就绪时置灰并给出原因。
-                let guest_ready = app.vm_state == VmRunState::Running || app.snapshot.connected;
-                let guest_hint = "需要先启动 OpenWSA 实例并等待启动完成";
-
                 ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(guest_ready, Button::new("安装 APK..."))
-                        .on_disabled_hover_text(guest_hint)
-                        .clicked()
-                    {
+                    if ui.button("安装 APK...").clicked() {
                         app.action_browse_and_install_apk();
                     }
-                    if ui
-                        .add_enabled(guest_ready, Button::new("同步开始菜单快捷方式"))
-                        .on_disabled_hover_text(guest_hint)
-                        .clicked()
-                    {
+                    if ui.button("同步开始菜单快捷方式").clicked() {
                         app.action_sync_shortcuts();
                     }
-                    if ui
-                        .add_enabled(guest_ready, Button::new("内存气球统计"))
-                        .on_disabled_hover_text(guest_hint)
-                        .clicked()
-                    {
+                    if ui.button("内存气球统计").clicked() {
                         let mut args = vec!["balloon".into(), "stats".into()];
                         app.append_log_dir_arg(&mut args);
                         app.backend.run_cli_async("查询内存气球统计", args, None);
                     }
-                    if ui
-                        .add_enabled(guest_ready, Button::new("保存快照..."))
-                        .on_disabled_hover_text(guest_hint)
-                        .clicked()
+                    if ui.button("保存快照...").clicked()
                         && let Some(dir) = rfd::FileDialog::new()
                             .set_title("选择保存快照的目标目录")
                             .pick_folder()
@@ -195,14 +174,8 @@ fn render_dashboard(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
             let wide = ui.available_width() >= 760.0;
             if wide {
                 ui.columns(2, |cols| {
-                    // `ui.columns` 生成的列使用带 `cross_justify` 的纵向布局，多行中文会被
-                    // egui 拉成两端对齐（字距稀疏）。这里换回普通纵向布局，说明文字正常折行。
-                    cols[0].with_layout(Layout::top_down(Align::LEFT), |ui| {
-                        render_dashboard_status_card(app, ui, p);
-                    });
-                    cols[1].with_layout(Layout::top_down(Align::LEFT), |ui| {
-                        render_dashboard_env_card(app, ui, p);
-                    });
+                    render_dashboard_status_card(app, &mut cols[0], p);
+                    render_dashboard_env_card(app, &mut cols[1], p);
                 });
             } else {
                 render_dashboard_status_card(app, ui, p);
@@ -1004,27 +977,14 @@ fn render_apps(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
             {
                 app.app_search.clear();
             }
-            let guest_ready = app.vm_state == VmRunState::Running || app.snapshot.connected;
-            let guest_hint = "需要先启动 OpenWSA 实例并等待启动完成";
-            if ui
-                .add_enabled(guest_ready, Button::new("刷新列表"))
-                .on_disabled_hover_text(guest_hint)
-                .clicked()
-            {
+            if ui.button("刷新列表").clicked() {
                 app.set_status_bar("正在拉取客机应用列表...");
                 app.backend.refresh_apps(app.effective_log_dir());
             }
-            if primary_button(ui, p, "安装 APK...", guest_ready)
-                .on_disabled_hover_text(guest_hint)
-                .clicked()
-            {
+            if primary_button(ui, p, "安装 APK...", true).clicked() {
                 app.action_browse_and_install_apk();
             }
-            if ui
-                .add_enabled(guest_ready, Button::new("同步快捷方式"))
-                .on_disabled_hover_text(guest_hint)
-                .clicked()
-            {
+            if ui.button("同步快捷方式").clicked() {
                 app.action_sync_shortcuts();
             }
         });
@@ -1047,11 +1007,9 @@ fn render_apps(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
 
     let mut double_clicked_pkg: Option<String> = None;
 
-    // 列表主卡片（占满中间剩余高度）。
-    // 预留量 = 列表卡片的上下内边距 28 + 卡片间距 10 + 底部操作卡片（按钮 30 + 内边距 28）。
-    // 原先的 76 少算了卡片自身的内边距，底部按钮会被状态栏遮住一半。
-    let bottom_bar_reserve = 100.0;
-    let list_height = (ui.available_height() - bottom_bar_reserve).max(160.0);
+    // 列表主卡片（占满中间剩余高度）
+    let bottom_bar_reserve = 76.0;
+    let list_height = (ui.available_height() - bottom_bar_reserve).max(180.0);
 
     card_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1081,13 +1039,10 @@ fn render_apps(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
         if filtered.is_empty() {
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
-                let guest_ready = app.vm_state == VmRunState::Running || app.snapshot.connected;
-                let msg = if !app.all_apps.is_empty() {
-                    "没有匹配当前搜索条件的应用。"
-                } else if guest_ready {
-                    "尚未取到应用列表。点击「刷新列表」重试，或确认客机代理已连上。"
-                } else {
+                let msg = if app.all_apps.is_empty() {
                     "暂无应用列表。请先启动 OpenWSA 实例，然后点击「刷新列表」。"
+                } else {
+                    "没有匹配当前搜索条件的应用。"
                 };
                 ui.label(RichText::new(msg).color(p.text_secondary));
             });
@@ -1214,14 +1169,9 @@ fn render_apps(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
 fn render_settings(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
     let dirty = app.settings_draft != app.settings;
 
-    // 底部保存栏常驻可见：原先它排在四张卡片之后，窗口默认高度下要滚到底才能保存，
-    // 「存在未保存的修改」提示也跟着一起被藏起来。滚动区先让出这一栏的高度。
-    let footer_h = 72.0;
-    let scroll_h = (ui.available_height() - footer_h).max(160.0);
-
+    // 顶部保存提示条（若有未保存改动）
     ScrollArea::vertical()
         .id_salt("scroll_settings")
-        .max_height(scroll_h)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 12.0;
@@ -1472,92 +1422,33 @@ fn render_settings(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
                     cols[1].checkbox(&mut s.keep_running, "启动后保持运行");
 
                     cols[2].checkbox(&mut s.mic_capture, "麦克风音频采集");
-                    cols[2].checkbox(&mut s.camera_auto, "启动时自动开启摄像头");
                     cols[2].checkbox(&mut s.enable_sandbox, "启用 VMM 进程沙箱");
                     cols[2].checkbox(&mut s.game_mode, "游戏模式 (高优先级)");
                     cols[2].checkbox(&mut s.minimize_to_tray, "关闭窗口最小化到托盘");
                 });
-                ui.label(
-                    RichText::new(
-                        "「启动时自动开启摄像头」会让物理摄像头指示灯常亮：开机即把宿主摄像头推成客机视频流；\
-                         关闭时客机相机应用需要先在「摄像头桥接」里点「启动视频流」（或执行 openwsa camera stream）。",
-                    )
-                    .color(p.text_secondary)
-                    .small(),
-                );
-                if s.camera_auto {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("推流分辨率：").color(p.text_secondary));
-                        let cur = s.camera_auto_size.clone();
-                        ComboBox::from_id_salt("cmb_camera_auto_size")
-                            .width(120.0)
-                            .selected_text(if cur.is_empty() {
-                                "1280x720".to_string()
-                            } else {
-                                cur.clone()
-                            })
-                            .show_ui(ui, |ui| {
-                                for opt in CAMERA_SIZE_OPTIONS {
-                                    ui.selectable_value(
-                                        &mut s.camera_auto_size,
-                                        opt.to_string(),
-                                        *opt,
-                                    );
-                                }
-                            });
-                        ui.label(
-                            RichText::new(
-                                "外接摄像头 HAL 只报生产者写帧的那一档：这里选多大，客机相机应用就只有多大。\
-                                 1280x720 是 16:9，客机预览会铺满整宽（默认）；960x960 是 1:1，\
-                                 实测会让相机应用反复重开会话，不建议日常用；1920x1080 更清晰但更吃解码；\
-                                 640x480 是 4:3。帧率上限都受宿主采集限制（约 12–15 fps）。",
-                            )
-                            .color(p.text_secondary)
-                            .small(),
-                        );
-                    });
-                }
             });
 
-        });
-
-    ui.add_space(8.0);
-    render_settings_action_bar(app, ui, p, dirty);
-}
-
-/// 设置页常驻底部操作栏：保存、推荐、恢复默认，以及「存在未保存修改」提醒。
-fn render_settings_action_bar(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette, dirty: bool) {
-    card_frame(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            let save_clicked = primary_button(ui, p, "保存配置", true)
-                .on_hover_text("写入 %LOCALAPPDATA%\\OpenWSA\\settings.toml（快捷键 Ctrl+S）")
-                .clicked();
-            let ctrl_s = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
-            if save_clicked || ctrl_s {
-                app.action_save_settings();
-            }
-            if ui
-                .button("自动推荐配置")
-                .on_hover_text("按本机 CPU、内存与硬件 Vulkan 能力重新生成推荐值（需再点保存）")
-                .clicked()
-            {
-                app.action_autoconfig_settings();
-            }
-            if ui
-                .button("恢复默认")
-                .on_hover_text("立即以默认值覆盖当前配置并写入磁盘")
-                .clicked()
-            {
-                app.action_reset_settings();
-            }
-            if dirty {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    status_pill(ui, p.warning, p.warning_bg, "存在未保存的修改");
+            // ---- 4. 操作按钮栏 ----
+            card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    if primary_button(ui, p, "保存配置", true).clicked() {
+                        app.action_save_settings();
+                    }
+                    if ui.button("自动推荐配置").clicked() {
+                        app.action_autoconfig_settings();
+                    }
+                    if ui.button("恢复默认").clicked() {
+                        app.action_reset_settings();
+                    }
+                    if dirty {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            status_pill(ui, p.warning, p.warning_bg, "存在未保存的修改");
+                        });
+                    }
                 });
-            }
+            });
         });
-    });
 }
 
 enum PathPickMode<'a> {
@@ -1606,33 +1497,11 @@ fn path_picker_row(
 // ----------------------------------------------------------------------------
 
 fn render_devices(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
-    let guest_ready = app.vm_state == VmRunState::Running || app.snapshot.connected;
-    let guest_hint = "需要先启动 OpenWSA 实例并等待启动完成";
-
     ScrollArea::vertical()
         .id_salt("scroll_devices")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 12.0;
-
-            // 实例未运行时的说明条：下面会置灰所有依赖客机命令通道的按钮。
-            if !guest_ready {
-                Frame::new()
-                    .fill(p.warning_bg)
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new(
-                                "实例未运行：气球内存、虚拟显示、摄像头视频流、定位与快照都需要客机代理在线。\
-                                 「刷新」摄像头设备、「校验键位文件」「检查硬件视频解码」是宿主侧操作，现在就能用。",
-                            )
-                            .size(12.0)
-                            .color(p.warning),
-                        );
-                    });
-            }
 
             // Row 1: 气球 + 虚拟显示
             ui.columns(2, |cols| {
@@ -1645,11 +1514,7 @@ fn render_devices(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
                     });
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(guest_ready, Button::new("应用调整"))
-                            .on_disabled_hover_text(guest_hint)
-                            .clicked()
-                        {
+                        if ui.button("应用调整").clicked() {
                             let mib = app.dev_balloon_mib.trim().to_string();
                             if mib.parse::<u64>().is_err() {
                                 app.set_status_bar("⚠ 请输入有效的气球目标内存（正整数 MiB）");
@@ -1659,11 +1524,7 @@ fn render_devices(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
                                 app.backend.run_cli_async("调整气球内存", args, None);
                             }
                         }
-                        if ui
-                            .add_enabled(guest_ready, Button::new("查询统计"))
-                            .on_disabled_hover_text(guest_hint)
-                            .clicked()
-                        {
+                        if ui.button("查询统计").clicked() {
                             let mut args = vec!["balloon".into(), "stats".into()];
                             app.append_log_dir_arg(&mut args);
                             app.backend.run_cli_async("查询内存气球统计", args, None);
@@ -1681,11 +1542,7 @@ fn render_devices(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
                                 .hint_text("1280x720@240")
                                 .desired_width(135.0),
                         );
-                        if ui
-                            .add_enabled(guest_ready, Button::new("新增显示"))
-                            .on_disabled_hover_text(guest_hint)
-                            .clicked()
-                        {
+                        if ui.button("新增显示").clicked() {
                             let spec = app.dev_disp_spec.trim().to_string();
                             if spec.is_empty() {
                                 app.set_status_bar("⚠ 请输入虚拟显示规格，例如 1280x720@240");
@@ -1698,22 +1555,14 @@ fn render_devices(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
                     });
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(guest_ready, Button::new("列出显示"))
-                            .on_disabled_hover_text(guest_hint)
-                            .clicked()
-                        {
+                        if ui.button("列出显示").clicked() {
                             let mut args = vec!["display".into(), "list".into()];
                             app.append_log_dir_arg(&mut args);
                             app.backend.run_cli_async("列出虚拟显示", args, None);
                         }
                         ui.label(RichText::new("移除 ID：").color(p.text_secondary));
                         ui.add(TextEdit::singleline(&mut app.dev_disp_rm).desired_width(48.0));
-                        if ui
-                            .add_enabled(guest_ready, Button::new("移除"))
-                            .on_disabled_hover_text(guest_hint)
-                            .clicked()
-                        {
+                        if ui.button("移除").clicked() {
                             let id_str = app.dev_disp_rm.trim().to_string();
                             if id_str.parse::<u32>().is_err() {
                                 app.set_status_bar("⚠ 请输入有效的显示 ID（非负整数）");
@@ -1766,35 +1615,10 @@ fn render_devices(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
                                 ui.selectable_value(&mut app.dev_cam_size, sz.to_string(), sz);
                             }
                         });
-                    ui.label(RichText::new("帧率：").color(p.text_secondary));
-                    ComboBox::from_id_salt("cmb_cam_fps")
-                        .width(90.0)
-                        .selected_text(format!("{} FPS", app.dev_cam_fps))
-                        .show_ui(ui, |ui| {
-                            for &fps in CAMERA_FPS_OPTIONS {
-                                ui.selectable_value(
-                                    &mut app.dev_cam_fps,
-                                    fps,
-                                    format!("{fps} FPS"),
-                                );
-                            }
-                        });
                 });
-                if app.camera_devices.is_empty() {
-                    ui.label(
-                        RichText::new(
-                            "未检测到宿主摄像头设备。请确认摄像头已连接并点「刷新」；列表仍为空时「启动视频流」会失败。",
-                        )
-                        .small()
-                        .color(p.warning),
-                    );
-                }
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    if primary_button(ui, p, "启动视频流", guest_ready)
-                        .on_disabled_hover_text(guest_hint)
-                        .clicked()
-                    {
+                    if primary_button(ui, p, "启动视频流", true).clicked() {
                         let mut args = vec!["camera".into(), "stream".into()];
                         if app.selected_camera_idx > 0
                             && let Some(dev) = app.camera_devices.get(app.selected_camera_idx - 1)
@@ -1806,38 +1630,20 @@ fn render_devices(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
                             args.push("--size".into());
                             args.push(app.dev_cam_size.clone());
                         }
-                        args.push("--fps".into());
-                        args.push(app.dev_cam_fps.to_string());
                         app.append_log_dir_arg(&mut args);
                         app.backend.run_cli_async("启动摄像头视频流", args, None);
                     }
-                    if ui
-                        .add_enabled(guest_ready, Button::new("停止视频流"))
-                        .on_disabled_hover_text(guest_hint)
-                        .clicked()
-                    {
+                    if ui.button("停止视频流").clicked() {
                         let mut args = vec!["camera".into(), "stop".into()];
                         app.append_log_dir_arg(&mut args);
                         app.backend.run_cli_async("停止摄像头视频流", args, None);
                     }
-                    if ui
-                        .add_enabled(guest_ready, Button::new("推送测试帧"))
-                        .on_disabled_hover_text(guest_hint)
-                        .clicked()
-                    {
+                    if ui.button("推送测试帧").clicked() {
                         let mut args = vec!["camera".into(), "push".into()];
                         app.append_log_dir_arg(&mut args);
                         app.backend.run_cli_async("推送摄像头测试帧", args, None);
                     }
                 });
-                ui.label(
-                    RichText::new(
-                        "客机相机应用提示「没有外接镜头」时：宿主摄像头未提供，请先点「启动视频流」\
-                         （openwsa camera stream --format mjpg），或开启「启动时自动开启摄像头」。",
-                    )
-                    .color(p.text_secondary)
-                    .small(),
-                );
             });
 
             // Row 3: 定位、快照与校验工具
@@ -1848,11 +1654,7 @@ fn render_devices(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("坐标 (lat,lon)：").color(p.text_secondary));
                     ui.add(TextEdit::singleline(&mut app.dev_location).desired_width(180.0));
-                    if ui
-                        .add_enabled(guest_ready, Button::new("设置坐标"))
-                        .on_disabled_hover_text(guest_hint)
-                        .clicked()
-                    {
+                    if ui.button("设置坐标").clicked() {
                         let spec = app.dev_location.trim().to_string();
                         if spec.is_empty() {
                             app.set_status_bar("⚠ 请输入经纬度，例如 31.2304,121.4737");
@@ -1862,20 +1664,12 @@ fn render_devices(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
                             app.backend.run_cli_async("设置客机定位", args, None);
                         }
                     }
-                    if ui
-                        .add_enabled(guest_ready, Button::new("同步宿主定位"))
-                        .on_disabled_hover_text(guest_hint)
-                        .clicked()
-                    {
+                    if ui.button("同步宿主定位").clicked() {
                         let mut args = vec!["location".into(), "host".into()];
                         app.append_log_dir_arg(&mut args);
                         app.backend.run_cli_async("同步宿主定位", args, None);
                     }
-                    if ui
-                        .add_enabled(guest_ready, Button::new("清除定位"))
-                        .on_disabled_hover_text(guest_hint)
-                        .clicked()
-                    {
+                    if ui.button("清除定位").clicked() {
                         let mut args = vec!["location".into(), "clear".into()];
                         app.append_log_dir_arg(&mut args);
                         app.backend.run_cli_async("清除客机定位", args, None);
@@ -1900,11 +1694,7 @@ fn render_devices(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
                         app.dev_snap_dir = dir.to_string_lossy().into_owned();
                     }
                     ui.checkbox(&mut app.dev_snap_compress, "压缩");
-                    if ui
-                        .add_enabled(guest_ready, Button::new("保存快照"))
-                        .on_disabled_hover_text(guest_hint)
-                        .clicked()
-                    {
+                    if ui.button("保存快照").clicked() {
                         let dir = app.dev_snap_dir.trim().to_string();
                         if dir.is_empty() {
                             app.set_status_bar("⚠ 请先选择或输入快照保存目录");
@@ -2173,24 +1963,6 @@ fn render_logs(app: &mut OpenWsaApp, ui: &mut Ui, p: &Palette) {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 2.0;
-                if app.log_lines.is_empty() {
-                    ui.label(
-                        RichText::new(
-                            "暂无运行日志。启动实例或执行任意操作后，输出会实时显示在这里。",
-                        )
-                        .color(p.text_secondary),
-                    );
-                } else if !filter.is_empty()
-                    && !app
-                        .log_lines
-                        .iter()
-                        .any(|line| line.to_ascii_lowercase().contains(&filter))
-                {
-                    ui.label(
-                        RichText::new(format!("没有包含「{}」的日志行。", app.log_filter.trim()))
-                            .color(p.text_secondary),
-                    );
-                }
                 for line in &app.log_lines {
                     if !filter.is_empty() && !line.to_ascii_lowercase().contains(&filter) {
                         continue;

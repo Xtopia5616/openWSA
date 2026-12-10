@@ -10,18 +10,12 @@ from pathlib import Path
 
 LINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 SKIP_PREFIXES = ("http://", "https://", "mailto:", "#")
-# Checked-in trees and local scratch directories: upstream sources, vendored crates and
-# build artifacts are not part of this project's documentation.
-SKIP_DIRS = {
-    ".artifacts", ".cargo", ".git", ".m0", ".m1", ".m2", ".work",
-    "target", "vendor",
-}
 
 
 def check(root: Path) -> int:
     problems = 0
     for path in sorted(root.rglob("*.md")):
-        if any(part in SKIP_DIRS for part in path.relative_to(root).parts[:-1]):
+        if any(part in {".artifacts", "target", "vendor", ".git"} for part in path.parts):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         for match in LINK.finditer(text):
@@ -31,13 +25,8 @@ def check(root: Path) -> int:
             target = target.split("#", 1)[0].strip("<>")
             if not target:
                 continue
-            # Both repo-root-relative (GitHub renders those from the root, e.g. in
-            # .github/) and file-relative targets are accepted.
-            exists = any(
-                (base / target).resolve().exists()
-                for base in (path.parent, root)
-            )
-            if not exists:
+            resolved = (path.parent / target).resolve()
+            if not resolved.exists():
                 line = text[: match.start()].count("\n") + 1
                 print(f"{path.relative_to(root)}:{line}: missing {target}")
                 problems += 1

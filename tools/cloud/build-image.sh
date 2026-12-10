@@ -176,16 +176,9 @@ echo "patches:     ${OPENWSA_AOSP_PATCH_DIR:-none}"
 marker=$source_dir/.openwsa-building
 if [[ -f $marker ]]; then
     echo "previous run did not finish ($(cat -- "$marker" 2>/dev/null || true)); repairing its outputs"
-    # out/ is absent when the interrupted run died before Soong laid down its first
-    # output (an aborted sync leaves the marker but no tree). find would then exit 1
-    # and, with pipefail, abort the whole build for nothing.
-    if [[ -d $source_dir/out ]]; then
-        repaired=$(find "$source_dir/out" -type f \( -name '*.o' -o -name '*.a' -o -name '*.so' \
-            -o -name '*.bc' -o -name '*.rsp' \) -size 0 -print -delete 2>/dev/null | wc -l)
-        echo "removed $repaired empty build artifacts"
-    else
-        echo "out/ does not exist yet; nothing to repair"
-    fi
+    repaired=$(find "$source_dir/out" -type f \( -name '*.o' -o -name '*.a' -o -name '*.so' \
+        -o -name '*.bc' -o -name '*.rsp' \) -size 0 -print -delete 2>/dev/null | wc -l)
+    echo "removed $repaired empty build artifacts"
     python3 - "$source_dir" "$marker" <<'PY'
 import os
 import sys

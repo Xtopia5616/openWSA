@@ -1,5 +1,7 @@
 # 本仓库的协作约定
 
+本文件主要写给在 OpenWSA 仓库里接手工作的 AI 代理；其中构建机成本、构建前检查与中断处理几节对人工维护者同样适用。面向一般贡献者的流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
 ## 云构建机成本控制（强制）
 
 OpenWSA 的 AOSP 构建跑在阿里云 ECS 上，`InternetChargeType=PayByTraffic`：**按实际流量收费，峰值带宽本身不计费**。这台机器上真正花钱的是两件事——实际跑起来的算力（按小时）和真正传出去的字节。
@@ -73,7 +75,7 @@ m services
 | 实例内权限 | 无 AccessKey，依赖实例 RAM 角色；未挂角色时元数据 `ram/security-credentials/` 返回 404，此时无法调带宽或停机 |
 | 建机 | 控制台：Ubuntu 24.04、64 GB 内存、数据盘 ≥600 GB、PayByTraffic。先把仓库 rsync 到 `/data/builder/openwsa`，再 `sudo bash /data/builder/openwsa/tools/cloud/prep-build-host.sh --apply`：建 `builder`、复制 root 的 SSH 授权、把仓库交给 builder |
 | 同步源码 | `OPENWSA_DIGITALIS_SOURCE=1 OPENWSA_REPO_JOBS=4 bash image/aosp17.sh sync /data/builder/openwsa-aosp17`（约 119 GiB，30 Mbps 下 9–10 小时） |
-| 上传 | 仓库按文件 rsync（排除 `target/`、`.artifacts/`、`.work/`，不要 `git clone`，未提交的新文件会丢）；另传 `kernel-dist/`、`agent-prebuilts/`、`microg-cache/` 到 `/data/builder/` |
+| 上传 | 仓库按文件 rsync（排除 `target/`、`.artifacts/`、`.work/`，不要 `git clone`，未提交的新文件会丢）；先在本机 `pwsh guest/agent/build-agent.ps1` 生成预编译包，再传 `kernel-dist/`、`.artifacts/openwsa-agent-prebuilts/`（对端放成 `/data/builder/agent-prebuilts`）、`microg-cache/` 到 `/data/builder/`。仓库里不再提交代理预编译包 |
 | 构建目录 | `/data/builder`（独立 ext4 数据盘挂在 `/data`） |
 | AOSP 源码 | `/data/builder/openwsa-aosp17` |
 | 内核产物 | `/data/builder/kernel-dist` |

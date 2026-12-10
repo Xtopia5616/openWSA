@@ -33,9 +33,6 @@ use super::pipe::open_client_pipe;
 
 /// 命令管道的读请求超时。
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
-/// 等客机应答的上限。`read_line` 本身没有超时：客机代理还没连上命令管道时它会永久阻塞，
-/// 2026-12-10 实测把启动探测之后的 DPI 与相机下发整段卡死（`commands.log` 里一条都没有）。
-const COMMAND_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -494,9 +491,6 @@ fn canonical_apk_path(raw: &str) -> Result<PathBuf, String> {
 }
 
 /// 向运行中的实例发送一条命令（每条连接一问一答）。
-///
-/// 写完之后用 `PeekNamedPipe` 轮询，最多等 [`COMMAND_REPLY_TIMEOUT`]；超时返回错误而不是
-/// 挂住。调用方（启动探测后的 `STATUS`、DPI、相机）都按“失败就跳过”处理。
 pub fn send_request(pipe_name: &str, request: &str) -> Result<String, String> {
     let mut pipe = open_client_pipe(pipe_name, true, COMMAND_TIMEOUT, None)
         .map_err(|e| format!("命令管道连接失败：{e}"))?;
@@ -505,7 +499,6 @@ pub fn send_request(pipe_name: &str, request: &str) -> Result<String, String> {
     pipe.write_all(line.as_bytes())
         .and_then(|_| pipe.flush())
         .map_err(|e| format!("写入命令失败：{e}"))?;
-    wait_for_reply(&pipe, COMMAND_REPLY_TIMEOUT)?;
     let mut reader = BufReader::new(pipe.try_clone().map_err(|e| e.to_string())?);
     let mut response = String::new();
     reader
@@ -515,42 +508,6 @@ pub fn send_request(pipe_name: &str, request: &str) -> Result<String, String> {
         return Err("命令管道没有应答".to_string());
     }
     Ok(response)
-}
-
-/// 轮询命名管道是否已有可读数据；超时返回错误。Windows 上 `File::read` 是阻塞的，
-/// 没有 `set_read_timeout`，所以用 `PeekNamedPipe` 判断。
-fn wait_for_reply(pipe: &std::fs::File, timeout: Duration) -> Result<(), String> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
-    let handle = pipe.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
-    let deadline = Instant::now() + timeout;
-    loop {
-        let mut available: u32 = 0;
-        // SAFETY: handle 来自一个仍然存活的 File；其余参数都是可空的可选输出。
-        let ok = unsafe {
-            PeekNamedPipe(
-                handle,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                &mut available,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err("命令管道已断开".to_string());
-        }
-        if available > 0 {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "等客机应答超时（{} 秒）",
-                timeout.as_secs_f32().ceil() as u64
-            ));
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
 }
 
 /// 客机代理最近一次 `STATUS_REPORT` 里宿主关心的部分（`STATUS` 应答的 `status` 对象）。

@@ -60,14 +60,6 @@ BOARD_KERNEL_CMDLINE += intel_pstate=disable cpuidle.off=1 cpufreq.default_gover
 # module's default name (batch 4/5 acceptance, 2026-12-03).
 BOARD_KERNEL_CMDLINE += v4l2loopback.exclusive_caps=1 v4l2loopback.video_nr=10
 
-# The external camera HAL asks for `numVideoBuffers 4` (external_camera_config.xml) and treats
-# `VIDIOC_REQBUFS` returning a different count as fatal: with the module default
-# (max_buffers=2) logcat shows `VIDIOC_REQBUFS expected 4 buffers, got 2 instead` ->
-# `V4L configuration failed!, format:MJPG, w 640, h 480` -> the camera app reports
-# "Cannot connect to camera". Keep in sync with image/prepare-whp.py and the launcher's
-# build_kernel_cmdline(), which appends the same option for media prepared before this line.
-BOARD_KERNEL_CMDLINE += v4l2loopback.max_buffers=4
-
 # ARM64 native bridge (ADR-0004). Declaring the bridge architecture here is what
 # makes Soong build the arm64 guest world under /system/lib64/arm64 and append
 # arm64-v8a to ro.product.cpu.abilist; without it the Digitalis prebuilt bundle
