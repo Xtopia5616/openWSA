@@ -67,7 +67,7 @@ for v in "${variants[@]}"; do
     fi
 
     [[ -d $src/out/dist-$v ]] || { echo "no dist for $v under $src/out" >&2; exit 1; }
-    rm -rf -- "$park/$v"
+    rm -rf -- "${park:?}/$v"
     mv -- "$src/out/dist-$v" "$park/$v"
     ( cd -- "$park/$v" && sha256sum -c SHA256SUMS )
     echo "parked: $park/$v"
@@ -87,6 +87,6 @@ echo
 echo "===== local final build complete ====="
 for v in "${variants[@]}"; do
     echo "dist ($v): $park/$v"
-    ls -lh -- "$park/$v" | sed 's/^/  /'
+    find "$park/$v" -maxdepth 1 -type f -printf '  %10s  %f\n' | sort -k2
 done
 echo "Copy the zips you want to keep out of $park before the next round: the VHDX does not shrink by itself."
