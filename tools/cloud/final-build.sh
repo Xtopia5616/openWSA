@@ -150,6 +150,8 @@ grep -Fq 'androidboot.openwsa.native_bridge' image/prepare-whp.py ||
     fail 'prepare-whp.py does not write the androidboot.openwsa.native_bridge switch'
 grep -Fq 'ro.boot.openwsa.native_bridge' image/device/openwsa_x86_64/openwsa.rc ||
     fail 'openwsa.rc does not configure ro.dalvik.vm.native.bridge from bootconfig'
+grep -Fq 'mount binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc' image/device/openwsa_x86_64/openwsa.rc ||
+    fail 'openwsa.rc does not mount binfmt_misc (berberis.rc gates its mount on a property written later)'
 grep -Fq 'eth0;*;;1' image/patches/device/google/cuttlefish/0003-openwsa-report-transport-wifi.patch ||
     fail 'unmetered Wi-Fi reporting patch is missing'
 for codec in avc hevc vp9 av1; do

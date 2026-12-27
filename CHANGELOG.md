@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 - 客机 HWC3 的模式变化上报补丁（`image/patches/device/generic/goldfish/0001-openwsa-hwc3-report-mode-changes.patch`）已进仓库并通过 `git apply --check`，等双变体镜像重建后随下一个版本发布；届时把 0.2.4「已知问题」里分辨率跟随那几条改成已完成并补实测数据（900×1000 / 1400×900、连拖十次、最大化/还原）。构建机阻塞与恢复步骤见[进度记录](docs/status/2026-12-11-display-follow-progress.md)。
+- 修直接执行 ARM64 ELF：`openwsa.rc` 在 early-init 无条件挂载 `binfmt_misc`。此前 NativeBridge 解耦把 `ro.enable.native.bridge.exec` 的写入挪到 early-init，Digitalis `berberis.rc` 的挂载动作以该属性为条件、按解析顺序先评估而被永久跳过，`/proc/sys/fs/binfmt_misc/register` 不存在，`linker64` 等 ARM64 可执行文件无法直接运行；APK 的 JNI 库走 NativeBridge，不受影响。原因、实机证据与新镜像验收判据见[记录](docs/status/2026-12-11-binfmt-misc-mount.md)。
 
 ## [0.2.4] — 2026-12-10
 

@@ -1104,6 +1104,11 @@ class FinalImageIntegrationTests(unittest.TestCase):
         self.assertIn("on property:sys.openwsa.sharefs=1", rc)
         for mode in ("berberis", "libndk", "off"):
             self.assertIn(f"property:ro.boot.openwsa.native_bridge={mode}", rc)
+        # binfmt_misc must be mounted unconditionally at early-init. berberis.rc's
+        # `on early-init && property:ro.enable.native.bridge.exec=1` is evaluated before
+        # openwsa.rc writes that property, so it never runs; without this mount, exec'ing
+        # an ARM64 ELF fails on a missing /proc/sys/fs/binfmt_misc/register.
+        self.assertIn("on early-init\n    mount binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc", rc)
         prop_te = (IMAGE_DIR.parent / "guest/agent/integration/sepolicy/property.te").read_text(encoding="utf-8")
         self.assertIn("system_internal_prop(openwsa_agent_prop)", prop_te)
         agent_te = (IMAGE_DIR.parent / "guest/agent/integration/sepolicy/openwsa_agent.te").read_text(encoding="utf-8")
@@ -1149,6 +1154,10 @@ class FinalImageIntegrationTests(unittest.TestCase):
         script = (IMAGE_DIR / "aosp17.sh").read_text(encoding="utf-8")
         self.assertIn("decouple_native_bridge_props", script)
         self.assertIn("must not hardcode ro.dalvik.vm.native.bridge", script)
+        # The binfmt_misc mount cannot stay in berberis.rc: its early-init action is
+        # evaluated before openwsa.rc sets ro.enable.native.bridge.exec, so preflight
+        # has to require the explicit mount in openwsa.rc.
+        self.assertIn("must mount binfmt_misc at early-init", script)
         # Ensure apply_aosp_patches actually iterates over patch dirs and does not recurse.
         apply_fn = script.split("apply_aosp_patches() {", 1)[1].split("\n}", 1)[0]
         self.assertIn('apply_patch_dir "$dir" "$record_file"', apply_fn)

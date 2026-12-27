@@ -103,7 +103,7 @@
 | 镜像版本 | `ro.openwsa.image.version=1.1.0`（两变体相同） | `openwsa_x86_64.mk:132`；`aosp17.sh:1164,1380` |
 | 构建变体 | `ro.build.type=user` 或 `userdebug`，同源码两套镜像，只差变体 | ADR-0025:18 |
 | 指纹 | 形状 `OpenWSA/openwsa_x86_64/openwsa_x86_64:17/<id>/<inc>:<user\|userdebug>/test-keys`；宿主**只用于展示/日志**，不得据此判定兼容性 | 产品变量+AOSP 规则；b12 验收 `docs/status/2026-12-05-image-freeze-b12.md:57` |
-| ARM 翻译 | `ro.dalvik.vm.native.bridge` 不再静态写入：`openwsa.rc` 在 early-init 按 `ro.boot.openwsa.native_bridge` 写入 `libberberis_arm64.so`（默认）、`libndk_translation.so`（用户自备、经本地重打包注入）或 `0` | ADR-0004；`openwsa.rc`；`prepare-whp.py --native-bridge` |
+| ARM 翻译 | `ro.dalvik.vm.native.bridge` 不再静态写入：`openwsa.rc` 在 early-init 按 `ro.boot.openwsa.native_bridge` 写入 `libberberis_arm64.so`（默认）、`libndk_translation.so`（用户自备、经本地重打包注入）或 `0`；`binfmt_misc` 由同一文件在 early-init 无条件挂载，保证直接执行 ARM64 ELF 可用 | ADR-0004；`openwsa.rc`；`prepare-whp.py --native-bridge` |
 | 共享目录 | 宿主 `--share` 的授权根经 5001 的 `FS_ROOTS` 暴露；`openwsa_sharefs` 挂 `/mnt/openwsa` 并 bind 到 `/data/media/0/OpenWSA`，SAF 路径保持可用 | ADR-0013；`guest/sharefs/` |
 
 宿主据此做什么：开机以 `STATUS_REPORT.boot_completed` 为准；`openwsa status` 展示 `image_version/build_type/decoders` 并写 `<run_dir>/guest-status.json`；功能开关按**字段/op 是否存在**判断，不按版本号猜；新镜像版本号更高且 `PING.protocol` 不变即应继续兼容。

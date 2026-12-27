@@ -3,6 +3,17 @@
 # 1. NativeBridge 三态切换（Berberis / libndk_translation / off）：
 #    ro.dalvik.vm.native.bridge 已从 system/build.prop 解绑，在 early-init 按 bootconfig
 #    写一次后由 on init 兜底默认 Berberis，赶在 linkerconfig 与 zygote 启动前生效。
+#
+#    binfmt_misc 必须在这里挂：Digitalis 的 berberis.rc 写的是
+#    `on early-init && property:ro.enable.native.bridge.exec=1` 再 mount，而该属性由
+#    下面的 action 在 early-init 期间才写入。early-init 动作按解析顺序执行，berberis.rc
+#    在 /system/etc/init 下、本文件在 /system_ext/etc/init 下，前者先评估，此时属性还是
+#    空的，挂载动作被跳过；`property:` 只是事件触发时检查的条件，属性后来变化不会让它
+#    重跑。结果是 /proc/sys/fs/binfmt_misc/register 不存在，直接执行 ARM64 ELF 全部
+#    失败（ADR-0004）。挂载与三态无关，固定在本文件做一次。
+on early-init
+    mount binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+
 on early-init && property:ro.boot.openwsa.native_bridge=berberis
     setprop ro.dalvik.vm.native.bridge libberberis_arm64.so
     setprop ro.enable.native.bridge.exec 1

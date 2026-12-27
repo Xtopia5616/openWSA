@@ -94,7 +94,7 @@ bash image/aosp17.sh build "$HOME/openwsa-aosp17"
 - **身份**：`ro.openwsa.image.version=1.1.0`；`preflight` 与构建末都会断言，版本不一致直接失败。
 - **摄像头**：bootconfig 固定 V4L2 外接摄像头 APEX 变体（`com.google.emulated.camera.provider.hal.v4l2`，`prepare-whp.py`、`BoardConfig.mk` 与 `aosp17.sh` 三处一致）；安装 `/vendor/etc/external_camera_config.xml` 并只保留 `/dev/video10`；代理在 `VIDIOC_S_FMT` 后 mmap loopback 共享 buffer，写完首帧置 `sys.openwsa.camera.stream=1`，`openwsa.rc` 据此重启 `vendor.camera.provider-ext`，停流置 0。
 - **共享目录**：`openwsa_sharefs` 编入 `system_ext`，挂 `/mnt/openwsa` 并 bind 到 `/data/media/0/OpenWSA`，复用 5001 的 `FS_*` 协议（ADR-0013）。
-- **NativeBridge 解耦**：构建时从 `system/build.prop` 与 Digitalis 的 `enable_arm64_to_x86_64.mk` 删除静态 `ro.dalvik.vm.native.bridge` / `ro.enable.native.bridge.exec`，改由 `openwsa.rc` 按 `androidboot.openwsa.native_bridge=berberis|libndk|off` 在 early-init 写一次；`openwsa run --native-bridge` 与 `prepare-whp.py --native-bridge` 都能切。
+- **NativeBridge 解耦**：构建时从 `system/build.prop` 与 Digitalis 的 `enable_arm64_to_x86_64.mk` 删除静态 `ro.dalvik.vm.native.bridge` / `ro.enable.native.bridge.exec`，改由 `openwsa.rc` 按 `androidboot.openwsa.native_bridge=berberis|libndk|off` 在 early-init 写一次；`openwsa run --native-bridge` 与 `prepare-whp.py --native-bridge` 都能切。`binfmt_misc` 也由 `openwsa.rc` 在 early-init **无条件**挂载：Digitalis 的 `berberis.rc` 把挂载挂在 `ro.enable.native.bridge.exec=1` 上，而该属性到 early-init 中段才写入，按解析顺序它的动作已经评估过、不会再触发，否则直接执行 ARM64 ELF 会因 `/proc/sys/fs/binfmt_misc/register` 不存在而失败（见[记录](../docs/status/2026-12-11-binfmt-misc-mount.md)）。
 - **代理热更新**：`STATUS_REPORT` 新增 `agent_version`；同源 `platform` 密钥签名的新代理由宿主提示并经 `APK_INSTALL` 覆盖安装。
 - **受控属性**：`sys.openwsa.*` 由代理设置，`openwsa.rc` 里对应 provider 重启与 sharefs 启停；SELinux 类型与 `property_contexts` 随代理预编译包一起暂存。
 

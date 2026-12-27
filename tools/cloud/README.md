@@ -156,7 +156,7 @@ tools/cloud/build-image.sh --source "$HOME/openwsa-aosp17" \
 `final-build.sh` 是这一轮封版用的驱动，在 `build-image.sh` 外面加了一层"不合格就别开始"的检查：
 
 - 固定 `OPENWSA_BUILD_JOBS=4`（16 核 / 64 GB 上 8 并发的 r8 会 OOM）、`OPENWSA_CCACHE=1`，并导出 `OPENWSA_REQUIRE_{DIGITALIS,AGENT,MICROG}=1`：缺任何一样会直接失败，而不是静默产出降级镜像；
-- 断言 `ro.openwsa.image.version=1.1.0`、外接摄像头配置与 `.v4l2` provider 开关、`openwsa.rc` 的 NativeBridge 解耦、`guest/sharefs`、Wi-Fi 上报补丁、四个 Codec2 组件；
+- 断言 `ro.openwsa.image.version=1.1.0`、外接摄像头配置与 `.v4l2` provider 开关、`openwsa.rc` 的 NativeBridge 解耦与 `binfmt_misc` 挂载、`guest/sharefs`、Wi-Fi 上报补丁、四个 Codec2 组件；
 - 确认 AOSP 树是按 `OPENWSA_DIGITALIS_SOURCE=1` 同步的（`.repo/local_manifests/openwsa-digitalis.xml` 存在），否则只能整树重同步；
 - 检查数据盘余量、`ccache`/`flock`/`lz4`、userns sysctl，并复位上次残留的补丁；
 - 构建后逐个变体 `sha256sum -c SHA256SUMS`，确认 ZIP、`cvd-host_package.tar.gz`、`source-manifest.xml` 都在。

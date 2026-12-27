@@ -1203,6 +1203,12 @@ AGENTOPS
         fi
         grep -Fq 'ro.boot.openwsa.native_bridge' "$source_dir/$openwsa_device_dir/openwsa.rc" ||
             die 'openwsa.rc must configure ro.dalvik.vm.native.bridge from ro.boot.openwsa.native_bridge.'
+        # berberis.rc mounts binfmt_misc only when ro.enable.native.bridge.exec is already 1
+        # at early-init; openwsa.rc writes it during early-init and is parsed later, so that
+        # mount never runs. Without the explicit mount here, exec'ing an ARM64 ELF fails on
+        # a missing /proc/sys/fs/binfmt_misc/register.
+        grep -Fq 'mount binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc' "$source_dir/$openwsa_device_dir/openwsa.rc" ||
+            die 'openwsa.rc must mount binfmt_misc at early-init (berberis.rc gates its mount on a property set later).'
         # The guest world and the arm64-v8a ABI list are created at image build
         # time from the board config. Without it ARM64-only APKs fail with
         # INSTALL_FAILED_NO_MATCHING_ABIS.
